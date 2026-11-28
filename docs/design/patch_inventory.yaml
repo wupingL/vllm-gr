@@ -103,10 +103,12 @@ patches:
     backend_id: null
     owner: vllm_gr/engine/arg_utils.py
     installer: vllm_gr.engine.arg_utils.patch_create_engine_config
-    activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization
+    activation: the frontend creation hook admits a backend plan for configured GR execution or a registered scoring model, including checkpoint-driven scoring with no GR additional config
     validator_or_test:
       - vllm_gr.engine.arg_utils.validate_engine_args_patch
       - tests/engine/test_backend_plan_engine_args.py
+      - tests/contract/test_scoring_registry.py::test_hstu_plan_pins_only_its_scoring_attention
+      - tests/contract/test_scoring_registry.py
       - tests/v1/attention/test_attention_backend_custom.py
       - tests/engine/test_gr_config_v1.py
     process_roles: [main, api_server]
@@ -208,9 +210,9 @@ patches:
     scope: backend
     backend_id: cuda
     owner: vllm_gr/v1/worker/cuda/runner_installer.py, vllm_gr/v1/worker/cuda/v1/gpu_model_runner_patch.py and vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py
-    shared_helpers: vllm_gr/v1/worker/model_runner_common.py, vllm_gr/v1/worker/model_runner_contracts.py, vllm_gr/v1/worker/gr_gc.py, vllm_gr/v1/worker/gr_context.py, vllm_gr/v1/worker/gr_execution.py, vllm_gr/v1/worker/cuda/gpu_postprocess_workspace.py, vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py, vllm_gr/v1/worker/cuda/v1/gpu_prefill_inputs.py, vllm_gr/v1/worker/cuda/v2/gpu_prefill_v2.py, vllm_gr/v1/worker/hot_update.py, vllm_gr/constraints/versioned_table.py, vllm_gr/v1/worker/cuda/gpu_stage_hooks.py, vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py, vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py, vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py
+    shared_helpers: vllm_gr/v1/worker/runner_binding.py, vllm_gr/v1/worker/model_runner_common.py, vllm_gr/v1/worker/model_runner_contracts.py, vllm_gr/v1/worker/gr_gc.py, vllm_gr/v1/worker/gr_context.py, vllm_gr/v1/worker/gr_execution.py, vllm_gr/v1/worker/cuda/gpu_postprocess_workspace.py, vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_resources.py, vllm_gr/v1/worker/cuda/v1/gpu_prefill_inputs.py, vllm_gr/v1/worker/cuda/v2/gpu_prefill_v2.py, vllm_gr/v1/worker/hot_update.py, vllm_gr/constraints/versioned_table.py, vllm_gr/v1/worker/cuda/gpu_stage_hooks.py, vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py, vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py, vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py
     installer: vllm_gr.v1.worker.model_runner_patch.apply_worker_patches
-    activation: the CUDA provider mounts Worker utilities at process startup; Worker.init_device installs and verifies the admitted V1 or V2 generation, which binds the planned runner after model load regardless of the management listener; V2 prepares stage Top-K variants before initial or replacement table publication; V2 Prefill fast paths require admitted pure GR batches; fused state writes additionally require fresh complete prompts, empty request state and no pending writes
+    activation: the CUDA provider mounts Worker utilities at process startup; Worker.init_device installs and verifies the admitted V1 or V2 generation, which binds the planned runner after model load regardless of the management listener; V2 prepares stage Top-K variants before initial or replacement table publication; V2 Prefill fast paths require admitted pure GR batches; fused state writes additionally require fresh complete prompts, empty request state and no pending writes; admitted scoring binds complete-prompt candidate metadata inside the existing V1 forward wrapper
     binding_validation: first bind and full reload retain the admitted plan across positive native max_model_len reductions within its limit; provider validation sees the live fitted config and other drift fails before service creation
     validator_or_test:
       - vllm_gr.v1.worker.model_runner_patch.validate_model_runner_patch
@@ -218,6 +220,7 @@ patches:
       - tests/platforms/test_runner_lifecycle.py::test_full_reload_rebinds_admitted_plan_after_native_autofit
       - tests/platforms/test_runner_lifecycle.py::test_autofit_does_not_hide_worker_plan_drift
       - tests/v1/worker/test_gpu_model_runner_patch.py
+      - tests/contract/test_scoring_registry.py
       - tests/v1/worker/test_gpu_postprocess_workspace.py
       - tests/v1/beam/test_beam_postprocess_workspace.py
       - tests/platforms/test_import_isolation.py
@@ -249,9 +252,9 @@ patches:
     scope: backend
     backend_id: ascend
     owner: vllm_gr/v1/worker/npu/npu_model_runner_patch.py, vllm_gr/v1/worker/npu/stage_projection.py
-    shared_helpers: vllm_gr/v1/worker/model_runner_common.py, vllm_gr/v1/worker/npu/npu_model_runner_inputs.py, vllm_gr/v1/worker/model_runner_contracts.py, vllm_gr/v1/worker/gr_gc.py, vllm_gr/v1/worker/gr_context.py, vllm_gr/v1/worker/gr_execution.py, vllm_gr/v1/worker/hot_update.py, vllm_gr/constraints/versioned_table.py, vllm_gr/ops/npu/stage_projection.py, vllm_gr/v1/worker/npu/startup_patch.py
+    shared_helpers: vllm_gr/v1/worker/runner_binding.py, vllm_gr/v1/worker/model_runner_common.py, vllm_gr/v1/worker/npu/npu_model_runner_inputs.py, vllm_gr/v1/worker/model_runner_contracts.py, vllm_gr/v1/worker/gr_gc.py, vllm_gr/v1/worker/gr_context.py, vllm_gr/v1/worker/gr_execution.py, vllm_gr/v1/worker/hot_update.py, vllm_gr/constraints/versioned_table.py, vllm_gr/ops/npu/stage_projection.py, vllm_gr/v1/worker/npu/startup_patch.py
     installer: vllm_gr.v1.worker.model_runner_patch.apply_worker_patches
-    activation: the Ascend provider discovers NPUModelRunner and binds its planned lifecycle after model load; the delayed NPUWorker.init_device wrapper mounts common Worker utilities before native initialization, independently of the management listener; online Trie reload remains rejected by Core on NPU
+    activation: the Ascend provider discovers NPUModelRunner and binds its planned lifecycle after model load; the delayed NPUWorker.init_device wrapper mounts common Worker utilities before native initialization, independently of the management listener; online Trie reload remains rejected by Core on NPU; admitted scoring binds complete-prompt candidate metadata inside the existing V1 forward wrapper
     binding_validation: uses the same admitted-plan and native max_model_len autofit checks as GR-PATCH-011
     validator_or_test:
       - vllm_gr.v1.worker.model_runner_patch.validate_model_runner_patch
@@ -259,6 +262,7 @@ patches:
       - tests/platforms/test_runner_lifecycle.py::test_full_reload_rebinds_admitted_plan_after_native_autofit
       - tests/platforms/test_runner_lifecycle.py::test_autofit_does_not_hide_worker_plan_drift
       - tests/v1/worker/test_npu_model_runner_patch.py
+      - tests/contract/test_scoring_registry.py
       - tests/v1/worker/test_model_runner_patch.py
       - tests/v1/worker/test_npu_prefill_bsnd.py
       - tests/v1/worker/test_prefill_graph_runner.py

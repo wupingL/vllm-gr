@@ -977,6 +977,14 @@ def make_patched_model_forward_npu(_orig_model_forward):
         inputs_embeds=None,
         **model_kwargs,
     ):
+        from vllm_gr.v1.worker.runner_binding import runner_scoring_binding
+
+        if (scoring := runner_scoring_binding(self)) is not None:
+            with scoring.forward_scope(self):
+                return _orig_model_forward(
+                    self, num_tokens_padded, input_ids, positions,
+                    intermediate_tensors, inputs_embeds, **model_kwargs,
+                )
         p_runner = getattr(self, "_prefill_graph_runner", None)
         if p_runner is not None:
             # Check before every route, including native and BSND forwards.

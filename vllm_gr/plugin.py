@@ -33,8 +33,10 @@ def initialize_runtime() -> dict[str, object]:
     provider = activate_current_backend()
     provider.check_environment()
 
+    from vllm_gr.models.registry import register_builtin_scoring_models
     from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
 
+    register_builtin_scoring_models()
     patch_count = re_apply_patches(provider=provider)
 
     report = get_last_beam_patch_report()

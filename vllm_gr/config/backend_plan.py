@@ -185,6 +185,10 @@ class BackendPlan:
                 services["constraint"] = None
         if self.request.uses_custom_attention:
             services.setdefault("attention", None)
+        if (scoring := self.request.native.to_dict().get("scoring")) is not None:
+            services["scoring"] = scoring["model_target"]
+            for name, target in self.choices.to_dict()["scoring_capabilities"].items():
+                services[f"scoring.{name}"] = target
         return services
 
     @property

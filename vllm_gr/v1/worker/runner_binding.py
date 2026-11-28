@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from types import ModuleType
@@ -15,6 +17,13 @@ from typing import TYPE_CHECKING, Any
 from vllm_gr.config.backend_plan import (
     BackendPlan,
     read_backend_plan,
+)
+from vllm_gr.models.registry import (
+    CandidateRows,
+    CandidateSelector,
+    load_target,
+    scoring_model_for_config,
+    select_candidate_rows,
 )
 from vllm_gr.platforms.planning import (
     normalize_worker_backend_request,
@@ -83,6 +92,78 @@ def _close_services(services: list[Any]) -> None:
 
 
 @dataclass(frozen=True)
+class ScoringBatch:
+    request_ids: tuple[str, ...]
+    offsets: tuple[int, ...]
+    candidate_rows: tuple[CandidateRows, ...]
+
+
+scheduled_scoring_tokens: ContextVar[Mapping[str, int] | None] = ContextVar(
+    "scheduled_scoring_tokens", default=None
+)
+scoring_batch: ContextVar[ScoringBatch | None] = ContextVar("scoring_batch", default=None)
+
+
+@dataclass(frozen=True)
+class ScoringBinding:
+    selector: CandidateSelector
+    services: dict[str, str]
+
+    @contextmanager
+    def forward_scope(self, runner: Any):
+        scheduled = scheduled_scoring_tokens.get()
+        if scheduled is None:
+            yield  # Native profiling and warmup have no scheduler frame.
+            return
+        batch = runner.input_batch
+        request_ids = tuple(batch.req_ids)
+        metadata = batch.get_pooling_metadata()
+        offsets = [0]
+        candidates = []
+        for request_id, params, length in zip(
+            request_ids, metadata.pooling_params, metadata.prompt_lens.tolist(), strict=True
+        ):
+            if scheduled.get(request_id) != length:
+                raise ValueError("GR scoring requires each prompt to be scheduled in full")
+            candidates.append(select_candidate_rows(self.selector, params.extra_kwargs, length))
+            offsets.append(offsets[-1] + length)
+        token = scoring_batch.set(ScoringBatch(request_ids, tuple(offsets), tuple(candidates)))
+        try:
+            yield
+        finally:
+            scoring_batch.reset(token)
+
+
+def bind_scoring_services(runner: Any, plan: BackendPlan) -> ScoringBinding | None:
+    spec = plan.request.native.to_dict().get("scoring")
+    if spec is None:
+        return None
+    get_model = getattr(runner, "get_model", None)
+    model = get_model() if callable(get_model) else runner.model
+    if not isinstance(model, load_target(spec["model_target"])):
+        raise RuntimeError("Loaded scoring model differs from the admitted model")
+    selector = load_target(spec["candidate_selector"])
+    if not callable(selector):
+        raise TypeError("The admitted scoring candidate selector must be callable")
+    services = {"scoring": spec["model_target"]}
+    capabilities = plan.choices.to_dict()["scoring_capabilities"]
+    if capabilities:
+        bind = getattr(model, "bind_scoring_capabilities", None)
+        if not callable(bind):
+            raise TypeError("The admitted scoring model cannot bind its declared capabilities")
+        implementations = {}
+        for name, target in capabilities.items():
+            implementations[name] = load_target(target)()
+            services[f"scoring.{name}"] = target
+        bind(implementations)
+    return ScoringBinding(selector, services)
+
+
+def runner_scoring_binding(runner: Any) -> ScoringBinding | None:
+    return getattr(getattr(runner, _BINDING_ATTR, None), "scoring", None)
+
+
+@dataclass(frozen=True)
 class BackendBinding:
     plan: BackendPlan
     runner_adapter: Any
@@ -91,6 +172,7 @@ class BackendBinding:
     canonical_constraint_id: str | None = None
 
     attention_layers: tuple[BeamAttentionImpl, ...] = ()
+    scoring: ScoringBinding | None = None
 
     def detach_attention(self) -> None:
         for impl in self.attention_layers:
@@ -106,6 +188,7 @@ class BackendBinding:
                 "attention": _implementation_id(self.attention_executor),
                 "constraint": self.canonical_constraint_id
                 or _implementation_id(self.constraint_execution),
+                **(self.scoring.services if self.scoring is not None else {}),
             },
         }
 
@@ -130,6 +213,8 @@ def bind_backend_services(runner: Any) -> BackendBinding | None:
     config = getattr(runner, "vllm_config", None)
     plan = read_backend_plan(config)
     if plan is None:
+        if scoring_model_for_config(config) is not None:
+            raise RuntimeError("Worker did not receive the scoring backend plan")
         return None  # Unplanned native configs retain the pre-plan API path.
     existing = getattr(runner, _BINDING_ATTR, None)
     if existing is not None:
@@ -193,8 +278,9 @@ def bind_backend_services(runner: Any) -> BackendBinding | None:
         layers = _beam_attention_layers(runner) if attention is not None else ()
         for impl in layers:
             impl.validate_execution(attention)
+        scoring = bind_scoring_services(runner, plan)
         binding = BackendBinding(
-            plan, adapter, attention, constraint, _implementation_id(canonical), layers
+            plan, adapter, attention, constraint, _implementation_id(canonical), layers, scoring
         )
         validate_required_services(plan, required, binding.report()["services"], "Backend worker")
         for impl in layers:

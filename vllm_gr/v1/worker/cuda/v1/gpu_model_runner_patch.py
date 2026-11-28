@@ -526,6 +526,13 @@ def make_patched_model_forward_gpu(_orig_model_forward):
 
     @wraps(_orig_model_forward)
     def patched_model_forward(self, input_ids=None, positions=None, *args, **kwargs):
+        from vllm_gr.v1.worker.runner_binding import runner_scoring_binding
+
+        if (scoring := runner_scoring_binding(self)) is not None:
+            with scoring.forward_scope(self):
+                return _orig_model_forward(
+                    self, input_ids=input_ids, positions=positions, *args, **kwargs
+                )
         scheduler_output = getattr(self, "_current_scheduler_output", None)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
         batch_view = None

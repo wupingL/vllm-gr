@@ -16,6 +16,7 @@ from vllm_gr.config.backend_plan import (
     BackendRequest,
     PlanData,
 )
+from vllm_gr.models.registry import scoring_model_for_config
 
 from .loader import external_provider_entry_points
 
@@ -91,6 +92,34 @@ def provider_compatibility(provider: Any) -> PlanData:
     )
 
 
+def _validate_scoring_config(config: Any) -> None:
+    model, scheduler, cache, parallel = (
+        config.model_config,
+        config.scheduler_config,
+        config.cache_config,
+        config.parallel_config,
+    )
+    if (
+        getattr(config, "use_v2_model_runner", False)
+        or model.runner_type != "pooling"
+        or not model.enforce_eager
+        or scheduler.enable_chunked_prefill
+        or cache.enable_prefix_caching
+        or getattr(config, "kv_transfer_config", None) is not None
+        or any(
+            getattr(parallel, name, 1) != 1
+            for name in (
+                "tensor_parallel_size",
+                "pipeline_parallel_size",
+                "data_parallel_size",
+                "prefill_context_parallel_size",
+                "decode_context_parallel_size",
+            )
+        )
+    ):
+        raise ValueError("GR scoring requires single-device V1 eager pooling with complete prompts")
+
+
 def normalize_backend_request(config: Any, provider: Any) -> BackendRequest:
     from vllm_gr.config import GRConfig
 
@@ -117,6 +146,9 @@ def normalize_backend_request(config: Any, provider: Any) -> BackendRequest:
             "vocab_size",
         )
     }
+    if (scoring := scoring_model_for_config(config)) is not None:
+        _validate_scoring_config(config)
+        native["scoring"] = _primitive(asdict(scoring))
     additional = getattr(config, "additional_config", None)
     options = additional.get(BACKEND_OPTIONS_KEY, {}) if isinstance(additional, Mapping) else {}
     gr = GRConfig.from_vllm_config(config)
@@ -142,6 +174,21 @@ def resolve_backend_plan(provider: Any, request: BackendRequest) -> BackendPlan:
         request,
     ):
         raise ValueError("Backend resolve() changed request or provider identity")
+    scoring = request.native.to_dict().get("scoring")
+    if scoring is not None:
+        if request.uses_beam_v1 or request.uses_custom_attention or request.has_constraint_table:
+            raise ValueError("GR scoring requires native pooling without Beam services")
+        supported = getattr(provider, "scoring_capabilities", {})
+        missing = set(scoring["capabilities"]) - supported.keys()
+        if missing:
+            raise ValueError(
+                f"Backend {provider.backend_id!r} lacks scoring capabilities {sorted(missing)}"
+            )
+        choices = plan.choices.to_dict()
+        choices["scoring_capabilities"] = {
+            name: supported[name] for name in scoring["capabilities"]
+        }
+        plan = replace(plan, choices=PlanData(choices))
     return plan
 
 
@@ -178,7 +225,7 @@ def admit_backend_plan(config: Any) -> BackendPlan | None:
     from .loader import activate_current_backend
 
     gr = GRConfig.from_vllm_config(config)
-    if not gr.enabled and gr.beam_max_width is None:
+    if not gr.enabled and gr.beam_max_width is None and scoring_model_for_config(config) is None:
         additional = getattr(config, "additional_config", None)
         if isinstance(additional, Mapping) and additional.get(BACKEND_OPTIONS_KEY):
             raise ValueError("Backend options require an enabled GR engine")

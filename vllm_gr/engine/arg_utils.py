@@ -26,6 +26,7 @@ from vllm_gr.config.parser import (
     GR_CONFIG_KEY,
     validate_additional_keys,
 )
+from vllm_gr.models.registry import scoring_model_for_config
 from vllm_gr.platforms.config import BackendConfigService, engine_config_service
 
 origin_create_engine_config = EngineArgs.create_engine_config
@@ -59,6 +60,8 @@ def _beam_worker_decision_default(
 
 
 def create_engine_config(self, usage_context=None, headless=False):
+    from vllm_gr.platforms.planning import admit_backend_plan
+
     requested_backend = getattr(self, "attention_backend", None)
     if requested_backend is None:
         requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
@@ -68,7 +71,16 @@ def create_engine_config(self, usage_context=None, headless=False):
         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
         for key in additional
     ):
-        return origin_create_engine_config(self, usage_context, headless)
+        config = origin_create_engine_config(self, usage_context, headless)
+        if scoring_model_for_config(config) is not None:
+            # Ascend may clear the native selector during config creation.
+            if (
+                isinstance(requested_backend_name, str)
+                and requested_backend_name.upper() == "CUSTOM"
+            ):
+                raise ValueError("GR scoring requires native pooling without Beam services")
+            admit_backend_plan(config)
+        return config
     # Upstream can add kernel selectors to its dictionary during construction.
     # Give each creation its own copy, including when creation raises.
     validate_additional_keys(additional)
@@ -134,8 +146,6 @@ def create_engine_config(self, usage_context=None, headless=False):
         validate_gr_execution_config(config)
 
     service.finalize_native_config(config, effective_gr_config)
-
-    from vllm_gr.platforms.planning import admit_backend_plan
 
     admit_backend_plan(config)
 

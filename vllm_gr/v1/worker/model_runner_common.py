@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 from vllm_gr.v1.worker import gr_execution, gr_gc
 from vllm_gr.v1.worker import model_runner_contracts as contracts
+from vllm_gr.v1.worker.runner_binding import runner_scoring_binding, scheduled_scoring_tokens
 
 if TYPE_CHECKING:
     from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooksType
@@ -26,7 +27,7 @@ def make_patched_execute_model(
     *,
     hooks_type: CudaStageHooksType | None = None,
 ) -> Callable[..., Any]:
-    """Wrap execute_model to publish beam-request context for the run.
+    """Wrap execute_model to publish stage or scoring context for the run.
 
     Shared by GPU and NPU runners.
     """
@@ -39,6 +40,13 @@ def make_patched_execute_model(
     ) -> Any:
         from vllm_gr.config.execution import require_beam_config
         from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+
+        if runner_scoring_binding(self) is not None:
+            token = scheduled_scoring_tokens.set(scheduler_output.num_scheduled_tokens)
+            try:
+                return _orig_execute_model(self, scheduler_output, *args, **kwargs)
+            finally:
+                scheduled_scoring_tokens.reset(token)
 
         # Shared stage and retirement code receives an admitted V1 frame.
         if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None or getattr(

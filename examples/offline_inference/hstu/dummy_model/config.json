@@ -1,0 +1,23 @@
+{
+  "model_type": "hstu",
+  "architectures": ["HSTUForCausalLM"],
+  "max_seq_len": 128,
+  "max_position_embeddings": 128,
+  "hidden_size": 512,
+  "num_hidden_layers": 2,
+  "num_attention_heads": 2,
+  "head_dim": 256,
+  "layernorm_epsilon": 1e-5,
+  "residual": true,
+  "has_ffn": false,
+  "dropout_ratio": 0,
+  "vocab_size": 1152,
+  "torch_dtype": "float32",
+  "task_config": {
+    "prediction_head_act_type": "relu",
+    "embedding_configs": [
+      {"table_name": "act", "vocab_size": 128, "dim": 512},
+      {"table_name": "item", "vocab_size": 1024, "dim": 512}
+    ]
+  }
+}

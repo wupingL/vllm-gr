@@ -75,6 +75,11 @@ Owner: `vllm_gr/engine/arg_utils.py`
 
 Installer: `vllm_gr.engine.arg_utils.patch_create_engine_config`
 
+After vLLM resolves the model configuration, the engine hook admits
+registered scoring models even when the caller supplies no GR additional
+config. The scoring route validates vLLM's selected architecture. The plan
+carries model identity and scoring capability bindings to the Workers.
+
 Risk: `high`; process roles: `main`, `api_server`
 
 ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
@@ -133,6 +138,9 @@ Scope: `backend`; backend ID: `cuda`
 
 Owner: `vllm_gr/v1/worker/cuda/runner_installer.py, vllm_gr/v1/worker/cuda/v1/gpu_model_runner_patch.py and vllm_gr/v1/worker/cuda/v2/gpu_model_runner_v2_patch.py`
 
+The V1 forward wrapper uses [runner binding](../../vllm_gr/v1/worker/runner_binding.py)
+to scope complete-prompt metadata for scoring models.
+
 Installer: `vllm_gr.v1.worker.model_runner_patch.apply_worker_patches`
 
 Risk: `critical`; process roles: `gpu_worker`
@@ -142,6 +150,9 @@ Risk: `critical`; process roles: `gpu_worker`
 Scope: `backend`; backend ID: `ascend`
 
 Owner: `vllm_gr/v1/worker/npu/npu_model_runner_patch.py, vllm_gr/v1/worker/npu/stage_projection.py`
+
+The V1 forward wrapper uses [runner binding](../../vllm_gr/v1/worker/runner_binding.py)
+to scope complete-prompt metadata for scoring models.
 
 Installer: `vllm_gr.v1.worker.model_runner_patch.apply_worker_patches`
 
