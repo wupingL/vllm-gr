@@ -16,11 +16,13 @@ import pytest
 @pytest.mark.l3
 @pytest.mark.model_test
 @pytest.mark.parametrize(
-    ("load_format", "runner"),
+    ("load_format", "runner", "pd_split"),
     [
-        pytest.param("dummy", "pooling", id="random-pooling"),
-        pytest.param("dummy", "auto", id="random-auto"),
-        pytest.param("auto", "pooling", id="checkpoint"),
+        pytest.param("dummy", "pooling", False, id="random-pooling"),
+        pytest.param("dummy", "auto", False, id="random-auto"),
+        pytest.param("dummy", "pooling", True, id="random-pd-split"),
+        pytest.param("auto", "pooling", False, id="checkpoint"),
+        pytest.param("auto", "pooling", True, id="checkpoint-pd-split"),
     ],
 )
 @pytest.mark.parametrize(
@@ -30,7 +32,7 @@ import pytest
         pytest.param("npu", marks=pytest.mark.npu_test),
     ],
 )
-def test_hstu_native_pooling(device, load_format, runner):
+def test_hstu_native_pooling(device, load_format, runner, pd_split):
     from vllm.platforms import current_platform
 
     if current_platform.device_type != device:
@@ -62,12 +64,13 @@ def test_hstu_native_pooling(device, load_format, runner):
             item_vocab_size,
             "--action-vocab-size",
             action_vocab_size,
+            *(["--pd-split"] if pd_split else []),
         ],
         cwd=repo_root,
         env={**os.environ, "VLLM_USE_V2_MODEL_RUNNER": "0"},
         capture_output=True,
         text=True,
-        timeout=240,
+        timeout=480 if pd_split else 240,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     rows = json.loads(next(line for line in result.stdout.splitlines() if line.startswith("[{")))

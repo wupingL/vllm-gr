@@ -9,7 +9,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from vllm_gr.config.backend_plan import BackendPlan, BackendRequest, PlanData
-from vllm_gr.models.hstu import HSTU_ATTENTION
+from vllm_gr.models.hstu import HSTU_ATTENTION, HSTU_PAGED_ATTENTION
 
 from ..compat import SUPPORTED_VLLM_VERSION
 from ..identity import PlatformIdentity, platform_identity
@@ -42,6 +42,7 @@ class CUDABackendProvider(BuiltinPlanSupport):
     vendor_distribution: ClassVar[None] = None
     scoring_capabilities: ClassVar[dict[str, str]] = {
         HSTU_ATTENTION: "vllm_gr.v1.attention.backends.hstu_attn:load_cuda_attention",
+        HSTU_PAGED_ATTENTION: "vllm_gr.v1.attention.backends.hstu_attn:load_cuda_paged_attention",
     }
 
     def matches(self, identity: PlatformIdentity) -> bool:

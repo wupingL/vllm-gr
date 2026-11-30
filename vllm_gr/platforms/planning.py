@@ -105,7 +105,6 @@ def _validate_scoring_config(config: Any) -> None:
         or not model.enforce_eager
         or scheduler.enable_chunked_prefill
         or cache.enable_prefix_caching
-        or getattr(config, "kv_transfer_config", None) is not None
         or any(
             getattr(parallel, name, 1) != 1
             for name in (
@@ -148,7 +147,19 @@ def normalize_backend_request(config: Any, provider: Any) -> BackendRequest:
     }
     if (scoring := scoring_model_for_config(config)) is not None:
         _validate_scoring_config(config)
-        native["scoring"] = _primitive(asdict(scoring))
+        scoring_fields = asdict(scoring)
+        transfer = getattr(config, "kv_transfer_config", None)
+        if transfer is not None:
+            target = f"{transfer.kv_connector_module_path}:{transfer.kv_connector}"
+            if target != scoring.kv_connector:
+                raise ValueError("The scoring model does not support the selected KV connector")
+            scoring_fields["capabilities"] += scoring.kv_capabilities
+            native["scoring_transfer"] = {
+                "connector": target,
+                "role": transfer.kv_role,
+                "options": transfer.kv_connector_extra_config,
+            }
+        native["scoring"] = _primitive(scoring_fields)
     additional = getattr(config, "additional_config", None)
     options = additional.get(BACKEND_OPTIONS_KEY, {}) if isinstance(additional, Mapping) else {}
     gr = GRConfig.from_vllm_config(config)

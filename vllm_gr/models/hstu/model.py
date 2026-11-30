@@ -23,7 +23,12 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import make_layers, maybe_prefix
 
-from vllm_gr.models.hstu import HSTU_ATTENTION, candidate_rows
+from vllm_gr.models.hstu import (
+    HSTU_ATTENTION,
+    HSTU_PAGED_ATTENTION,
+    candidate_rows,
+    history_stage,
+)
 from vllm_gr.models.hstu.config import HSTUConfig, RankingConfig
 from vllm_gr.models.score_pooler import TokenScorePooler
 from vllm_gr.v1.attention.backends.hstu_attn import HSTUAttention, HSTUKernel, HSTULayout
@@ -280,6 +285,7 @@ class HSTUInferLayer(torch.nn.Module):
         layer_input: torch.Tensor,
         layout: HSTULayout,
         kernel: HSTUKernel,
+        **attention_options,
     ) -> torch.Tensor:
         normed_input = self._input_layernorm(layer_input)
         mixed_uvqk = self._linear_uvqk(normed_input)
@@ -290,7 +296,7 @@ class HSTUInferLayer(torch.nn.Module):
             dim=-1
         )
 
-        attn_output = self.self_attn(query, key, value, layout, kernel)
+        attn_output = self.self_attn(query, key, value, layout, kernel, **attention_options)
         attn_output = attn_output.view(-1, self._linear_dim_per_partition)
 
         # The output layernorm needs the complete attention output, so gather
@@ -351,10 +357,15 @@ class HSTUModel(torch.nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         kernel: HSTUKernel,
+        *,
+        layout: HSTULayout | None = None,
+        history_layers=None,
+        save_history=None,
+        paged_kernel=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
 
         # ── 1. Embedding lookup ──
-        layout = _input_layout(positions)
+        layout = layout if layout is not None else _input_layout(positions)
         offsets, _ = layout
         embeddings = torch.cat([
             self._embedding_collection(input_ids[start:end], positions[start:end])
@@ -363,8 +374,14 @@ class HSTUModel(torch.nn.Module):
 
         # ── 2. Layer loop ──
         hidden_states = embeddings
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            hidden_states = layer(hidden_states, layout, kernel)
+        for index, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer)):
+            hidden_states = layer(
+                hidden_states, layout, kernel,
+                save_history=save_history,
+                history=None if history_layers is None else history_layers[index],
+                paged_kernel=paged_kernel,
+                block_size=self.vllm_config.cache_config.block_size,
+            )
 
         # ── 3. Dense head — always execute ──
         dense_output = self._dense_module(hidden_states)
@@ -381,6 +398,7 @@ class HSTUForCausalLM(torch.nn.Module):
         super().__init__()
         self.config: HSTUConfig = vllm_config.model_config.hf_config
         self._attention_kernel: HSTUKernel | None = None
+        self._paged_kernel = None
         self.pooler = TokenScorePooler(candidate_rows)
         self.model = HSTUModel(
             vllm_config=vllm_config,
@@ -389,6 +407,9 @@ class HSTUForCausalLM(torch.nn.Module):
 
     def bind_scoring_capabilities(self, capabilities: dict[str, HSTUKernel]) -> None:
         self._attention_kernel = capabilities[HSTU_ATTENTION]
+        self._paged_kernel = capabilities.get(HSTU_PAGED_ATTENTION)
+        if self._paged_kernel is not None and self.model.vllm_config.cache_config.block_size not in (32, 64):
+            raise ValueError("HSTU PD split supports block size 32 or 64")
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model._embedding_collection._embedding_layer(input_ids)
@@ -402,12 +423,54 @@ class HSTUForCausalLM(torch.nn.Module):
         if (kernel := self._attention_kernel) is None:
             raise RuntimeError("HSTU attention was not bound by the scoring backend plan")
         with torch.inference_mode():
+            batch = scoring_batch.get()
+            stages = () if batch is None else tuple(map(history_stage, batch.metadata))
+            if any(stage != 2 for stage, _, _ in stages):
+                return self._forward_stages(input_ids, positions, kernel, batch, stages)
             _, dense_output = self.model(
                 input_ids,
                 positions=positions,
                 kernel=kernel,
             )
         return dense_output
+
+    def _forward_stages(self, input_ids, positions, kernel, batch, stages):
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+        from vllm_gr.models.hstu.kv_connector import HSTUKVConnector
+
+        if self._paged_kernel is None:
+            raise ValueError("Split HSTU requests require HSTUKVConnector")
+        connector = get_kv_transfer_group()
+        if not isinstance(connector, HSTUKVConnector):
+            raise RuntimeError("HSTU history connector was not initialized")
+        if batch.offsets[-1] != len(input_ids) or len(input_ids) != positions.numel():
+            raise ValueError("HSTU batch offsets do not match the V1 eager input")
+
+        results = []
+        for start, end, rows, (stage, cache_id, history_length) in zip(
+            batch.offsets[:-1], batch.offsets[1:], batch.candidate_rows, stages, strict=True
+        ):
+            length = end - start
+            history = None
+            saved = [] if stage == 0 else None
+            segment_positions = positions[start:end]
+            if stage == 1:
+                if history_length + length > self.model.vllm_config.model_config.max_model_len:
+                    raise ValueError("HSTU history and candidates exceed max_model_len")
+                history = connector.load_history(
+                    cache_id, history_length, self.model.end_layer - self.model.start_layer
+                )
+                segment_positions = segment_positions + history_length
+            _, scores = self.model(
+                input_ids[start:end], segment_positions, kernel,
+                layout=((0, length), (0 if stage == 0 else len(rows),)),
+                history_layers=history, save_history=saved, paged_kernel=self._paged_kernel,
+            )
+            if saved is not None:
+                connector.publish_history(cache_id, length, saved)
+            results.append(scores)
+        return torch.cat(results)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())

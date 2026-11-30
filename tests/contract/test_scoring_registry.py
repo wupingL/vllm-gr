@@ -17,7 +17,13 @@ import pytest
 from vllm_gr.config.backend_plan import BACKEND_PLAN_KEY, read_backend_plan
 from vllm_gr.entrypoints.ranking import pool_candidate_scores
 from vllm_gr.models import registry
-from vllm_gr.models.hstu import HSTU_ATTENTION, HSTU_SCORING, candidate_rows
+from vllm_gr.models.hstu import (
+    HSTU_ATTENTION,
+    HSTU_KV_CONNECTOR,
+    HSTU_PAGED_ATTENTION,
+    HSTU_SCORING,
+    candidate_rows,
+)
 from vllm_gr.platforms import loader
 from vllm_gr.platforms.ascend import NPU_BACKEND
 from vllm_gr.platforms.config import BackendConfigService
@@ -287,8 +293,9 @@ def test_capabilities_are_pinned_and_mismatch_prevents_startup(registrations, mo
     [None, {}, {"native_setting": "preserved"}, {"vllm_gr": {"gr": {}}}],
     ids=["omitted", "empty", "native-setting", "explicit-gr"],
 )
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "split"])
 def test_hstu_plan_pins_only_its_scoring_attention(
-    registrations, monkeypatch, provider, additional_config, engine_args
+    registrations, monkeypatch, provider, additional_config, engine_args, split
 ):
     monkeypatch.setitem(registry._BY_MODEL_TYPE, HSTU_SCORING.model_type, HSTU_SCORING)
     monkeypatch.setitem(registry._BY_ARCHITECTURE, HSTU_SCORING.architecture, HSTU_SCORING)
@@ -299,6 +306,14 @@ def test_hstu_plan_pins_only_its_scoring_attention(
         )
     )
     config.model_config.architecture = HSTU_SCORING.architecture
+    if split:
+        module, name = HSTU_KV_CONNECTOR.split(":")
+        config.kv_transfer_config = SimpleNamespace(
+            kv_connector_module_path=module,
+            kv_connector=name,
+            kv_role="kv_both",
+            kv_connector_extra_config={"cache_dir": "/tmp/hstu-cache", "cache_version": "v1"},
+        )
     args = engine_args(config=config)
     if additional_config is not None:
         args.additional_config = additional_config
@@ -315,6 +330,9 @@ def test_hstu_plan_pins_only_its_scoring_attention(
         plan.required_services[f"scoring.{HSTU_ATTENTION}"]
         == provider.scoring_capabilities[HSTU_ATTENTION]
     )
+    assert (f"scoring.{HSTU_PAGED_ATTENTION}" in plan.required_services) is split
+    if split:
+        assert plan.request.native.to_dict()["scoring_transfer"]["connector"] == HSTU_KV_CONNECTOR
 
 
 @pytest.mark.parametrize("runner_type", ["generate", "pooling"])

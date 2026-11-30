@@ -206,6 +206,15 @@ capabilities before dispatching jagged or paged execution.
 
 ## Acceptance and evidence
 
+The first PD split path uses the V1 `HSTUKVConnector` and a shared
+safetensors directory. Prefill pools one completion row after publishing
+the history snapshot. Decode reads the handle and scores only candidate
+tokens against transferred KV, using the CUDA or Ascend paged operator.
+The storage and page buffers are model-owned. The native scheduler
+continues to schedule complete pooling prompts for each stage. See the
+[HSTU run guide](../../../examples/offline_inference/hstu/README.md) for
+engine roles and the merge parity example.
+
 | Level | Required checks |
 | --- | --- |
 | L1 contracts | Registration, input validation, duplicate candidates, reordered variable-length metadata, invalid modes, and compatibility with ordinary pooling and Beam. |

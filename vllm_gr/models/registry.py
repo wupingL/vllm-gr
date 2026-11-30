@@ -25,16 +25,22 @@ class ScoringModelSpec:
     model_target: str
     candidate_selector: str
     capabilities: tuple[str, ...] = ()
+    kv_connector: str | None = None
+    kv_capabilities: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.architecture or not self.model_type:
             raise ValueError("A scoring model requires an architecture and model type")
-        for target in (self.config_target, self.model_target, self.candidate_selector):
+        targets = (self.config_target, self.model_target, self.candidate_selector)
+        if self.kv_connector is not None:
+            targets += (self.kv_connector,)
+        elif self.kv_capabilities:
+            raise ValueError("Scoring KV capabilities require a connector")
+        for target in targets:
             if len(parts := target.split(":")) != 2 or not all(parts):
                 raise ValueError(f"Invalid scoring import target {target!r}")
-        if any(not cap for cap in self.capabilities) or len(set(self.capabilities)) != len(
-            self.capabilities
-        ):
+        capabilities = self.capabilities + self.kv_capabilities
+        if any(not cap for cap in capabilities) or len(set(capabilities)) != len(capabilities):
             raise ValueError("Scoring capabilities must have unique non-empty identifiers")
 
 

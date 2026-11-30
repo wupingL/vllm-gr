@@ -92,6 +92,16 @@ random weights with explicit pooling and automatic runner selection on
 CUDA and Ascend, plus one checkpoint case per device. Native vLLM and
 accelerator inference remain unverified in the local environment.
 
+## Separate prefill and decode
+
+The shared-directory V1 connector adds a producer stage and a consumer
+stage. The producer publishes a complete, versioned history snapshot.
+The consumer reads that snapshot and binds paged attention through its
+CUDA or Ascend Provider. The candidate-only prompt keeps native pooling.
+The smoke example starts two engines and compares the consumer's split
+scores with merged scores. It uses a partial final page and duplicate
+candidate IDs.
+
 ## Pending evidence
 
 - Run the seeded dummy-weight smoke case separately on supported CUDA and
@@ -104,8 +114,10 @@ accelerator inference remain unverified in the local environment.
 - Confirm RankMixer's checkpoint input width, feature encoding, padding,
   candidate row mapping, and device MoE support before registering the
   real RankMixer model.
-- Native per-layer attention integration, paged KV, PD split, TP greater
-  than one, candidate parallelism, and Graph replay remain future milestones.
+- Verify PD split numerical parity with the actual CUDA and Ascend
+  operators, including real checkpoint weights and cancellation.
+- Native per-layer attention integration, TP greater than one, candidate
+  parallelism, and Graph replay remain future milestones.
 
 See the [implementation plan](hstu_implementation_plan.md) for the full
 acceptance matrix and the [device smoke test](../../../tests/e2e/test_hstu_pooling_st.py)

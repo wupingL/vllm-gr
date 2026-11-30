@@ -96,6 +96,7 @@ class ScoringBatch:
     request_ids: tuple[str, ...]
     offsets: tuple[int, ...]
     candidate_rows: tuple[CandidateRows, ...]
+    metadata: tuple[Mapping[str, Any] | None, ...] = ()
 
 
 scheduled_scoring_tokens: ContextVar[Mapping[str, int] | None] = ContextVar(
@@ -127,7 +128,14 @@ class ScoringBinding:
                 raise ValueError("GR scoring requires each prompt to be scheduled in full")
             candidates.append(select_candidate_rows(self.selector, params.extra_kwargs, length))
             offsets.append(offsets[-1] + length)
-        token = scoring_batch.set(ScoringBatch(request_ids, tuple(offsets), tuple(candidates)))
+        token = scoring_batch.set(
+            ScoringBatch(
+                request_ids,
+                tuple(offsets),
+                tuple(candidates),
+                tuple(params.extra_kwargs for params in metadata.pooling_params),
+            )
+        )
         try:
             yield
         finally:

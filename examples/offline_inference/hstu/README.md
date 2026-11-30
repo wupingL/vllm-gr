@@ -50,5 +50,35 @@ validate output shape, score range, and candidate order including duplicate IDs.
 Numerical parity requires an independent RecSDK reference with matching
 weights and input.
 
+### Separate prefill and decode
+
+Add `--pd-split` to the random-weight command to run two separate engines
+sequentially. The producer writes all layers of history KV and shuts down.
+The consumer reads the returned history handle, scores the candidate-only
+prompt with paged attention, and checks the resulting scores against PD
+merge on the same consumer. The input crosses a 32-token page boundary
+and includes duplicate candidates.
+
+Applications can keep the engines running separately and call
+`history_transfer_config(cache_dir, cache_version, "kv_producer")` and
+`history_transfer_config(cache_dir, cache_version, "kv_consumer")`.
+Use `prefill_history()` and pass its result to `rank_from_history()`.
+`kv_both` enables both stages for one engine, which also accepts ordinary
+merged requests. Set block size to 32 or 64 and use the same model weights,
+dtype, vocabulary, and version ID for both engines.
+
+The connector uses a trusted shared directory that supports hard links and
+publishes each complete safetensors snapshot atomically. The caller owns
+retention and removes snapshots after all readers finish. Retry prefill
+with a fresh handle through `prefill_history()`. Missing, incompatible,
+or incomplete snapshots fail the decode. A cancelled request may leave a
+published snapshot, so clean up expired files as part of directory
+retention. The example scopes all snapshots to a temporary directory.
+
+The device smoke suite selects this path with `-k "pd and split"`.
+Host tests exercise page packing and cache storage
+with CPU tensors. Device parity requires the real CUDA or Ascend
+paged attention operator.
+
 See the [implementation plan](../../../docs/design/feature/hstu_implementation_plan.md)
 and [validation status](../../../docs/design/feature/hstu_validation_status.md).
