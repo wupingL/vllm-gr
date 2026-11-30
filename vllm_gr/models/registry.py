@@ -73,9 +73,11 @@ def register_scoring_model(spec: ScoringModelSpec) -> None:
 
 
 def register_builtin_scoring_models() -> None:
+    from vllm_gr.models.dlrm_v3_hstu import DLRM_V3_HSTU_SCORING
     from vllm_gr.models.hstu import HSTU_SCORING
 
     register_scoring_model(HSTU_SCORING)
+    register_scoring_model(DLRM_V3_HSTU_SCORING)
 
 
 def scoring_model_for_config(config: Any) -> ScoringModelSpec | None:

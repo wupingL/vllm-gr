@@ -1,0 +1,14 @@
+{
+  "model_type": "dlrm_v3_hstu",
+  "architectures": ["DLRMv3HSTUForRanking"],
+  "hidden_size": 64,
+  "num_attention_heads": 2,
+  "num_hidden_layers": 1,
+  "head_dim": 32,
+  "value_head_dim": 32,
+  "embedding_dim": 64,
+  "preprocessor_dim": 64,
+  "max_position_embeddings": 128,
+  "max_candidates": 8,
+  "dtype": "bfloat16"
+}
