@@ -32,8 +32,15 @@ patches:
     engine, so it is cleared when the GR Worker installs the platform and again when the GR model load
     ends, whether or not the load succeeded. The installed platform must extend the process's vendor
     platform, which is recorded for state vLLM caches per platform class. Non-worker processes keep the
-    vendor platform and the CUSTOM registry is never claimed
+    vendor platform and the CUSTOM registry is never claimed.
+    The general plugin also registers HSTU. Both plugin and EngineCore initialization
+    install idempotent ranking wrappers through the selected platform.
+  ranking_owners:
+    cuda: vllm_gr/platforms/cuda/platform.py
+    ascend: vllm_gr/platforms/ascend/platform.py
   validator_or_test:
+  - tests/v1/worker/test_hstu_ranking.py::test_native_wrappers
+  - tests/e2e/test_hstu_ranking.py
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
   - tests/integration/test_attention_backend_npu.py
@@ -47,10 +54,11 @@ patches:
   - engine_core
   - worker
   target: vllm.platforms.current_platform (GR Worker processes) and the native Platform.get_attn_backend_cls
-    contract through vLLM's attention selector
+    contract through vLLM's attention selector, plus V2 GPUModelRunner and NPUModelRunner
+    execute_model, prepare_inputs and sample_tokens, CUDA add_requests and Ascend _dummy_sampler_run
   risk: high
   contract: plugin-entrypoint
-  removal_condition: runtime patch installation is no longer required
+  removal_condition: native platform selection and V2 request and score hooks cover GR dispatch
 - id: GR-PATCH-003
   scope: core
   backend_id: null
@@ -97,7 +105,10 @@ patches:
     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
     local admission before publication asks the selected platform and never infers capabilities from device names.
     For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
+    Ranking defaults apply to registered models even without GR settings. With GR settings,
+    local model detection can also select the GR Worker before native configuration.
   validator_or_test:
+  - tests/engine/test_hstu_config.py
   - vllm_gr.engine.arg_utils.validate_engine_args_patch
   - tests/engine/test_native_engine_args_example.py
   - tests/v1/attention/test_attention_backend_custom.py
@@ -193,7 +204,9 @@ patches:
     The Beam scheduler lifecycle supplies computed blocks and reclaims idle history during native allocation.
     If unused pages of the warm hit prevent a first Prefill allocation, it can replan once for cold Prefill.
     It publishes history after Worker retirement and preserves directory pins on failed native resets.
+    A registered ranking model with prompt scores bypasses Beam handling and finishes without Decode.
   validator_or_test:
+  - tests/v1/engine/test_hstu_scheduler.py
   - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
   - tests/v1/engine/test_gr_async_scheduler.py
   - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
@@ -208,7 +221,7 @@ patches:
     with schedule-scoped KVCacheManager.allocate_slots and KVCacheManager.get_computed_blocks
   risk: critical
   contract: scheduler-contract
-  removal_condition: explicit upstream scheduler metadata hooks carry grouped Beam state
+  removal_condition: upstream scheduler hooks carry grouped Beam state and terminal ranking scores
 - id: GR-PATCH-015
   scope: core
   backend_id: null

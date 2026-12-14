@@ -80,6 +80,13 @@ the process's vendor platform, which is recorded for state vLLM caches per
 platform class. Non-worker processes keep the vendor platform and the CUSTOM
 registry is never claimed.
 
+The general plugin registers HSTU with Transformers and vLLM. It and the
+EngineCore initializer ask the selected platform to wrap V2 `execute_model`,
+`prepare_inputs` and `sample_tokens` once. CUDA also wraps `add_requests`.
+Ascend records new requests at execution and skips `_dummy_sampler_run` for
+ranking. The wrappers delegate ordinary requests to the original methods.
+See the [ranking hook tests](../../tests/v1/worker/test_hstu_ranking.py).
+
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 ### GR-PATCH-003 — FlatLogprobs Fast Append Override
@@ -137,6 +144,12 @@ GR serve and `GRLLM` pass a validated snapshot through native
 `EngineArgs.additional_config`. The `create_engine_config` hook finalizes
 platform settings, selects the native `worker_cls` unless explicitly specified,
 and publishes compact Beam admission limits before Worker startup.
+
+For a local ranking model with GR settings, early detection can select the
+GR Worker. After native configuration, both paths use the resolved model type
+to disable chunked prefill and prefix caching and select the generate runner
+with one logprob. Ascend disables async scheduling and requires TP=1.
+See the [configuration tests](../../tests/engine/test_hstu_config.py).
 
 ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
 
@@ -222,6 +235,11 @@ Risk: `critical`; process roles: `engine_core`
 Scheduling attaches Beam stage and retirement metadata to native scheduler
 outputs. Logical token accounting and outstanding worker receipts must agree
 before the next owner can be admitted.
+
+For a registered ranking model with prompt scores, `update_from_output`
+clears pending token reservations and finishes scored requests with STOP
+and no generated tokens. The [ranking scheduler tests](../../tests/v1/engine/test_hstu_scheduler.py)
+check client routing and cleanup.
 
 ### GR-PATCH-015 — Sliced Vocabulary Projection
 
