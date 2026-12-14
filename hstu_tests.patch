@@ -1,0 +1,2526 @@
+diff --git a/tests/config/test_hstu.py b/tests/config/test_hstu.py
+new file mode 100644
+index 0000000..1337fa4
+--- /dev/null
++++ b/tests/config/test_hstu.py
+@@ -0,0 +1,123 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""HSTU config parsing and registry classification without device imports."""
++
++from types import SimpleNamespace
++
++import pytest
++
++from vllm_gr.models.config.hstu import HSTUConfig, HSTUEmbeddingConfig, RankingConfig
++from vllm_gr.models.registry import MODEL_REGISTRY, ranking_model_registration
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++def test_config_round_trip() -> None:
++    cfg = HSTUConfig(max_seq_len=120, input_item_vocab_size=100)
++    assert cfg.max_position_embeddings == 120
++    assert cfg.action_weights == [1, 2, 4, 8, 16]
++    data = cfg.to_dict()
++    assert data["model_type"] == "hstu"
++    tables = data["task_config"]["embedding_configs"]
++    assert [(t["table_name"], t["vocab_size"], t["dim"]) for t in tables] == [
++        ("item", 4096, 512),
++        ("user", 1024, 512),
++        ("category", 128, 512),
++    ]
++    restored = HSTUConfig.from_dict(data)
++    assert restored.task_config == cfg.task_config
++    assert restored.input_item_vocab_size == 100
++    assert HSTUConfig(max_seq_len=1, max_position_embeddings=32).max_position_embeddings == 32
++    assert HSTUConfig().input_item_vocab_size == 4096
++
++
++@pytest.mark.parametrize("bad", [True, 0, -2, "2", 1.5])
++def test_embedding_dimensions_are_positive_integers(bad) -> None:
++    with pytest.raises(ValueError, match="vocab_size"):
++        HSTUEmbeddingConfig("item", bad, 16)
++    with pytest.raises(ValueError, match="dim"):
++        HSTUEmbeddingConfig("user", 16, bad)
++    with pytest.raises(ValueError, match="input_item_vocab_size"):
++        HSTUConfig(input_item_vocab_size=bad)
++
++
++def test_required_embedding_tables() -> None:
++    with pytest.raises(ValueError, match="non-empty"):
++        HSTUEmbeddingConfig("", 1, 2)
++    item = HSTUEmbeddingConfig("item", 1, 2)
++    with pytest.raises(ValueError, match="unique"):
++        RankingConfig(embedding_configs=[item, item])
++    for missing in ("item", "user", "category"):
++        tables = [t for t in RankingConfig().embedding_configs if t.table_name != missing]
++        with pytest.raises(ValueError, match=missing):
++            HSTUConfig(task_config=RankingConfig(tables))
++
++
++def test_embedding_mixed_declarations() -> None:
++    """Dicts and dataclasses mix, an extra table survives, order is kept."""
++    brand = HSTUEmbeddingConfig(table_name="brand", vocab_size=9, dim=2)
++    cfg = HSTUConfig(
++        task_config={
++            "embedding_configs": [
++                {"table_name": "user", "vocab_size": 4, "dim": 2},
++                brand,
++                {"table_name": "item", "vocab_size": 10, "dim": 2},
++                {"table_name": "category", "vocab_size": 3, "dim": 2},
++            ]
++        }
++    )
++    assert [t.table_name for t in cfg.task_config.embedding_configs] == [
++        "user",
++        "brand",
++        "item",
++        "category",
++    ]
++    assert cfg.embedding_config("brand") == brand
++    assert cfg.embedding_config("item").vocab_size == 10
++    assert cfg.input_item_vocab_size == 10
++
++    data = cfg.to_dict()
++    assert data["task_config"]["embedding_configs"][1] == {
++        "table_name": "brand",
++        "vocab_size": 9,
++        "dim": 2,
++    }
++    restored = HSTUConfig.from_dict(data)
++    assert [t.table_name for t in restored.task_config.embedding_configs] == [
++        "user",
++        "brand",
++        "item",
++        "category",
++    ]
++    assert restored.embedding_config("brand") == brand
++
++    with pytest.raises(ValueError, match="'device'"):
++        cfg.embedding_config("device")
++    # An extra table does not relax the duplicate-name rule.
++    with pytest.raises(ValueError, match="unique"):
++        HSTUConfig(
++            task_config={
++                "embedding_configs": [
++                    {"table_name": "item", "vocab_size": 1, "dim": 2},
++                    {"table_name": "user", "vocab_size": 1, "dim": 2},
++                    {"table_name": "category", "vocab_size": 1, "dim": 2},
++                    brand,
++                    brand,
++                ]
++            }
++        )
++
++
++def test_registry_scope() -> None:
++    cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=HSTUConfig()))
++    entry = ranking_model_registration(cfg)
++    assert entry is MODEL_REGISTRY["hstu"]
++    assert entry.config_cls is HSTUConfig
++    assert entry.max_ranking_uids == 1 and entry.publishes_ranking_attention_metadata
++    assert entry.architectures["HSTUForCausalLM"] == "vllm_gr.models.model.hstu:HSTUForCausalLM"
++    assert entry.attention_backends["cuda"].endswith(".CudaHSTUAttentionBackend")
++    assert entry.attention_backends["ascend"].endswith(".AscendHSTUAttentionBackend")
++    cfg.model_config.hf_config = SimpleNamespace(model_type="other")
++    assert ranking_model_registration(cfg) is None
++    assert ranking_model_registration(None) is None
+diff --git a/tests/e2e/test_hstu_ranking.py b/tests/e2e/test_hstu_ranking.py
+new file mode 100644
+index 0000000..624187a
+--- /dev/null
++++ b/tests/e2e/test_hstu_ranking.py
+@@ -0,0 +1,296 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Run a converted HSTU model in an isolated offline V2 process."""
++
++import csv
++import hashlib
++import json
++import math
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++import torch
++
++from tests.helpers.paths import REPO_ROOT
++
++pytestmark = [pytest.mark.l3, pytest.mark.model_test, pytest.mark.timeout(600)]
++
++# BF16 ranking scores are compared per candidate position, not just as a Top-K
++# ordering: |actual - reference| <= atol + rtol * |reference|.
++_PARITY_ATOL = _PARITY_RTOL = 0.02
++_TIE = 1e-6
++
++
++@pytest.mark.parametrize(
++    ("device", "flags"),
++    [
++        pytest.param("gpu", [], marks=pytest.mark.gpu_test, id="cuda-sync"),
++        pytest.param("gpu", ["--async"], marks=pytest.mark.gpu_test, id="cuda-async"),
++        pytest.param("npu", [], marks=pytest.mark.npu_test, id="ascend-sync"),
++    ],
++)
++def test_offline_ranking(tmp_path, device, flags):
++    if device == "gpu" and not torch.cuda.is_available():
++        pytest.skip("requires CUDA")
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("requires Ascend")
++        from vllm_ascend.utils import get_ascend_device_type
++
++        kind = get_ascend_device_type()
++        if "a5" not in str(getattr(kind, "name", kind)).lower():
++            pytest.skip("requires Ascend A5")
++    model = os.getenv("HSTU_MODEL_PATH")
++    if not model:
++        pytest.skip("set HSTU_MODEL_PATH to a converted HSTU directory")
++    path = Path(model).resolve()
++    cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
++    assert cfg["model_type"] == "hstu" and not cfg.get("use_random_model")
++    assert (path / "model.safetensors").is_file()
++    item_vocab = next(
++        t["vocab_size"]
++        for t in cfg["task_config"]["embedding_configs"]
++        if t["table_name"] == "item"
++    )
++    dataset = tmp_path / "seq.csv"
++    with dataset.open("w", newline="", encoding="utf-8") as handle:
++        csv.writer(handle).writerows(
++            [["user_id", "video_id", "action_weights"], [9, "[1,2,7,8]", "[1,3]"]]
++        )
++    report = tmp_path / "result.json"
++    cmd = [
++        sys.executable,
++        "-m",
++        "examples.offline_inference.ranking.offline_ranking",
++        "--model-path",
++        str(path),
++        "--device",
++        device,
++        "--dataset",
++        str(dataset),
++        "--history-length",
++        "2",
++        "--candidate-length",
++        "2",
++        "--batch-size",
++        "2",
++        "--top-k",
++        "2",
++        "--runs",
++        "2",
++        "--warmup-runs",
++        "1",
++        "--output-json",
++        str(report),
++        *flags,
++    ]
++    proc = subprocess.run(
++        cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=550, check=False
++    )
++    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
++    data = json.loads(report.read_text(encoding="utf-8"))
++    assert data["prompt_tokens"] == 6 and data["device"] == device
++    assert data["user_id"] == 9, "the report names the user that was scored"
++    assert [row["returned_candidates"] for row in data["run_details"]] == [4, 4]
++    results = [
++        json.loads(line)
++        for line in proc.stdout.splitlines()
++        if line.startswith("{") and '"top_candidates"' in line
++    ]
++    assert len(results) == 2 and len({row["request_id"] for row in results}) == 2
++    for row in results:
++        candidates = row["top_candidates"]
++        assert sorted(c["item_id"] for c in candidates) == sorted([7 % item_vocab, 8 % item_vocab])
++        scores = [c["score"] for c in candidates]
++        assert scores == sorted(scores, reverse=True)
++        assert all(math.isfinite(s) and 0 <= s <= 1 for s in scores)
++
++
++def _digest(path: Path) -> str:
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++def _available(device: str) -> None:
++    if device == "gpu" and not torch.cuda.is_available():
++        pytest.skip("requires CUDA")
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("requires Ascend")
++        from vllm_ascend.utils import get_ascend_device_type
++
++        kind = get_ascend_device_type()
++        if "a5" not in str(getattr(kind, "name", kind)).lower():
++            pytest.skip("requires Ascend A5")
++
++
++def _ranking_run(tmp_path: Path, device: str, model: Path, item_vocab: int) -> dict:
++    """Score sample A twice on this device and return the unsorted candidates."""
++    dataset = tmp_path / "seq.csv"
++    with dataset.open("w", newline="", encoding="utf-8") as handle:
++        csv.writer(handle).writerows(
++            [["user_id", "video_id", "action_weights"], [9, "[1,2,7,8]", "[1,3]"]]
++        )
++    report = tmp_path / "result.json"
++    cmd = [
++        sys.executable,
++        "-m",
++        "examples.offline_inference.ranking.offline_ranking",
++        "--model-path",
++        str(model),
++        "--device",
++        device,
++        "--dataset",
++        str(dataset),
++        "--history-length",
++        "2",
++        "--candidate-length",
++        "2",
++        "--batch-size",
++        "2",
++        "--top-k",
++        "2",
++        "--runs",
++        "1",
++        "--output-json",
++        str(report),
++    ]
++    proc = subprocess.run(
++        cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=550, check=False
++    )
++    assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
++    data = json.loads(report.read_text(encoding="utf-8"))
++    assert data["device"] == device
++    assert [row["returned_candidates"] for row in data["run_details"]] == [4]
++    outputs = [
++        json.loads(line)
++        for line in proc.stdout.splitlines()
++        if line.startswith("{") and '"top_candidates"' in line
++    ]
++    assert len(outputs) == 2
++    assert sorted(c["item_id"] for c in outputs[0]["top_candidates"]) == sorted(
++        [7 % item_vocab, 8 % item_vocab]
++    )
++    return {
++        "device": device,
++        "dtype": "bfloat16",
++        "model_sha256": _digest(model / "model.safetensors"),
++        "config_sha256": _digest(model / "config.json"),
++        "user_id": data["user_id"],
++        "history_length": data["history_length"],
++        "candidate_length": data["candidate_length"],
++        "batch_size": data["batch_size"],
++        "prompt_tokens": data["prompt_tokens"],
++        "requests": [
++            {
++                "request_id": row["request_id"],
++                "candidates": [
++                    {"item_id": c["item_id"], "score": c["score"]} for c in row["top_candidates"]
++                ],
++            }
++            for row in outputs
++        ],
++    }
++
++
++def _compare(actual: dict, reference: dict) -> list[dict]:
++    """Compare every candidate position and return the largest deviations."""
++    for field in ("model_sha256", "config_sha256", "dtype"):
++        assert actual[field] == reference[field], f"{field} differs from the baseline"
++    for field in ("user_id", "history_length", "candidate_length", "batch_size", "prompt_tokens"):
++        assert actual[field] == reference[field], f"{field} differs from the baseline"
++    actual_requests = {row["request_id"]: row for row in actual["requests"]}
++    reference_requests = {row["request_id"]: row for row in reference["requests"]}
++    assert set(actual_requests) == set(reference_requests)
++
++    deviations = []
++    for request_id, expected_row in reference_requests.items():
++        expected = {c["item_id"]: c["score"] for c in expected_row["candidates"]}
++        measured = {c["item_id"]: c["score"] for c in actual_requests[request_id]["candidates"]}
++        # IDs and counts are exact; only the scores carry a tolerance.
++        assert len(measured) == len(expected) == actual["candidate_length"]
++        assert sorted(measured) == sorted(expected), f"request {request_id} candidates changed"
++        for item_id, score in measured.items():
++            assert math.isfinite(score) and 0.0 <= score <= 1.0
++            deviation = abs(score - expected[item_id])
++            assert deviation <= _PARITY_ATOL + _PARITY_RTOL * abs(expected[item_id]), (
++                f"request {request_id} candidate {item_id}: {score} vs {expected[item_id]}"
++            )
++            deviations.append(
++                {
++                    "request_id": request_id,
++                    "item_id": item_id,
++                    "score": score,
++                    "baseline": expected[item_id],
++                    "deviation": deviation,
++                    "tie": deviation <= _TIE,
++                }
++            )
++    return sorted(deviations, key=lambda row: row["deviation"], reverse=True)
++
++
++@pytest.mark.parametrize(
++    "device",
++    [
++        pytest.param("gpu", marks=pytest.mark.gpu_test, id="cuda"),
++        pytest.param("npu", marks=pytest.mark.npu_test, id="ascend"),
++    ],
++)
++def test_ranking_score_parity(tmp_path, device):
++    """Align every candidate score with a run of the same weights elsewhere.
++
++    ``HSTU_PARITY_BASELINE`` names the JSON artifact recorded on the other
++    platform; the run on this device must reproduce each request's candidate
++    IDs exactly and each candidate's score within the BF16 contract.  Record a
++    baseline with ``HSTU_PARITY_RECORD`` instead of comparing, for example a
++    CUDA run with ``HSTU_PARITY_RECORD=parity_cuda.json`` and an Ascend run
++    with ``HSTU_PARITY_BASELINE=parity_cuda.json``.
++
++    The example replicates one sample across the batch, so this covers request
++    attribution, candidate identity and cross-end numerics; heterogeneous
++    request lengths are covered by the ranking worker and scheduler tests.
++    """
++    baseline_path = os.getenv("HSTU_PARITY_BASELINE")
++    record_path = os.getenv("HSTU_PARITY_RECORD")
++    if not baseline_path and not record_path:
++        pytest.skip(
++            "set HSTU_PARITY_BASELINE to compare, or HSTU_PARITY_RECORD to record a baseline"
++        )
++    _available(device)
++    model = os.getenv("HSTU_MODEL_PATH")
++    if not model:
++        pytest.skip("set HSTU_MODEL_PATH to a converted HSTU directory")
++    path = Path(model).resolve()
++    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
++    item_vocab = next(
++        table["vocab_size"]
++        for table in config["task_config"]["embedding_configs"]
++        if table["table_name"] == "item"
++    )
++
++    artifact = _ranking_run(tmp_path, device, path, item_vocab)
++    if record_path:
++        Path(record_path).resolve().write_text(
++            json.dumps(artifact, indent=2, sort_keys=True) + "\n", encoding="utf-8"
++        )
++        return
++    reference = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
++    deviations = _compare(artifact, reference)
++    print(
++        json.dumps(
++            {
++                "device": device,
++                "baseline_device": reference["device"],
++                "candidates": len(deviations),
++                "ties": sum(row["tie"] for row in deviations),
++                "max_deviation": deviations[0]["deviation"],
++                "worst": deviations[0],
++            },
++            sort_keys=True,
++        )
++    )
+diff --git a/tests/engine/test_hstu_config.py b/tests/engine/test_hstu_config.py
+new file mode 100644
+index 0000000..b36669c
+--- /dev/null
++++ b/tests/engine/test_hstu_config.py
+@@ -0,0 +1,66 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Verify early local detection and late ranking defaults are scoped to HSTU."""
++
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.fixture
++def engine():
++    pytest.importorskip("vllm")
++    from vllm_gr.engine import arg_utils
++
++    return arg_utils
++
++
++def test_local_detection(engine, tmp_path):
++    path = tmp_path / "config.json"
++    for item in (None, "", str(tmp_path), tmp_path):
++        assert not engine._ranking_model_requested(item)
++    for data, expected in [
++        ("{", False),
++        ("{}", False),
++        ('{"model_type":"other"}', False),
++        ('{"model_type":"hstu"}', True),
++    ]:
++        path.write_text(data, encoding="utf-8")
++        assert engine._ranking_model_requested(str(tmp_path)) is expected
++
++
++@pytest.mark.parametrize("name", ["other", "hstu"])
++def test_ranking_defaults(engine, monkeypatch, name):
++    platform = Mock()
++    monkeypatch.setattr(engine, "get_current_gr_platform", lambda required: platform)
++    config = NS(
++        model_config=NS(hf_config=NS(model_type=name), runner_type="auto", max_logprobs=20),
++        cache_config=NS(enable_prefix_caching=True),
++        scheduler_config=NS(enable_chunked_prefill=True),
++    )
++    assert engine._apply_ranking_model_defaults(config) is config
++    ranking = name == "hstu"
++    assert config.scheduler_config.enable_chunked_prefill is not ranking
++    assert config.cache_config.enable_prefix_caching is not ranking
++    assert config.model_config.runner_type == ("generate" if ranking else "auto")
++    assert config.model_config.max_logprobs == (1 if ranking else 20)
++    assert platform.configure_ranking_model.call_count == int(ranking)
++
++
++def test_ascend_policy(engine):
++    from tests.helpers.ascend_platform import AscendGRPlatform
++
++    config = NS(
++        model_config=NS(hf_config=NS(model_type="hstu")),
++        scheduler_config=NS(async_scheduling=True),
++        parallel_config=NS(tensor_parallel_size=1),
++    )
++    AscendGRPlatform.configure_ranking_model(None, config)
++    assert not config.scheduler_config.async_scheduling
++    config.parallel_config.tensor_parallel_size = 2
++    with pytest.raises(ValueError, match="TP=1"):
++        AscendGRPlatform.configure_ranking_model(None, config)
+diff --git a/tests/examples/offline_inference/ranking/test_offline_ranking.py b/tests/examples/offline_inference/ranking/test_offline_ranking.py
+new file mode 100644
+index 0000000..badf12c
+--- /dev/null
++++ b/tests/examples/offline_inference/ranking/test_offline_ranking.py
+@@ -0,0 +1,252 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Host checks for the offline HSTU input and output protocol."""
++
++import csv
++import json
++import os
++import sys
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from examples.offline_inference.ranking import offline_ranking as example
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++def _args(monkeypatch, *options):
++    monkeypatch.setattr(
++        sys, "argv", ["ranking", "--model-path", "model", "--dataset", "x.csv", *options]
++    )
++    return example.parse_args()
++
++
++@pytest.mark.parametrize(
++    ("name", "value"),
++    [
++        ("history-length", "0"),
++        ("candidate-length", "0"),
++        ("top-k", "0"),
++        ("batch-size", "0"),
++        ("runs", "0"),
++        ("max-model-len", "0"),
++        ("warmup-runs", "-1"),
++        ("gpu-memory-utilization", "0"),
++        ("gpu-memory-utilization", "1.5"),
++    ],
++)
++def test_bad_cli(monkeypatch, name, value):
++    with pytest.raises(SystemExit) as exc:
++        _args(monkeypatch, "--" + name, value)
++    assert exc.value.code == 2
++
++
++@pytest.mark.parametrize(("device", "block"), [("gpu", 32), ("npu", 128)])
++def test_engine_args(monkeypatch, device, block):
++    args = _args(monkeypatch, "--device", device, "--batch-size", "3", "--repeat", "2")
++    for key in ("VLLM_GR_TARGET_DEVICE", "CUDA_DEVICE_ORDER", "USE_TF"):
++        monkeypatch.setenv(key, "original")
++    example.configure_runtime(args)
++    assert os.environ["VLLM_GR_TARGET_DEVICE"] == ("cuda" if device == "gpu" else "npu")
++    assert os.environ["USE_TF"] == "0" and os.environ["CUDA_DEVICE_ORDER"] == "original"
++    kwargs = example.engine_kwargs(args, 4096)
++    assert args.runs == 2 and kwargs["block_size"] == block
++    assert kwargs["max_num_batched_tokens"] == 3896 * 3
++    assert kwargs["max_num_seqs"] == 3 and kwargs["skip_tokenizer_init"]
++    assert kwargs["enforce_eager"] and not kwargs["async_scheduling"]
++    assert not kwargs["enable_chunked_prefill"] and not kwargs["enable_prefix_caching"]
++    # A shared device is the reason the flag exists, so it has to reach the
++    # engine instead of staying in the argument namespace.
++    assert kwargs["gpu_memory_utilization"] == 0.9
++    shared = example.engine_kwargs(_args(monkeypatch, "--gpu-memory-utilization", "0.6"), 4096)
++    assert shared["gpu_memory_utilization"] == 0.6
++
++
++@pytest.mark.parametrize("flag", ["--async", "--enable-graph"])
++def test_device_options(monkeypatch, flag):
++    with pytest.raises(ValueError, match="Ascend"):
++        example.engine_kwargs(_args(monkeypatch, "--device", "npu", flag), 4096)
++    kwargs = example.engine_kwargs(_args(monkeypatch, flag), 4096)
++    if flag == "--async":
++        assert kwargs["async_scheduling"]
++    else:
++        assert not kwargs["enforce_eager"]
++        assert kwargs["compilation_config"] == {"cudagraph_mode": "FULL_DECODE_ONLY"}
++
++
++def test_config_precedence(tmp_path):
++    path = tmp_path / "config.json"
++    data = {
++        "task_config": {"embedding_configs": [{"table_name": "item", "vocab_size": 10}]},
++        "max_model_len": 11,
++        "max_seq_len": 22,
++        "max_position_embeddings": 33,
++        "vocab_size": 18,
++        "action_weights": [1, 2],
++    }
++    path.write_text(json.dumps(data), encoding="utf-8")
++    assert example._config_path(tmp_path) == example._config_path(path) == path
++    assert example._item_vocab_size(path) == 10
++    assert example._action_vocab_size(path, 10) == 8 and example._model_max_len(path) == 11
++    del data["vocab_size"], data["max_model_len"]
++    path.write_text(json.dumps(data), encoding="utf-8")
++    assert example._action_vocab_size(path, 10) == 4 and example._model_max_len(path) == 22
++    path.write_text("{}", encoding="utf-8")
++    with pytest.raises(ValueError, match="positive item"):
++        example._item_vocab_size(path)
++    assert example._model_max_len(path) is None
++    assert example._action_vocab_size(path, 10) == 32
++
++
++@pytest.mark.parametrize(
++    ("items", "actions", "tokens"),
++    [
++        ([11, 2, 7, 18], [1, 35, 5, 5, 9], [1, 11, 2, 13, 7, 8]),
++        ([1, 2], [], [1, 10, 2, 10, 1, 2]),
++        ([1, 2, 7, 8], [1], [1, 11, 2, 10, 7, 8]),
++    ],
++)
++def test_csv_encoding(tmp_path, items, actions, tokens):
++    path = tmp_path / "seq.csv"
++    with path.open("w", encoding="utf-8", newline="") as handle:
++        csv.writer(handle).writerows(
++            [["user_id", "video_id", "action_weights"], [9, json.dumps(items), json.dumps(actions)]]
++        )
++    result = example.load_example_request(
++        path, history_length=2, candidate_length=2, item_vocab_size=10
++    )
++    assert result == (tokens, {"uid": [9], "candidate_num": [2]})
++
++
++@pytest.mark.parametrize(
++    ("data", "match"),
++    [
++        ("user_id\n1\n", "required columns"),
++        ("user_id,video_id\n9,[]\n", "no usable"),
++        ("user_id,video_id\n1,3\n", "JSON list"),
++        ("user_id,video_id\n1,[\n", "Expecting value"),
++    ],
++)
++def test_bad_csv(tmp_path, data, match):
++    path = tmp_path / "seq.csv"
++    params = {"history_length": 1, "candidate_length": 1, "item_vocab_size": 8}
++    with pytest.raises(IsADirectoryError):
++        example.load_example_request(tmp_path, **params)
++    with pytest.raises(FileNotFoundError):
++        example.load_example_request(path, **params)
++    path.write_text(data, encoding="utf-8")
++    with pytest.raises(ValueError, match=match):
++        example.load_example_request(path, **params)
++
++
++def test_csv_uid_grouping_and_action_alignment(tmp_path):
++    """A multi-row CSV picks one user and keeps every action on its own row.
++
++    Item ids are below ``item_vocab_size`` (V=10) so the encoded action token is
++    ``10 + action``: item 1 without an action is ``[1, 10]`` and item 2 with
++    action 3 is ``[2, 13]``.
++    """
++
++    def encode(rows, uid=None):
++        path = tmp_path / "seq.csv"
++        with path.open("w", encoding="utf-8", newline="") as handle:
++            writer = csv.writer(handle)
++            writer.writerow(["user_id", "video_id", "action_weights"])
++            for row_uid, items, actions in rows:
++                writer.writerow([row_uid, json.dumps(items), json.dumps(actions)])
++        return example.load_example_request(
++            path, history_length=2, candidate_length=2, item_vocab_size=10, uid=uid
++        )
++
++    # The first row has no actions: it pads zero for item 1 and must not pull
++    # the second row's action back onto it.
++    assert encode([(9, [1], []), (9, [2, 7, 8], [3])]) == (
++        [1, 10, 2, 13, 7, 8],
++        {"uid": [9], "candidate_num": [2]},
++    )
++    assert encode([(9, [1], [3]), (9, [2, 7, 8], [])]) == (
++        [1, 13, 2, 10, 7, 8],
++        {"uid": [9], "candidate_num": [2]},
++    )
++    # A row that over-supplies actions is still cropped to its own item count,
++    # and a short row pads rather than borrowing the next row's actions.
++    assert encode([(9, [1], [3, 4]), (9, [2], []), (9, [7, 8], [5])]) == (
++        [1, 13, 2, 10, 7, 8],
++        {"uid": [9], "candidate_num": [2]},
++    )
++    # Two users interleaved in one CSV: every row of the first user is kept and
++    # the other user's items never reach the request or its UID.
++    two_users = [(7, [1, 2], [1, 2]), (8, [3, 4], [3, 4]), (7, [5, 6], [3, 4])]
++    assert encode(two_users) == (
++        [1, 11, 2, 12, 5, 6],
++        {"uid": [7], "candidate_num": [2]},
++    )
++    # The user can be chosen explicitly when the CSV holds several of them.
++    assert encode([(7, [1, 2], [1, 2]), (8, [3, 4, 7, 8], [3])], uid=8) == (
++        [3, 13, 4, 10, 7, 8],
++        {"uid": [8], "candidate_num": [2]},
++    )
++    # A user that is not in the CSV is reported instead of silently reusing
++    # another user's history.
++    with pytest.raises(ValueError, match="no rows for user_id 11"):
++        encode([(9, [1], [])], uid=11)
++
++
++def test_score_formats_and_topk(capsys):
++    out = SimpleNamespace(
++        request_id="a",
++        prompt_token_ids=[9, 10, 7, 8, 7],
++        prompt_logprobs=[None, {1: SimpleNamespace(logprob=0.1)}, 0.25, 0.75, 0.75],
++    )
++    assert example._candidate_ranking_values(out, 3) == [0.25, 0.75, 0.75]
++    out.prompt_logprobs = torch.tensor([[0.1], [0.25], [0.75], [0.75]])
++    example.print_results([out], 3, 4)
++    result = json.loads(capsys.readouterr().out.splitlines()[-1])
++    assert result["request_id"] == "a"
++    assert result["top_candidates"] == [
++        {"item_id": 8, "score": 0.75},
++        {"item_id": 7, "score": 0.75},
++        {"item_id": 7, "score": 0.25},
++    ]
++    for invalid in (None, [0.5]):
++        out.prompt_logprobs = invalid
++        with pytest.raises(RuntimeError, match="ranking values"):
++            example.print_results([out], 3, 1)
++
++
++def test_report_math(monkeypatch):
++    args = _args(
++        monkeypatch,
++        "--runs",
++        "2",
++        "--batch-size",
++        "2",
++        "--warmup-runs",
++        "1",
++        "--candidate-length",
++        "2",
++        "--uid",
++        "9",
++    )
++    report = example.benchmark_report(
++        args,
++        prompt_tokens=3698,
++        max_model_len=4096,
++        latencies_ms=[30.0, 10.0],
++        returned_candidates=[4, 4],
++    )
++    assert report["batch_latency_ms"] == {
++        "min": 10.0,
++        "max": 30.0,
++        "mean": 20.0,
++        "p50": 20.0,
++        "p95": 29.0,
++    }
++    assert report["user_id"] == 9, "the scored user is recorded with the report"
++    assert report["gpu_memory_utilization"] == 0.9, "the memory budget is recorded too"
++    assert report["total_timed_seconds"] == pytest.approx(0.04)
++    assert report["requests_per_second"] == 100 and report["candidates_per_second"] == 200
++    assert [r["batch_latency_ms"] for r in report["run_details"]] == [30.0, 10.0]
+diff --git a/tests/kernels/attention/test_hstu_attention.py b/tests/kernels/attention/test_hstu_attention.py
+new file mode 100644
+index 0000000..cdb6bfc
+--- /dev/null
++++ b/tests/kernels/attention/test_hstu_attention.py
+@@ -0,0 +1,244 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Compare packed ranking attention with per-request FP32 SiLU attention."""
++
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++pytestmark = pytest.mark.l2
++
++# Folded rows of sample A (context, two history items, two candidates) followed
++# by sample B (context, one history item, one candidate).
++_ROWS = 8
++_HEADS = 4
++_HEAD_DIM = 128
++_CANDIDATE = 3  # first candidate of request A in the folded layout
++
++
++def _reference(q, k, v):
++    outputs = []
++    # Folded lengths 5 and 3 include one user token. A target can see
++    # all history and itself, but no other targets.
++    for start, end, count in [(0, 5, 2), (5, 8, 1)]:
++        idx = torch.arange(end - start)
++        allowed = (idx[:, None] >= idx[None, :]) & (idx[None, :] < end - start - count)
++        allowed.fill_diagonal_(True)
++        scores = (
++            torch.einsum("thd,shd->hts", q[start:end].float(), k[start:end].float()) * 128**-0.5
++        )
++        probs = torch.nn.functional.silu(scores) * allowed / 5
++        outputs.append(torch.einsum("hts,shd->thd", probs, v[start:end].float()))
++    return torch.cat(outputs)
++
++
++@pytest.mark.parametrize(
++    "device",
++    [
++        pytest.param(
++            "cuda",
++            marks=[
++                pytest.mark.gpu_test,
++                pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
++            ],
++        ),
++        pytest.param("npu", marks=pytest.mark.npu_test),
++    ],
++)
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++def test_packed_attention(device, dtype):
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("requires Ascend")
++        from vllm_ascend.utils import get_ascend_device_type
++
++        kind = get_ascend_device_type()
++        if "a5" not in str(getattr(kind, "name", kind)).lower():
++            pytest.skip("HSTU requires Ascend A5")
++        from vllm_gr.v1.attention.backends.ascend.hstu_attn import (
++            AscendHSTUAttentionImpl as Impl,
++        )
++    else:
++        if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
++            pytest.skip("requires CUDA BF16 support")
++        from vllm_gr.v1.attention.backends.cuda.hstu_attn import CudaHSTUAttentionImpl as Impl
++    from vllm_gr.v1.attention.backends import hstu_attn
++
++    gen = torch.Generator().manual_seed(611)
++    cpu = [torch.randn((8, 4, 128), generator=gen).to(dtype) for _ in range(3)]
++    expected = _reference(*cpu)
++    q, k, v = [x.to(device) for x in cpu]
++    impl = Impl(
++        num_heads=4,
++        head_size=128,
++        scale=128**-0.5,
++        num_kv_heads=4,
++        alibi_slopes=None,
++        sliding_window=None,
++        kv_cache_dtype="auto",
++    )
++    state = hstu_attn.build_hstu_ranking_metadata(
++        torch.tensor([0, 6, 9]), torch.tensor([2, 1]), (9, 12), 1, q.device
++    )
++    meta = SimpleNamespace()
++    hstu_attn.attach_hstu_ranking_metadata(meta, state)
++    out = torch.full_like(q, float("nan"))
++    assert impl.forward(None, q, k, v, torch.empty(0, device=device), meta, out) is out
++    assert torch.isfinite(out).all()
++    tol = 2e-2 if dtype == torch.bfloat16 else 3e-3
++    torch.testing.assert_close(out.cpu().float(), expected, atol=tol, rtol=tol)
++
++
++def _device_impl(device):
++    """Import the platform HSTU implementation or skip on the wrong host."""
++    if device == "npu":
++        pytest.importorskip("torch_npu")
++        if not torch.npu.is_available():
++            pytest.skip("requires Ascend")
++        from vllm_ascend.utils import get_ascend_device_type
++
++        kind = get_ascend_device_type()
++        if "a5" not in str(getattr(kind, "name", kind)).lower():
++            pytest.skip("HSTU requires Ascend A5")
++        from vllm_gr.v1.attention.backends.ascend.hstu_attn import (
++            AscendHSTUAttentionImpl as Impl,
++        )
++    else:
++        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
++            pytest.skip("requires CUDA BF16 support")
++        from vllm_gr.v1.attention.backends.cuda.hstu_attn import (
++            CudaHSTUAttentionImpl as Impl,
++        )
++    return Impl
++
++
++def _ranking_metadata(device):
++    from vllm_gr.v1.attention.backends import hstu_attn
++
++    state = hstu_attn.build_hstu_ranking_metadata(
++        torch.tensor([0, 6, 9]), torch.tensor([2, 1]), (9, 12), 1, torch.device(device)
++    )
++    meta = SimpleNamespace()
++    hstu_attn.attach_hstu_ranking_metadata(meta, state)
++    return meta
++
++
++@pytest.mark.parametrize(
++    "device",
++    [
++        pytest.param(
++            "cuda",
++            marks=[
++                pytest.mark.gpu_test,
++                pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
++            ],
++            id="cuda",
++        ),
++        pytest.param("npu", marks=pytest.mark.npu_test, id="npu"),
++    ],
++)
++def test_candidate_isolation(device):
++    """One candidate's K/V must not reach another row.
++
++    Sample A folds to rows 0-4 (context, history, two candidates) and sample B
++    to rows 5-7.  Perturbing the first candidate of A (row 3) may only change
++    row 3: neither A's history, nor A's other candidate, nor B may move.
++    """
++    Impl = _device_impl(device)
++    torch.manual_seed(611)
++    cpu = [torch.randn((_ROWS, _HEADS, _HEAD_DIM)) for _ in range(3)]
++    query, key, value = [x.to(torch.bfloat16) for x in cpu]
++    reference = _reference(query.float(), key.float(), value.float())
++
++    impl = Impl(
++        num_heads=_HEADS,
++        head_size=_HEAD_DIM,
++        scale=_HEAD_DIM**-0.5,
++        num_kv_heads=_HEADS,
++        alibi_slopes=None,
++        sliding_window=None,
++        kv_cache_dtype="auto",
++    )
++    meta = _ranking_metadata(device)
++
++    def run(q, k, v):
++        tensors = [x.to(device) for x in (q, k, v)]
++        out = torch.full_like(tensors[0], float("nan"))
++        assert impl.forward(None, *tensors, torch.empty(0, device=device), meta, out) is out
++        return out.cpu().float()
++
++    base = run(query, key, value)
++    assert torch.isfinite(base).all() and base.count_nonzero() > 0.5 * base.numel()
++    torch.testing.assert_close(base, reference, atol=2e-2, rtol=2e-2)
++
++    pert_key, pert_value = key.clone(), value.clone()
++    pert_key[_CANDIDATE] = key[_CANDIDATE] * 4 + 3
++    pert_value[_CANDIDATE] = value[_CANDIDATE] * 4 + 3
++    perturbed = run(query, pert_key, pert_value)
++    assert torch.isfinite(perturbed).all()
++
++    # The perturbation is well scoped in exact arithmetic: only row 3 moves.
++    expected = _reference(query.float(), pert_key.float(), pert_value.float())
++    assert torch.equal(expected[:_CANDIDATE], reference[:_CANDIDATE])
++    assert torch.equal(expected[_CANDIDATE + 1 :], reference[_CANDIDATE + 1 :])
++    assert not torch.equal(expected[_CANDIDATE], reference[_CANDIDATE])
++    torch.testing.assert_close(perturbed, expected, atol=2e-2, rtol=2e-2)
++
++    # The perturbed candidate itself must show an observable change, otherwise
++    # the isolation assertions below would pass on a dead kernel.
++    changed = (perturbed[_CANDIDATE] - base[_CANDIDATE]).abs().max()
++    assert changed > 1e-2 * base[_CANDIDATE].abs().max()
++
++    others = [row for row in range(_ROWS) if row != _CANDIDATE]
++    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
++
++
++@pytest.mark.npu_test
++def test_ascend_candidate_limit(monkeypatch):
++    """Ascend rejects more than 512 candidates before reaching the operator."""
++    pytest.importorskip("torch_npu")
++    if not torch.npu.is_available():
++        pytest.skip("requires Ascend")
++    from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
++
++    from vllm_gr.v1.attention.backends import hstu_attn
++    from vllm_gr.v1.attention.backends.ascend import hstu_attn as ascend
++
++    kernel = Mock()
++    monkeypatch.setattr(ascend, "_hstu_forward_v2", kernel)
++    # The vendor metadata build needs a live Ascend cache layout; only the
++    # candidate-count guard that wraps it is under test here.
++    monkeypatch.setattr(
++        AscendAttentionMetadataBuilder,
++        "build",
++        lambda self, **kwargs: SimpleNamespace(additional_metadata={}),
++    )
++    builder = object.__new__(ascend.AscendHSTUAttentionMetadataBuilder)
++    builder.aot_schedule = False
++    builder._ranking = None
++    builder._ranking_context_len_cache = 1  # one context token per request
++
++    def build(counts):
++        builder._ranking = (torch.tensor(counts), tuple(range(len(counts))))
++        query_start_loc = torch.tensor(
++            [0, *[2 + count for count in counts]], dtype=torch.int32, device="npu"
++        )
++        common = SimpleNamespace(query_start_loc=query_start_loc)
++        metadata = builder.build(common_prefix_len=0, common_attn_metadata=common, fast_build=False)
++        return hstu_attn.get_hstu_ranking_metadata(metadata)
++
++    # 511 and 512 candidates still build (one history item, folded length +1).
++    for count in (1, 511, 512):
++        state = build([count])
++        assert state is not None
++        assert state.num_targets.tolist() == [count]
++        assert state.max_seq_len == 2 + count
++
++    for counts in ([513], [1, 513], [513, 1]):
++        with pytest.raises(ValueError, match="candidate_num <= 512"):
++            build(counts)
++    kernel.assert_not_called()
+diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
+new file mode 100644
+index 0000000..55e3206
+--- /dev/null
++++ b/tests/models/test_hstu_weights.py
+@@ -0,0 +1,258 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Exercise HSTU loading and input assembly without creating a distributed group."""
++
++import os
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++import torch
++from safetensors.torch import load_file
++from torch import nn
++
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = pytest.mark.cpu_test
++
++
++@pytest.fixture
++def hstu():
++    pytest.importorskip("vllm")
++    from vllm_gr.models.model import hstu
++
++    return hstu
++
++
++def _model(hstu):
++    model = hstu.HSTUForCausalLM.__new__(hstu.HSTUForCausalLM)
++    nn.Module.__init__(model)
++    model.config = HSTUConfig(
++        task_config={
++            "embedding_configs": [
++                {"table_name": name, "vocab_size": size, "dim": 2}
++                for name, size in (("item", 10), ("user", 4), ("category", 3))
++            ]
++        }
++    )
++    model.fc = nn.Linear(2, 3, bias=False)
++    model.register_buffer("mask", torch.zeros(2))
++    return model
++
++
++@pytest.mark.l1
++def test_default_buffer_and_unknown(hstu, monkeypatch):
++    model = _model(hstu)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    warn = Mock()
++    monkeypatch.setattr(hstu.logger, "warning", warn)
++    weight = torch.arange(6.0).reshape(3, 2)
++    loaded = model.load_weights(
++        iter([("", weight), ("extra", weight), ("fc.weight", weight), ("mask", torch.ones(2))])
++    )
++    assert loaded == {"fc.weight", "mask"}
++    assert torch.equal(model.fc.weight, weight) and model.mask.tolist() == [1, 1]
++    assert warn.call_count == 1 and "extra" in warn.call_args.args
++    assert model.load_weights([]) == set()
++
++
++@pytest.mark.l1
++def test_dummy_weights(hstu, monkeypatch):
++    model = _model(hstu)
++    model.config.use_random_model = True
++    init = Mock()
++    monkeypatch.setattr(hstu, "initialize_single_dummy_weight", init)
++    assert model.load_weights([("unexpected", torch.ones(1))]) is None
++    assert [c.kwargs["name"] for c in init.call_args_list] == ["fc.weight", "mask"]
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("tp", [1, 2, 4])
++def test_projection_layouts(hstu, monkeypatch, tp):
++    class Merged(nn.Linear):
++        output_sizes = [4] * 4
++
++    class Row(nn.Linear):
++        pass
++
++    model = _model(hstu)
++    model.uvqk = Merged(2, 16)
++    model.proj = Row(12, 2, bias=False)
++    monkeypatch.setattr(hstu, "MergedColumnParallelLinear", Merged)
++    monkeypatch.setattr(hstu, "RowParallelLinear", Row)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: tp)
++    data = {
++        "uvqk.weight": torch.arange(32.0).view(16, 2),
++        "uvqk.bias": torch.arange(16.0),
++        "proj.weight": torch.arange(24.0).view(2, 12),
++    }
++    params = dict(model.named_parameters())
++    for name in data:
++        params[name].weight_loader = Mock()
++    assert model.load_weights(data.items()) == set(data)
++    for name in ("uvqk.weight", "uvqk.bias"):
++        calls = params[name].weight_loader.call_args_list
++        assert len(calls) == 4
++        for idx, call in enumerate(calls):
++            param, shard, shard_id = call.args
++            assert param is params[name] and shard_id == idx and shard.is_contiguous()
++            assert torch.equal(shard, data[name][idx * 4 : (idx + 1) * 4])
++    if tp == 1:
++        assert torch.equal(model.proj.weight, data["proj.weight"])
++        model.proj.weight.weight_loader.assert_not_called()
++    else:
++        expected = data["proj.weight"].view(2, 3, tp, -1).transpose(1, 2).reshape(2, 12)
++        model.proj.weight.weight_loader.assert_called_once()
++        assert torch.equal(model.proj.weight.weight_loader.call_args.args[1], expected)
++
++
++@pytest.mark.l1
++def test_prepare_inputs(hstu):
++    model = _model(hstu)
++    model._embedding_collection = hstu.HSTUEmbedding(model.config)
++    emb = model._embedding_collection
++    ids = torch.tensor([1, 11, 2, 13, 7, 8, 3, 10, 4])
++    batch = model._prepare_batch_inputs(
++        ids, torch.tensor([0, 1, 2, 3, 4, 5, 0, 1, 2]), [0, 6, 9], [2, 1], (9, 12)
++    )
++    assert batch.sequence_lengths == [4, 2] and batch.target_counts == [2, 1]
++    assert batch.candidate_ids.tolist() == [7, 8, 4]
++    assert batch.actions.tolist() == [[1, 3, 0, 0], [0, 0, 0, 0]]
++    assert batch.timestamps.tolist() == [[0, 2, 2, 2], [0, 0, 0, 0]]
++    items = torch.tensor([[1, 2, 7, 8], [3, 4, 0, 0]])
++    assert torch.equal(batch.item_embeddings, emb.embed_items(items))
++    assert torch.equal(batch.category_embeddings, emb.embed_categories(items % 3))
++    assert torch.equal(batch.user_embeddings, emb.embed_users(torch.tensor([1, 0])))
++    assert emb.embed_candidates(batch.candidate_ids).shape == (3, 4)
++    with pytest.raises(ValueError, match="pairs"):
++        model._prepare_batch_inputs(ids, torch.arange(9), [0, 5], [2], (9,))
++
++
++@pytest.mark.l1
++def test_scatter_candidates_only(hstu, monkeypatch):
++    from vllm_gr.v1.attention.backends import hstu_attn
++
++    model = _model(hstu)
++    model.model_config = NS(dtype=torch.float16)
++    model._embedding_collection = hstu.HSTUEmbedding(model.config)
++    context = NS(attn_metadata={})
++    monkeypatch.setattr(hstu, "get_forward_context", lambda: context)
++    ids = torch.tensor([1, 11, 2, 13, 7, 8, 3, 10, 4, 0])
++    blank = model(ids, torch.arange(10))
++    assert blank.shape == (10, 1) and blank.dtype == torch.float16 and blank.count_nonzero() == 0
++    state = hstu_attn.build_hstu_ranking_metadata(
++        torch.tensor([0, 6, 9]), torch.tensor([2, 1]), (9, 12), 1, ids.device
++    )
++    meta = NS()
++    hstu_attn.attach_hstu_ranking_metadata(meta, state)
++    context.attn_metadata = {"layer": meta}
++    model.model = Mock(return_value=torch.zeros(3, 2))
++    model._dense_module = Mock(return_value=torch.tensor([[0.25], [0.5], [0.75]]))
++    result = model(ids, torch.arange(10))
++    assert result.flatten().tolist() == [0, 0, 0, 0, 0.25, 0.5, 0, 0, 0.75, 0]
++    assert model.compute_logits(result) is result
++
++
++# Per-layer tensors of the MLCommons checkpoint that `HSTUForCausalLM` does
++# not declare: the model keeps the bias of the fused UVQK projection only, so
++# every other norm and projection bias in the checkpoint has no target.  The
++# contextual projection is a `ReplicatedLinear` without bias, so a checkpoint
++# that carries `_batched_contextual_linear_bias` has no destination for it
++# either.  They are reviewed, and reported rather than silently dropped, by the
++# test below.
++_CHECKPOINT_ONLY = (
++    "_input_layernorm.bias",
++    "_linear_proj.bias",
++    "_output_layernorm.bias",
++)
++_CHECKPOINT_ONLY_NAMES = ("model._input_preprocessor._batched_contextual_linear.bias",)
++
++
++def _load_tp1_model(hstu, config, monkeypatch):
++    """Build the real HSTU module for one tensor-parallel rank on the host."""
++    monkeypatch.setattr(hstu, "current_platform", NS(device_type="cuda"))
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_rank", lambda: 0)
++    monkeypatch.setattr(hstu, "get_model_attention_backend", lambda _config: object())
++
++    class Attention:
++        def __init__(self, *args, **kwargs):
++            del args, kwargs
++
++    monkeypatch.setattr(hstu, "Attention", Attention)
++    vllm_config = NS(model_config=NS(hf_config=config, dtype=torch.bfloat16))
++    # vLLM builds modules under the model dtype: dropout the fp32 default so
++    # plain `torch.nn` submodules (the three lookup tables) match the rest.
++    previous = torch.get_default_dtype()
++    torch.set_default_dtype(torch.bfloat16)
++    try:
++        return hstu.HSTUForCausalLM(vllm_config=vllm_config)
++    finally:
++        torch.set_default_dtype(previous)
++
++
++@pytest.mark.l3
++@pytest.mark.gpu_test
++@pytest.mark.npu_test
++@pytest.mark.timeout(600)
++def test_real_weight_load_tp1(monkeypatch):
++    """Load one converted directory into a TP=1 model and compare every tensor.
++
++    Set ``HSTU_MODEL_PATH`` to the directory ``convert_hstu.py`` wrote.  The
++    model is built for a single tensor-parallel rank, so the merged U/V/Q/K
++    projection must reach its four contiguous row blocks unchanged and the
++    three lookup tables must land verbatim.
++    """
++    model_dir = os.getenv("HSTU_MODEL_PATH")
++    if not model_dir:
++        pytest.skip("set HSTU_MODEL_PATH to a converted HSTU directory")
++    hstu = pytest.importorskip("vllm_gr.models.model.hstu")
++
++    config = hstu.HSTUConfig.from_pretrained(model_dir)
++    assert not config.use_random_model, "loading a dummy-initialised model proves nothing"
++    weights = load_file(os.path.join(model_dir, "model.safetensors"))
++    model = _load_tp1_model(hstu, config, monkeypatch)
++
++    parameters = dict(model.named_parameters())
++    buffers = dict(model.named_buffers())
++    missing = set(parameters) - set(weights)
++    assert not missing, f"converted checkpoint misses {sorted(missing)}"
++    unexpected = set(weights) - set(parameters) - set(buffers)
++    unreviewed = sorted(
++        name
++        for name in unexpected
++        if name not in _CHECKPOINT_ONLY_NAMES
++        and not (name.startswith("model.layers.") and name.endswith(_CHECKPOINT_ONLY))
++    )
++    assert not unreviewed, f"converted checkpoint has model-external tensors {unreviewed}"
++
++    dtype = next(iter(parameters.values())).dtype
++    assert dtype == torch.bfloat16, f"model dtype is {dtype}"
++    for name, value in weights.items():
++        if name in parameters:
++            assert parameters[name].shape == value.shape, f"{name} shape mismatch"
++
++    loaded = model.load_weights(weights.items())
++    # Every parameter is loaded; the reviewed checkpoint-only tensors are the
++    # ones the loader must report as having no destination.
++    assert loaded == set(parameters), "load_weights skipped: " + str(
++        sorted(set(parameters) - (loaded or set()))
++    )
++
++    # Values match after the loader's cast into the model dtype.
++    for name, parameter in parameters.items():
++        expected = weights[name].to(parameter.dtype)
++        torch.testing.assert_close(parameter.detach(), expected, rtol=0, atol=0)
++    for table in ("item", "user", "category"):
++        key = f"_embedding_collection._{table}_embedding.weight"
++        assert key in weights
++        target = parameters[key]
++        assert torch.equal(target.detach(), weights[key].to(target.dtype))
++
++    # U, V, Q, K are one merged projection and one row range each at TP=1; the
++    # loader must not permute them, so the parameter keeps the checkpoint rows.
++    for layer in range(config.num_hidden_layers):
++        key = f"model.layers.{layer}._linear_uvqk.weight"
++        assert torch.equal(parameters[key].detach(), weights[key].to(dtype))
++        assert weights[key].shape[0] == 4 * config.head_dim * config.num_attention_heads
+diff --git a/tests/tools/test_convert_hstu.py b/tests/tools/test_convert_hstu.py
+new file mode 100644
+index 0000000..1d0a308
+--- /dev/null
++++ b/tests/tools/test_convert_hstu.py
+@@ -0,0 +1,633 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Check name, layout and file conversion independently of the vendor runtimes."""
++
++import hashlib
++import json
++import math
++import os
++import sys
++from pathlib import Path
++
++import pytest
++import torch
++from safetensors.torch import load_file
++
++from tools.model_converters import convert_hstu as converter
++
++pytestmark = pytest.mark.cpu_test
++ROOT = "_hstu_transducer."
++LAYER = ROOT + "_stu_module._stu_layers.3."
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize(
++    ("source", "target", "transform"),
++    [
++        (LAYER + "_uvqk_weight", "model.layers.3._linear_uvqk.weight", "transpose"),
++        (LAYER + "_output_weight", "model.layers.3._linear_proj.weight", "transpose"),
++        (LAYER + "_uvqk_beta", "model.layers.3._linear_uvqk.bias", "vector"),
++        (LAYER + "_input_norm_weight", "model.layers.3._input_layernorm.weight", "vector"),
++        (LAYER + "_output_norm_bias", "model.layers.3._output_layernorm.bias", "vector"),
++        (
++            ROOT + "_input_preprocessor._batched_contextual_linear_weights",
++            "model._input_preprocessor._batched_contextual_linear.weight",
++            "squeeze_transpose",
++        ),
++        (
++            ROOT + "_input_preprocessor._batched_contextual_linear_bias",
++            "model._input_preprocessor._batched_contextual_linear.bias",
++            "squeeze_bias",
++        ),
++        (ROOT + "_positional_encoder.w", "model._positional_encoder.w", "copy"),
++        (ROOT + "_output_postprocessor.w", "model._output_postprocessor.w", "copy"),
++        ("_item_embedding_mlp.0.weight", "_dense_module._item_embedding_mlp.0.weight", "copy"),
++        ("_multitask_module.w", "_dense_module._multitask_module.w", "copy"),
++        *[
++            (f"_{t}_embedding.weight", f"_embedding_collection._{t}_embedding.weight", "copy")
++            for t in ("item", "user", "category")
++        ],
++    ],
++)
++def test_convert_entry(source: str, target: str, transform: str) -> None:
++    x = torch.arange(6.0, requires_grad=True)
++    matrix = x.view(2, 3)
++    tensor, expected = {
++        "transpose": (matrix, matrix.T),
++        "vector": (x, x),
++        "copy": (matrix, matrix),
++        "squeeze_transpose": (matrix[None], matrix.T),
++        "squeeze_bias": (x[None], x),
++    }[transform]
++    converted = converter.convert_dense_dict({source: tensor})
++    assert set(converted) == {target}
++    actual = converted[target]
++    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++    assert actual.is_contiguous() and not actual.requires_grad
++    assert actual.data_ptr() != tensor.data_ptr()
++
++
++@pytest.mark.l1
++def test_contextual_projection_matches_reference() -> None:
++    """Conversion keeps the MLCommons projection ``x @ W + b``.
++
++    torchrec stores the batched contextual weight as [1, in, out] and the
++    reference preprocessor computes ``x @ W + b``, while ``ReplicatedLinear``
++    computes ``x @ weight.T + b``.  The user and hidden widths are both 512,
++    so a shape check passes even when the projection is transposed; a
++    non-symmetric weight is what makes the two layouts differ.
++    """
++    generator = torch.Generator().manual_seed(0)
++    width = 512
++    weight = torch.randn(width, width, generator=generator)
++    bias = torch.randn(width, generator=generator)
++    assert not torch.equal(weight, weight.T), "the weight must be non-symmetric"
++
++    converted = converter.convert_dense_dict(
++        {
++            ROOT + "_input_preprocessor._batched_contextual_linear_weights": weight[None],
++            ROOT + "_input_preprocessor._batched_contextual_linear_bias": bias[None],
++        }
++    )
++    name = "model._input_preprocessor._batched_contextual_linear"
++    converted_weight = converted[name + ".weight"]
++    converted_bias = converted[name + ".bias"]
++    # The layout rewrite is exact; only the matmul below needs a tolerance.
++    torch.testing.assert_close(converted_weight, weight.T, rtol=0, atol=0)
++    torch.testing.assert_close(converted_bias, bias, rtol=0, atol=0)
++
++    x = torch.randn(3, width, generator=generator)
++    expected = x @ weight + bias
++    actual = torch.nn.functional.linear(x, converted_weight, converted_bias)
++    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
++
++    # The untransposed layout is what this guard has to keep failing.
++    untransposed = torch.nn.functional.linear(x, weight, bias)
++    assert not torch.allclose(untransposed, expected)
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize(
++    ("keys", "error"),
++    [
++        (["other"], "unrecognised"),
++        ([LAYER + "_mystery_weight"], "unknown STU"),
++        ([LAYER + "_uvqk_beta", LAYER + "_uvqk_bias"], "maps two tensors"),
++    ],
++)
++def test_bad_names(keys, error: str) -> None:
++    with pytest.raises(ValueError, match=error):
++        converter.convert_dense_dict(dict.fromkeys(keys, torch.zeros(1)))
++
++
++def _run(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    checkpoint: dict,
++    *,
++    item: int = 13,
++    user: int = 7,
++    category: int = 3,
++    max_seq_len: int = 64,
++    name: str = "ckpt.pt",
++    out: str = "converted",
++) -> Path:
++    src, dst = tmp_path / name, tmp_path / out
++    torch.save(checkpoint, src)
++    monkeypatch.setattr(
++        sys,
++        "argv",
++        [
++            "convert_hstu",
++            "--checkpoint",
++            str(src),
++            "--output-dir",
++            str(dst),
++            "--item-vocab-size",
++            str(item),
++            "--user-vocab-size",
++            str(user),
++            "--category-vocab-size",
++            str(category),
++            "--max-seq-len",
++            str(max_seq_len),
++        ],
++    )
++    converter.main()
++    return dst
++
++
++@pytest.mark.l2
++@pytest.mark.parametrize("count", [None, -1, 85, 87])
++def test_checkpoint_validation(tmp_path, monkeypatch, count) -> None:
++    data = {} if count is None else {"dense_dict": [] if count < 0 else dict.fromkeys(range(count))}
++    with pytest.raises(ValueError, match="dense_dict" if count in (None, -1) else "expected 86"):
++        _run(tmp_path, monkeypatch, data)
++    assert not (tmp_path / "converted").exists()
++
++
++@pytest.mark.l2
++def test_conversion_artifacts(tmp_path, monkeypatch) -> None:
++    # Synthetic keys exercise file IO and initialization only, not model completeness.
++    dense = {ROOT + f"_positional_encoder.w{i}": torch.tensor([i]) for i in range(86)}
++    path = _run(tmp_path, monkeypatch, {"dense_dict": dense})
++    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
++    assert config["model_type"] == "hstu" and config["architectures"] == ["HSTUForCausalLM"]
++    assert config["max_seq_len"] == 64 and config["vocab_size"] == 45
++    assert not config["use_random_model"] and config["torch_dtype"] == "bfloat16"
++    assert [
++        config[k] for k in ("hidden_size", "num_hidden_layers", "num_attention_heads", "head_dim")
++    ] == [512, 5, 4, 128]
++    weights = load_file(path / "model.safetensors")
++    assert len(weights) == 89
++    for i in range(86):
++        assert weights[f"model._positional_encoder.w{i}"].item() == i
++    _run(tmp_path, monkeypatch, {"dense_dict": dense})
++    second = load_file(path / "model.safetensors")
++    for table, size in (("item", 13), ("user", 7), ("category", 3)):
++        key = f"_embedding_collection._{table}_embedding.weight"
++        assert weights[key].shape == (size, 512)
++        assert torch.equal(weights[key], second[key])
++        assert weights[key].std().item() == pytest.approx(0.02, abs=0.002)
++
++
++# ---------------------------------------------------------------------------
++# P0-01: the whole dense checkpoint, against an independently written map.
++#
++# The geometry below is the one `convert_hstu.main` writes into `config.json`
++# (hidden 512, 5 layers, 4 heads of 128, preprocessor 256, 5 action slots of 8,
++# 8192 position buckets, 2049 time buckets, one task).  Sizes come from the
++# model definition, not from the converter, so a geometry change shows up here.
++#
++# torchrec stores a bias for every projection and normalisation, while
++# `HSTUForCausalLM` declares only the biases it feeds to the kernel.  Those
++# checkpoint-only tensors are listed too: they are part of the 86 tensors the
++# converter must accept, and `test_real_weight_load_tp1` is what proves the
++# converted name set the model actually consumes.
++_HIDDEN = 512
++_HEADS = 4
++_HEAD_DIM = 128
++_LINEAR_DIM = _HEADS * _HEAD_DIM
++_LAYERS = 5
++_PREPROCESSOR = 256
++_ACTION_SLOTS = 5
++_ACTION_DIM = 8
++_ACTION_FLAT = _ACTION_SLOTS * _ACTION_DIM
++_POSITION_BUCKETS = 8192
++_TIME_BUCKETS = 2048 + 1
++_PRE = ROOT + "_input_preprocessor."
++_TABLES = ("item", "user", "category")
++_DENSE_TENSORS = 86
++# Per-layer norm and projection biases: the checkpoint carries them, the model
++# declares no such parameter, so a converted directory is three tensors wider
++# per layer than the model needs.
++_CHECKPOINT_ONLY_BIASES = ("_input_layernorm.bias", "_linear_proj.bias", "_output_layernorm.bias")
++_CHECKPOINT_ONLY = 15
++
++
++def _mlp(
++    source: str,
++    target: str,
++    input_dim: int,
++    hidden_dim: int,
++    output_dim: int,
++    *,
++    output_norm: bool = True,
++) -> list[tuple[str, str, str, tuple[int, ...]]]:
++    """One torchrec SwishLayerNormMLP: projection, norm, projection, norm."""
++    entries = [
++        (source + "0.weight", target + "0.weight", "copy", (hidden_dim, input_dim)),
++        (source + "0.bias", target + "0.bias", "copy", (hidden_dim,)),
++        (source + "1.weight", target + "1.weight", "copy", (hidden_dim,)),
++        (source + "1.bias", target + "1.bias", "copy", (hidden_dim,)),
++        (source + "2.weight", target + "2.weight", "copy", (output_dim, hidden_dim)),
++        (source + "2.bias", target + "2.bias", "copy", (output_dim,)),
++    ]
++    if output_norm:
++        entries += [
++            (source + "3.weight", target + "3.weight", "copy", (output_dim,)),
++            (source + "3.bias", target + "3.bias", "copy", (output_dim,)),
++        ]
++    return entries
++
++
++def _dense_schema() -> list[tuple[str, str, str, tuple[int, ...]]]:
++    """Every dense tensor of the MLCommons HSTU model and its converted name.
++
++    Written from the checkpoint schema and the model geometry: the STU layers
++    move under ``model.layers.<i>`` and swap ``_uvqk``/``_output`` for
++    ``_linear_uvqk``/``_linear_proj``, the batched contextual linear loses its
++    leading batch dimension and is transposed to [out, in], and the two dense
++    heads move under ``_dense_module``.  Everything else only gains a
++    ``model.`` prefix.
++    """
++    entries: list[tuple[str, str, str, tuple[int, ...]]] = [
++        *_mlp(
++            _PRE + "_content_embedding_mlp.",
++            "model._input_preprocessor._content_embedding_mlp.",
++            _HIDDEN,
++            _PREPROCESSOR,
++            _HIDDEN,
++        ),
++        *_mlp(
++            _PRE + "_additional_embedding_mlp.",
++            "model._input_preprocessor._additional_embedding_mlp.",
++            _HIDDEN,
++            _PREPROCESSOR,
++            _HIDDEN,
++        ),
++        *_mlp(
++            _PRE + "_action_embedding_mlp.",
++            "model._input_preprocessor._action_embedding_mlp.",
++            _ACTION_FLAT,
++            _PREPROCESSOR,
++            _HIDDEN,
++        ),
++        (
++            _PRE + "_action_encoder._action_embedding_table",
++            "model._input_preprocessor._action_encoder._action_embedding_table",
++            "copy",
++            (_ACTION_SLOTS, _ACTION_DIM),
++        ),
++        (
++            _PRE + "_action_encoder._target_action_embedding_table",
++            "model._input_preprocessor._action_encoder._target_action_embedding_table",
++            "copy",
++            (1, _ACTION_FLAT),
++        ),
++        (
++            _PRE + "_batched_contextual_linear_weights",
++            "model._input_preprocessor._batched_contextual_linear.weight",
++            "squeeze_transpose",
++            (1, _HIDDEN, _HIDDEN),
++        ),
++        (
++            ROOT + "_positional_encoder._position_embeddings_weight",
++            "model._positional_encoder._position_embeddings_weight",
++            "copy",
++            (_POSITION_BUCKETS, _HIDDEN),
++        ),
++        (
++            ROOT + "_positional_encoder._timestamp_embeddings_weight",
++            "model._positional_encoder._timestamp_embeddings_weight",
++            "copy",
++            (_TIME_BUCKETS, _HIDDEN),
++        ),
++        (
++            ROOT + "_output_postprocessor._time_feature_combiner.weight",
++            "model._output_postprocessor._time_feature_combiner.weight",
++            "copy",
++            (_HIDDEN, _HIDDEN + 4),
++        ),
++        (
++            ROOT + "_output_postprocessor._time_feature_combiner.bias",
++            "model._output_postprocessor._time_feature_combiner.bias",
++            "copy",
++            (_HIDDEN,),
++        ),
++        (
++            ROOT + "_output_postprocessor._layer_norm.weight",
++            "model._output_postprocessor._layer_norm.weight",
++            "copy",
++            (_HIDDEN,),
++        ),
++    ]
++    for layer in range(_LAYERS):
++        source = f"{ROOT}_stu_module._stu_layers.{layer}."
++        target = f"model.layers.{layer}."
++        entries += [
++            (
++                source + "_input_norm_weight",
++                target + "_input_layernorm.weight",
++                "copy",
++                (_HIDDEN,),
++            ),
++            (source + "_input_norm_bias", target + "_input_layernorm.bias", "copy", (_HIDDEN,)),
++            (
++                source + "_uvqk_weight",
++                target + "_linear_uvqk.weight",
++                "transpose",
++                (_HIDDEN, 4 * _LINEAR_DIM),
++            ),
++            (source + "_uvqk_beta", target + "_linear_uvqk.bias", "copy", (4 * _LINEAR_DIM,)),
++            (
++                source + "_output_weight",
++                target + "_linear_proj.weight",
++                "transpose",
++                (3 * _LINEAR_DIM, _HIDDEN),
++            ),
++            (source + "_output_bias", target + "_linear_proj.bias", "copy", (_HIDDEN,)),
++            (
++                source + "_output_norm_weight",
++                target + "_output_layernorm.weight",
++                "copy",
++                (_LINEAR_DIM,),
++            ),
++            (
++                source + "_output_norm_bias",
++                target + "_output_layernorm.bias",
++                "copy",
++                (_LINEAR_DIM,),
++            ),
++        ]
++    entries += [
++        *_mlp(
++            "_item_embedding_mlp.",
++            "_dense_module._item_embedding_mlp.",
++            2 * _HIDDEN,
++            _HIDDEN,
++            _HIDDEN,
++        ),
++        *_mlp(
++            "_multitask_module._prediction_module.",
++            "_dense_module._multitask_module._prediction_module.",
++            _HIDDEN,
++            _HIDDEN,
++            1,
++            output_norm=False,
++        ),
++    ]
++    return entries
++
++
++def _inverse(tensor: torch.Tensor, transform: str) -> torch.Tensor:
++    """Undo one checkpoint layout rewrite without calling the converter."""
++    if transform == "transpose":
++        return tensor.T
++    if transform == "squeeze_transpose":
++        return tensor.squeeze(0).T
++    assert transform == "copy", transform
++    return tensor
++
++
++def _digest(path: Path) -> str:
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++def _real_dense_checkpoint() -> Path | None:
++    """A trusted MLCommons ``non_sparse.ckpt`` when the host provides one."""
++    for variable in ("HSTU_DENSE_CHECKPOINT", "HSTU_CHECKPOINT"):
++        value = os.getenv(variable)
++        if value:
++            return Path(value)
++    return None
++
++
++@pytest.mark.l3
++def test_real_checkpoint_conversion(tmp_path, monkeypatch, capsys) -> None:
++    """Convert the full dense checkpoint and trace every tensor back.
++
++    Without a trusted checkpoint this synthesizes the complete 86-tensor
++    inventory with the real shapes and a distinct value per tensor.  Set
++    ``HSTU_DENSE_CHECKPOINT`` to the downloaded ``non_sparse.ckpt`` to run the
++    same traceability check on the real values instead.
++    """
++    schema = _dense_schema()
++    sources = [entry[0] for entry in schema]
++    assert len(set(sources)) == len(sources)
++    assert len(schema) == _DENSE_TENSORS, "the checkpoint holds 86 dense tensors"
++    assert len({target for _source, target, _t, _shape in schema}) == _DENSE_TENSORS
++
++    real = _real_dense_checkpoint()
++    if real is None:
++        dense = {
++            source: torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape) * (index + 2)
++            for index, (source, _target, _transform, shape) in enumerate(schema)
++        }
++        origin = "synthetic"
++    else:
++        checkpoint = torch.load(real, map_location="cpu", weights_only=False)
++        dense = checkpoint["dense_dict"]
++        origin = str(real.resolve())
++        assert not set(schema) - set(dense), "schema tensor missing from the checkpoint"
++
++    path = _run(tmp_path, monkeypatch, {"dense_dict": dense}, name="non_sparse.pt")
++    printed = capsys.readouterr().out.split()
++    assert printed[1] == str(_DENSE_TENSORS + 3)
++
++    weights = load_file(path / "model.safetensors")
++    expected = {target for _source, target, _transform, _shape in schema}
++    tables = {f"_embedding_collection._{table}_embedding.weight" for table in _TABLES}
++    assert len(weights) == _DENSE_TENSORS + 3 == len(expected) + 3
++    if real is None:
++        assert set(weights) == expected | tables
++
++    checked = []
++    for source, target, transform, shape in schema:
++        if source not in dense:
++            continue
++        checked.append(source)
++        assert dense[source].shape == shape
++        expected_value = _inverse(dense[source], transform)
++        assert weights[target].shape == expected_value.shape
++        assert weights[target].dtype == dense[source].dtype
++        torch.testing.assert_close(weights[target], expected_value, rtol=0, atol=0)
++    if real is None:
++        assert len(checked) == _DENSE_TENSORS
++
++    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
++    assert config["architectures"] == ["HSTUForCausalLM"] and config["model_type"] == "hstu"
++    assert not config["use_random_model"] and config["torch_dtype"] == "bfloat16"
++    assert config["max_seq_len"] == 64 and config["num_position_buckets"] == _POSITION_BUCKETS
++    assert config["num_time_buckets"] == _TIME_BUCKETS - 1
++    assert config["contextual_seq_len"] == 1 and config["action_embedding_dim"] == _ACTION_DIM
++    assert config["action_weights"] == [1, 2, 4, 8, 16]
++    assert config["vocab_size"] == 13 + 32
++    assert [
++        config[key]
++        for key in ("hidden_size", "num_hidden_layers", "num_attention_heads", "head_dim")
++    ] == [_HIDDEN, _LAYERS, _HEADS, _HEAD_DIM]
++    table_configs = config["task_config"]["embedding_configs"]
++    assert [(t["table_name"], t["vocab_size"], t["dim"]) for t in table_configs] == [
++        ("item", 13, _HIDDEN),
++        ("user", 7, _HIDDEN),
++        ("category", 3, _HIDDEN),
++    ]
++
++    # The three lookup tables are absent from the checkpoint, so the converter
++    # generates them: record where each table came from and prove the values
++    # are a deterministic function of the documented seed and deviation.  The
++    # checkpoint-only biases are recorded as well, so the difference between
++    # the converted key set and the model parameter set stays visible.
++    checkpoint_only = sorted(
++        target
++        for _source, target, _t, _shape in schema
++        if target.startswith("model.layers.") and target.endswith(_CHECKPOINT_ONLY_BIASES)
++    )
++    provenance = {
++        "checkpoint": {
++            "path": origin,
++            "sha256": _digest(tmp_path / "non_sparse.pt") if real is None else _digest(real),
++            "tensors": _DENSE_TENSORS,
++            "tables_present": sorted(name for name in dense if "_embedding.weight" in name),
++        },
++        "outputs": {name: _digest(path / name) for name in ("config.json", "model.safetensors")},
++        "conversion": {
++            "item_vocab_size": 13,
++            "user_vocab_size": 7,
++            "category_vocab_size": 3,
++            "max_seq_len": 64,
++            "action_weights": [1, 2, 4, 8, 16],
++            "source": "synthetic" if real is None else origin,
++        },
++        "tables": {table: {"source": "generated", "seed": 0, "std": 0.02} for table in _TABLES},
++        "loaded": len(weights),
++        "checked": len(checked),
++        "checkpoint_only": checkpoint_only,
++        "unmatched_sources": sorted(set(dense) - set(schema)),
++    }
++    for digest in (provenance["checkpoint"]["sha256"], *provenance["outputs"].values()):
++        assert len(digest) == 64 and int(digest, 16) >= 0
++    if real is None:
++        assert provenance["checkpoint"]["tables_present"] == []
++    assert len(checkpoint_only) == _CHECKPOINT_ONLY
++
++    second = _run(
++        tmp_path, monkeypatch, {"dense_dict": dense}, name="second.pt", out="converted-second"
++    )
++    repeated = load_file(second / "model.safetensors")
++    for table, size in (("item", 13), ("user", 7), ("category", 3)):
++        key = f"_embedding_collection._{table}_embedding.weight"
++        assert weights[key].shape == (size, _HIDDEN)
++        assert torch.equal(weights[key], repeated[key])
++        assert weights[key].std().item() == pytest.approx(0.02, abs=0.002)
++
++    (path / "conversion_provenance.json").write_text(
++        json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
++    )
++    recorded = json.loads((path / "conversion_provenance.json").read_text(encoding="utf-8"))
++    assert recorded["outputs"]["model.safetensors"] == _digest(path / "model.safetensors")
++
++
++# ---------------------------------------------------------------------------
++# Conversion risks that are cheap to keep: a trained table is replaced, the
++# 86-tensor count alone is not a completeness proof, and a degenerate table
++# size survives conversion but cannot become a model.
++_PLACEHOLDERS = 86
++
++
++def _placeholder_dense(count: int = _PLACEHOLDERS) -> dict:
++    return {ROOT + f"_positional_encoder.w{i}": torch.tensor([float(i)]) for i in range(count)}
++
++
++@pytest.mark.l2
++def test_trained_embedding_tables_are_rebuilt(tmp_path, monkeypatch) -> None:
++    """CVT-11: a checkpoint that already carries a lookup table loses it.
++
++    The converter always regenerates the item, user and category tables, so a
++    trained item table is overwritten and the output holds 88 tensors instead
++    of 89.  The provenance record is what makes the substitution visible.
++    """
++    dense = _placeholder_dense(_PLACEHOLDERS - 1)
++    trained = torch.full((13, 512), 0.5)
++    dense["_item_embedding.weight"] = trained
++    assert len(dense) == _PLACEHOLDERS
++
++    path = _run(tmp_path, monkeypatch, {"dense_dict": dense})
++    weights = load_file(path / "model.safetensors")
++    key = "_embedding_collection._item_embedding.weight"
++    assert len(weights) == _PLACEHOLDERS + 2, (
++        "the two missing tables are added, the item one is not"
++    )
++    assert weights[key].shape == (13, 512)
++    assert not torch.equal(weights[key], trained), "the trained table was preserved"
++    assert weights[key].std().item() == pytest.approx(0.02, abs=0.002)
++
++
++@pytest.mark.l2
++def test_count_only_validation_accepts_wrong_keys(tmp_path, monkeypatch) -> None:
++    """CVT-12: 86 tensors is not proof of completeness.
++
++    A stray STU layer index passes the count check and is written to a layer
++    the model does not have, so the converted file covers none of the five
++    declared layers.  Only a key-set diff against the model catches this.
++    """
++    dense = _placeholder_dense(_PLACEHOLDERS - 1)
++    dense[ROOT + "_stu_module._stu_layers.9._uvqk_weight"] = torch.zeros(4, 4)
++    assert len(dense) == _PLACEHOLDERS
++
++    path = _run(tmp_path, monkeypatch, {"dense_dict": dense})
++    weights = load_file(path / "model.safetensors")
++    assert len(weights) == _PLACEHOLDERS + 3
++    assert "model.layers.9._linear_uvqk.weight" in weights
++    declared = {f"model.layers.{layer}._linear_uvqk.weight" for layer in range(5)}
++    assert set(weights) & declared == set(), "the file cannot satisfy the model"
++
++
++@pytest.mark.l2
++def test_invalid_conversion_parameters(tmp_path, monkeypatch) -> None:
++    """CVT-13: which stage rejects a degenerate table size.
++
++    A zero item table is written by the converter (a [0, 512] table and a
++    config vocabulary of 32) and only the config layer rejects it; a negative
++    size fails inside torch, and a missing checkpoint fails before writing.
++    """
++    from vllm_gr.models.config.hstu import HSTUConfig
++
++    dense = _placeholder_dense()
++    zero = _run(tmp_path, monkeypatch, {"dense_dict": dense}, item=0, name="zero.pt", out="zero")
++    weights = load_file(zero / "model.safetensors")
++    assert weights["_embedding_collection._item_embedding.weight"].shape == (0, 512)
++    config = json.loads((zero / "config.json").read_text(encoding="utf-8"))
++    assert config["vocab_size"] == 32
++    with pytest.raises(ValueError, match="positive vocab_size"):
++        HSTUConfig.from_pretrained(str(zero))
++
++    with pytest.raises(RuntimeError, match="negative dimension"):
++        _run(tmp_path, monkeypatch, {"dense_dict": dense}, item=-1, name="neg.pt", out="neg")
++
++    monkeypatch.setattr(
++        sys,
++        "argv",
++        [
++            "convert_hstu",
++            "--checkpoint",
++            str(tmp_path / "missing.pt"),
++            "--output-dir",
++            str(tmp_path / "missing-out"),
++        ],
++    )
++    with pytest.raises(FileNotFoundError):
++        converter.main()
++    assert not (tmp_path / "missing-out").exists()
+diff --git a/tests/v1/attention/test_hstu_backend_gpu.py b/tests/v1/attention/test_hstu_backend_gpu.py
+new file mode 100644
+index 0000000..23f5b96
+--- /dev/null
++++ b/tests/v1/attention/test_hstu_backend_gpu.py
+@@ -0,0 +1,88 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""CUDA HSTU backend contract without running the FBGEMM kernel.
++
++The wrapper is exercised with a spy, so these cases need the vLLM and CUDA
++imports but never touch a device.
++"""
++
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++pytestmark = [pytest.mark.gpu_test, pytest.mark.l1]
++
++
++def _module():
++    module = pytest.importorskip("vllm_gr.v1.attention.backends.cuda.hstu_attn")
++    if not torch.cuda.is_available():
++        pytest.skip("requires CUDA")
++    return module
++
++
++def test_cuda_varlen_arguments(monkeypatch):
++    """GPU-02: the folded batch and both offsets reach the kernel once."""
++    module = _module()
++    hstu_attn = pytest.importorskip("vllm_gr.v1.attention.backends.hstu_attn")
++    spy = Mock(return_value=torch.zeros(8, 4, 128))
++    monkeypatch.setattr(module, "_get_hstu_attn", lambda: spy)
++
++    query, key, value = (torch.zeros(8, 4, 128) for _ in range(3))
++    state = hstu_attn.build_hstu_ranking_metadata(
++        torch.tensor([0, 6, 9]), torch.tensor([2, 1]), (9, 12), 1, torch.device("cpu")
++    )
++    impl = module.CudaHSTUAttentionImpl(
++        num_heads=4,
++        head_size=128,
++        scale=128**-0.5,
++        num_kv_heads=4,
++        alibi_slopes=None,
++        sliding_window=None,
++        kv_cache_dtype="auto",
++    )
++    out = impl._forward_hstu_attention(query, key, value, state)
++
++    spy.assert_called_once()
++    kwargs = spy.call_args.kwargs
++    assert kwargs["q"] is query and kwargs["k"] is key and kwargs["v"] is value
++    # One folded layout: query and key share the offsets and the maximum length.
++    assert kwargs["cu_seqlens_q"] is state.cu_seqlens_q
++    assert kwargs["cu_seqlens_k"] is state.cu_seqlens_q
++    assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == kwargs["scaling_seqlen"] == 5
++    assert kwargs["alpha"] == pytest.approx(128**-0.5)
++    assert kwargs["num_targets"] is state.num_targets
++    assert kwargs["num_contexts"] is None
++    assert kwargs["target_group_size"] == 1
++    assert kwargs["window_size"] == (-1, 0)
++    assert kwargs["rab"] is None and kwargs["has_drab"] is False
++    assert kwargs["seqused_q"] is None and kwargs["seqused_k"] is None
++    assert out.shape == (8, 4, 128)
++
++
++def test_cuda_backend_contract():
++    """GPU-04: name, classes, block sizes and the head-size boundaries."""
++    module = _module()
++    from vllm.v1.attention.backend import AttentionCGSupport
++
++    backend = module.CudaHSTUAttentionBackend
++    assert backend.get_name() == "CUSTOM"
++    assert backend.get_impl_cls() is module.CudaHSTUAttentionImpl
++    assert backend.get_builder_cls() is module.CudaHSTUAttentionMetadataBuilder
++    assert backend.get_supported_kernel_block_sizes() == [32, 64]
++    assert backend.get_preferred_block_size(16) == 32
++
++    # CUDA accepts any positive multiple of 8 up to the head-dim ceiling.
++    assert [backend.supports_head_size(size) for size in (0, 7, 8, 504, 512, 520)] == [
++        False,
++        False,
++        True,
++        True,
++        True,
++        False,
++    ]
++
++    builder = backend.get_builder_cls()
++    assert builder._cudagraph_support is AttentionCGSupport.NEVER
++    assert builder.get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
+diff --git a/tests/v1/attention/test_hstu_backend_npu.py b/tests/v1/attention/test_hstu_backend_npu.py
+new file mode 100644
+index 0000000..c020644
+--- /dev/null
++++ b/tests/v1/attention/test_hstu_backend_npu.py
+@@ -0,0 +1,114 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Ascend HSTU admission and capability rules that need no kernel launch.
++
++Every case still needs the Ascend runtime, because the backend module imports
++torch-npu, vllm-ascend and the registered ``ops_rec`` operator.
++"""
++
++import sys
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++pytestmark = [pytest.mark.npu_test, pytest.mark.l1]
++
++
++def _module():
++    pytest.importorskip("torch_npu")
++    if not torch.npu.is_available():
++        pytest.skip("requires Ascend")
++    return pytest.importorskip("vllm_gr.v1.attention.backends.ascend.hstu_attn")
++
++
++class _OpsWithoutHstuV2:
++    """``torch.ops`` proxy whose ``ops_rec`` lacks ``hstu_forward_v2``."""
++
++    def __init__(self, real):
++        self._real = real
++
++    def __getattr__(self, name):
++        if name == "ops_rec":
++            return SimpleNamespace()
++        return getattr(self._real, name)
++
++
++def test_ascend_runtime_admission(monkeypatch):
++    """NPU-01: each missing prerequisite becomes an explicit reason."""
++    module = _module()
++    assert module._unavailable_reason() is None, "the operator must be ready on an A5 host"
++
++    with monkeypatch.context() as patch:
++        patch.setitem(sys.modules, "torch_npu", None)
++        assert "torch-npu" in module._unavailable_reason()
++        with pytest.raises(RuntimeError, match="unavailable: torch-npu is not installed"):
++            module._hstu_forward_v2(
++                torch.zeros(1),
++                torch.zeros(1),
++                torch.zeros(1),
++                seq_offset=torch.tensor([0]),
++                num_targets=torch.tensor([1]),
++                max_seq_len=1,
++                scale=1.0,
++                alpha=1.0,
++            )
++
++    with monkeypatch.context() as patch:
++        patch.setattr(torch, "ops", _OpsWithoutHstuV2(torch.ops))
++        assert "hstu_forward_v2 is unavailable" in module._unavailable_reason()
++
++    with monkeypatch.context() as patch:
++        import vllm_ascend.utils
++
++        patch.setattr(
++            vllm_ascend.utils,
++            "get_ascend_device_type",
++            lambda: SimpleNamespace(name="Ascend910B"),
++        )
++        reason = module._unavailable_reason()
++        assert "A5" in reason, f"a non-A5 device must be named in the reason, got {reason!r}"
++
++
++def test_ascend_local_head_count():
++    """NPU-03: only an even local head count in [2, 8] is accepted."""
++    module = _module()
++
++    def make(heads):
++        return module.AscendHSTUAttentionImpl(
++            num_heads=heads,
++            head_size=128,
++            scale=128**-0.5,
++            num_kv_heads=heads,
++            alibi_slopes=None,
++            sliding_window=None,
++            kv_cache_dtype="auto",
++        )
++
++    for heads in (2, 4, 6, 8):
++        assert make(heads).num_heads == heads
++    # 1, 3, 5, 9 and 10 are rejected on the local rank; the config default of 16
++    # heads cannot be used before it is split over tensor-parallel ranks.
++    for heads in (1, 3, 5, 9, 10, 16):
++        with pytest.raises(ValueError, match="even local head count"):
++            make(heads)
++
++
++def test_ascend_head_size_support():
++    """NPU-04: 16-multiple head sizes up to 512, unlike the CUDA rule."""
++    module = _module()
++    backend = module.AscendHSTUAttentionBackend
++    assert [backend.supports_head_size(size) for size in (0, 8, 16, 128, 496, 512, 528)] == [
++        False,
++        False,
++        True,
++        True,
++        True,
++        True,
++        False,
++    ]
++    # 8 is a valid CUDA head size but not an Ascend one, so the CUDA rule
++    # cannot be reused here.
++    assert not backend.supports_head_size(8)
++    assert backend.get_preferred_block_size(32) == 128
+diff --git a/tests/v1/attention/test_hstu_metadata.py b/tests/v1/attention/test_hstu_metadata.py
+new file mode 100644
+index 0000000..1c6710a
+--- /dev/null
++++ b/tests/v1/attention/test_hstu_metadata.py
+@@ -0,0 +1,109 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Host contracts for folded HSTU attention and the output buffer."""
++
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.fixture
++def backend():
++    pytest.importorskip("vllm")
++    from vllm_gr.v1.attention.backends import hstu_attn
++
++    return hstu_attn
++
++
++def test_fold_and_publish(backend):
++    state = backend.build_hstu_ranking_metadata(
++        torch.tensor([0, 6, 9, 9]), torch.tensor([2, 1]), (9, 12), 1, torch.device("cpu")
++    )
++    assert state.query_start_loc == (0, 6, 9) and state.uids == (9, 12)
++    assert state.cu_seqlens_q.tolist() == [0, 5, 8] and state.max_seq_len == 5
++    assert state.cu_seqlens_q.dtype == state.num_targets.dtype == torch.int32
++    original = {"other": 1}
++    obj = NS(additional_metadata=original)
++    backend.attach_hstu_ranking_metadata(obj, state)
++    assert original == {"other": 1} and obj.additional_metadata["other"] == 1
++    assert backend.find_hstu_ranking_metadata({"skip": NS(), "layer": obj}) is state
++    assert backend.get_hstu_ranking_metadata(NS(additional_metadata={"hstu_ranking": 0})) is None
++    assert backend.find_hstu_ranking_metadata(None) is None
++
++
++@pytest.mark.parametrize(
++    ("ends", "targets", "uids"),
++    [
++        ([0], [], ()),
++        ([0, 4], [2], ()),
++        ([0, 3], [2], (9,)),
++        ([0, 2], [4], (9,)),
++        ([0, 4], [2, 1], (9, 12)),
++    ],
++)
++def test_bad_layout(backend, ends, targets, uids):
++    with pytest.raises(ValueError):
++        backend.build_hstu_ranking_metadata(
++            torch.tensor(ends), torch.tensor(targets), uids, 1, torch.device("cpu")
++        )
++
++
++def _impl(backend, **overrides):
++    args = {
++        "num_heads": 4,
++        "head_size": 128,
++        "scale": 128**-0.5,
++        "num_kv_heads": 4,
++        "alibi_slopes": None,
++        "sliding_window": None,
++        "kv_cache_dtype": "auto",
++    }
++    return backend.HSTUAttentionImpl(**(args | overrides))
++
++
++@pytest.mark.parametrize(
++    "options",
++    [
++        {"attn_type": "encoder"},
++        {"sliding_window": 1},
++        {"alibi_slopes": [1.0]},
++        {"sinks": torch.zeros(1)},
++        {"logits_soft_cap": 1.0},
++        {"kv_sharing_target_layer_name": "l"},
++        {"kv_cache_dtype": "fp8"},
++        {"num_kv_heads": 0},
++        {"num_kv_heads": 3},
++    ],
++)
++def test_invalid_attention_options(backend, options):
++    error = ValueError if "num_kv_heads" in options else NotImplementedError
++    with pytest.raises(error):
++        _impl(backend, **options)
++
++
++def test_warmup_and_buffer(backend):
++    impl = _impl(backend)
++    impl._forward_hstu_attention = Mock(return_value=torch.ones(3, 4, 128))
++    q = torch.zeros(3, 4, 128)
++    out = torch.full((4, 512), -1.0)
++    cache = torch.ones(1)
++    args = (None, q, q, q, cache)
++    with pytest.raises(ValueError, match="output buffer"):
++        impl.forward(*args, None, None)
++    for key in ("output_scale", "output_block_scale"):
++        with pytest.raises(NotImplementedError, match="quantization"):
++            impl.forward(*args, None, out, **{key: cache})
++    for metadata in (None, NS(), NS(query_start_loc=torch.tensor([0, 0]))):
++        assert impl.forward(*args, metadata, out.fill_(-1)) is out and out.count_nonzero() == 0
++    impl._forward_hstu_attention.assert_not_called()
++    meta = NS(query_start_loc=torch.tensor([0, 2, 3, 3]))
++    assert impl.forward(*args, meta, out.fill_(-1)) is out
++    state = impl._forward_hstu_attention.call_args.args[-1]
++    assert state.num_targets.tolist() == [0, 0] and state.max_seq_len == 2
++    assert state.query_start_loc == (0, 2, 3)
++    assert (out[:3] == 1).all() and (out[3] == -1).all() and cache.item() == 1
+diff --git a/tests/v1/engine/test_hstu_scheduler.py b/tests/v1/engine/test_hstu_scheduler.py
+new file mode 100644
+index 0000000..4a45d67
+--- /dev/null
++++ b/tests/v1/engine/test_hstu_scheduler.py
+@@ -0,0 +1,79 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Terminate ranking requests without a decode or sampled-token reservation."""
++
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++
++from vllm_gr.v1.core.sched.ranking_scheduler import update_ranking_from_output
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++def _request(key, client):
++    return NS(
++        request_id=key,
++        client_index=client,
++        num_in_flight_tokens=3,
++        num_output_placeholders=1,
++        spec_token_ids=[2],
++        take_events=Mock(return_value=[]),
++        take_prefill_stats=Mock(return_value=None),
++    )
++
++
++def test_terminal_output():
++    pytest.importorskip("vllm")
++    from vllm.v1.engine import FinishReason
++    from vllm.v1.request import RequestStatus
++
++    reqs = {"a": _request("a", 0), "b": _request("b", 1)}
++    scheduler = NS(
++        requests=reqs,
++        finish_requests=Mock(return_value=list(reqs.values())),
++        finished_req_ids_dict={1: {"b"}, 2: {"old"}},
++    )
++    scores = {"b": object(), "a": object()}
++    result = update_ranking_from_output(
++        scheduler, NS(num_scheduled_tokens={"a": 6, "b": 2}), NS(prompt_logprobs_dict=scores)
++    )
++    scheduler.finish_requests.assert_called_once_with(["a", "b"], RequestStatus.FINISHED_STOPPED)
++    assert not scheduler.finished_req_ids_dict and set(result) == {0, 1, 2}
++    for req, left in zip(reqs.values(), [0, 1], strict=True):
++        assert (
++            req.num_in_flight_tokens == left
++            and req.num_output_placeholders == 0
++            and req.spec_token_ids == []
++        )
++        req.take_prefill_stats.assert_called_once()
++        req.take_events.assert_called_once()
++        (item,) = result[req.client_index].outputs
++        assert (
++            item.request_id == req.request_id
++            and item.new_prompt_logprobs_tensors is scores[req.request_id]
++        )
++        assert item.new_token_ids == [] and item.finish_reason == FinishReason.STOP
++    assert result[1].finished_requests == {"b"}
++    assert result[2].outputs == [] and result[2].finished_requests == {"old"}
++
++
++@pytest.mark.parametrize(
++    ("key", "error", "message"),
++    [
++        ("absent", ValueError, "any candidate"),
++        ("unknown", ValueError, "unknown request"),
++        ("a", RuntimeError, "Failed to finish"),
++    ],
++)
++def test_bad_scheduler_result(key, error, message):
++    pytest.importorskip("vllm")
++    scheduler = NS(requests={"a": _request("a", 0)}, finish_requests=Mock(return_value=[]))
++    with pytest.raises(error, match=message):
++        update_ranking_from_output(
++            scheduler,
++            NS(num_scheduled_tokens={"a": 1, "unknown": 1}),
++            NS(prompt_logprobs_dict={key: object()}),
++        )
+diff --git a/tests/v1/worker/test_hstu_ranking.py b/tests/v1/worker/test_hstu_ranking.py
+new file mode 100644
+index 0000000..f157078
+--- /dev/null
++++ b/tests/v1/worker/test_hstu_ranking.py
+@@ -0,0 +1,192 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""V2 ranking input, result slicing and hook contracts."""
++
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.fixture
++def ranking():
++    pytest.importorskip("vllm")
++    from vllm_gr.v1.worker import ranking_v2
++
++    return ranking_v2
++
++
++def _runner():
++    model = NS(hf_config=NS(model_type="hstu"))
++    return NS(
++        vllm_config=NS(model_config=model, scheduler_config=NS(async_scheduling=False)),
++        device="cpu",
++    )
++
++
++def _step():
++    def req(key, uid, count):
++        params = {"uid": [uid], "candidate_num": count}
++        return NS(req_id=key, sampling_params=NS(extra_args={"gr_params": params}))
++
++    return NS(
++        scheduled_new_reqs=[req("b", 12, 1), req("a", 9, [2])],
++        total_num_scheduled_tokens=9,
++        finished_req_ids=set(),
++    )
++
++
++def _batch():
++    return NS(
++        num_reqs=2,
++        req_ids=["a", "b", "pad"],
++        query_start_loc=torch.tensor([0, 6, 9, 9]),
++        input_ids=torch.tensor([1, 11, 2, 13, 7, 8, 3, 10, 4, 99]),
++    )
++
++
++@pytest.mark.parametrize("bad", [None, True, "1", 1.5, 0, -1, [], [1, 2], [False]])
++def test_invalid_count(ranking, bad):
++    with pytest.raises(ValueError, match="candidate_num"):
++        ranking.ranking_common.ranking_candidate_num({"candidate_num": bad})
++
++
++@pytest.mark.parametrize("bad", [None, 1, [], (1,), [9, 12]])
++def test_invalid_uid(ranking, bad):
++    runner, step = _runner(), _step()
++    step.scheduled_new_reqs[0].sampling_params.extra_args["gr_params"]["uid"] = bad
++    ranking.record_ranking_requests_v2(runner, step)
++    with pytest.raises(ValueError, match="uid|UID"):
++        ranking.collect_ranking_params_v2(runner, _batch(), "cpu")
++
++
++def test_record_publish_and_retire(ranking):
++    runner, step, batch = _runner(), _step(), _batch()
++    ranking.record_ranking_requests_v2(runner, step)
++    with pytest.raises(RuntimeError, match="no ranking metadata builder"):
++        ranking.prepare_ranking_batch_v2(runner, batch, "cpu")
++    builders = [Mock(), Mock()]
++    runner.attn_groups = [
++        [NS(metadata_builders=[builders[0], object()])],
++        [NS(metadata_builders=[builders[1]])],
++    ]
++    ranking.prepare_ranking_batch_v2(runner, batch, "cpu")
++    for builder in builders:
++        count, uids = builder.set_ranking_params.call_args.args[0]
++        assert count.dtype == torch.int32 and count.tolist() == [2, 1] and uids == (9, 12)
++    step.scheduled_new_reqs[0].sampling_params.extra_args = {}
++    ranking.record_ranking_requests_v2(runner, step)
++    with pytest.raises(ValueError, match="cannot mix"):
++        ranking.collect_ranking_params_v2(runner, batch, "cpu")
++    ranking.forget_ranking_requests_v2(runner, ["a", "absent"])
++    ranking.prepare_ranking_batch_v2(runner, batch, "cpu")
++    for builder in builders:
++        builder.set_ranking_params.assert_called_with(None)
++
++
++@pytest.mark.parametrize("mode", ["sync", "async", "unsupported"])
++def test_slice_and_clear(ranking, mode):
++    runner, step, batch = _runner(), _step(), _batch()
++    ranking.record_ranking_requests_v2(runner, step)
++    runner.vllm_config.scheduler_config.async_scheduling = mode != "sync"
++    setattr(runner, ranking._V2_RANKING_SCHEDULER_OUTPUT_ATTR, step)
++    runner.execute_model_state = NS(
++        input_batch=batch, hidden_states=torch.arange(10, dtype=torch.float16)[:, None]
++    )
++    factory = Mock(side_effect=lambda owner, output, values: output)
++    if mode == "unsupported":
++        with pytest.raises(RuntimeError, match="does not support async"):
++            ranking.maybe_return_ranking_output_v2(runner)
++        return
++    out = ranking.maybe_return_ranking_output_v2(runner, async_output_factory=factory)
++    assert factory.call_count == int(mode == "async")
++    assert out.req_ids == ["a", "b"] and out.sampled_token_ids is None
++    assert out.kv_connector_output is None and set(out.prompt_logprobs_dict) == {"a", "b"}
++    for key, items, scores in [("a", [7, 8], [4.0, 5.0]), ("b", [4], [8.0])]:
++        values = out.prompt_logprobs_dict[key]
++        assert values.logprob_token_ids.dtype == torch.int32
++        assert values.logprob_token_ids.tolist() == [[i] for i in items]
++        assert values.logprobs.dtype == torch.float32 and values.logprobs.tolist() == [
++            [s] for s in scores
++        ]
++        assert values.selected_token_ranks.tolist() == [0] * len(items)
++    assert runner.execute_model_state is None
++    assert getattr(runner, ranking._V2_RANKING_SCHEDULER_OUTPUT_ATTR) is None
++    assert ranking.maybe_return_ranking_output_v2(runner) is None
++
++
++def test_incomplete_output(ranking):
++    runner, step = _runner(), _step()
++    runner.execute_model_state = NS(input_batch=_batch(), hidden_states=None)
++    with pytest.raises(RuntimeError, match="scheduler output"):
++        ranking.maybe_return_ranking_output_v2(runner)
++    setattr(runner, ranking._V2_RANKING_SCHEDULER_OUTPUT_ATTR, step)
++    with pytest.raises(TypeError, match="tensor"):
++        ranking.maybe_return_ranking_output_v2(runner)
++    runner.execute_model_state.hidden_states = torch.zeros(9, 1)
++    assert ranking.maybe_return_ranking_output_v2(runner) is None
++    ranking.record_ranking_requests_v2(runner, step)
++    ranking.forget_ranking_requests_v2(runner, ["a"])
++    with pytest.raises(ValueError, match="cannot mix"):
++        ranking.maybe_return_ranking_output_v2(runner)
++    for count, ids, match in [
++        (3, [4, 5], "exceeds"),
++        (1, [4], "full tokenized"),
++        (1, None, "full tokenized"),
++    ]:
++        with pytest.raises(ValueError, match=match):
++            ranking.ranking_common.build_candidate_ranking_output(
++                {"uid": [1], "candidate_num": count}, ids, torch.zeros(2, 1), "x", 0, 2, 2
++            )
++
++
++@pytest.mark.parametrize("backend", ["cuda", "ascend"])
++def test_native_wrappers(ranking, backend):
++    runner, step = _runner(), _step()
++    if backend == "cuda":
++        from vllm_gr.v1.worker.cuda.v2 import ranking as hooks
++
++        factories = [
++            hooks.make_patched_execute_model,
++            hooks.make_patched_prepare_inputs,
++            hooks.make_patched_sample_tokens,
++            hooks.make_patched_add_requests,
++        ]
++    else:
++        from vllm_gr.v1.worker.npu.v2 import ranking as hooks
++
++        factories = [
++            hooks.make_patched_execute_model_ranking_npu,
++            hooks.make_patched_prepare_inputs_ranking_npu,
++            hooks.make_patched_sample_tokens_ranking_npu,
++            hooks.make_patched_dummy_sampler_run_ranking_npu,
++        ]
++    original = Mock(return_value=_batch())
++
++    def native(owner, arg):
++        return original(owner, arg)
++
++    execute, prepare, sample, extra = wrapped = [f(native) for f in factories]
++    for f, method in zip(factories, wrapped, strict=True):
++        assert f(method) is method
++        assert method(NS(), step) is original.return_value
++    assert original.call_count == 4
++    execute(runner, step)
++    if backend == "cuda":
++        extra(runner, step)
++    else:
++        assert extra(runner, step) is None
++    builder = Mock()
++    runner.attn_groups = [[NS(metadata_builders=[builder])]]
++    batch = prepare(runner, None)
++    assert builder.set_ranking_params.call_args.args[0][1] == (9, 12)
++    runner.execute_model_state = NS(input_batch=batch, hidden_states=torch.zeros(9, 1))
++    before = original.call_count
++    assert sample(runner, None).req_ids == ["a", "b"]
++    assert original.call_count == before
++    execute(runner, NS(scheduled_new_reqs=[], finished_req_ids={"a", "b"}))
++    assert ranking.collect_ranking_params_v2(runner, batch, "cpu") is None
