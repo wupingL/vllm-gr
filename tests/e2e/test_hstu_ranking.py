@@ -95,6 +95,7 @@ def test_offline_ranking(tmp_path, device, flags):
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     data = json.loads(report.read_text(encoding="utf-8"))
     assert data["prompt_tokens"] == 6 and data["device"] == device
+    assert data["user_id"] == 9, "the report names the user that was scored"
     assert [row["returned_candidates"] for row in data["run_details"]] == [4, 4]
     results = [
         json.loads(line)
@@ -180,6 +181,7 @@ def _ranking_run(tmp_path: Path, device: str, model: Path, item_vocab: int) -> d
         "dtype": "bfloat16",
         "model_sha256": _digest(model / "model.safetensors"),
         "config_sha256": _digest(model / "config.json"),
+        "user_id": data["user_id"],
         "history_length": data["history_length"],
         "candidate_length": data["candidate_length"],
         "batch_size": data["batch_size"],
@@ -200,7 +202,7 @@ def _compare(actual: dict, reference: dict) -> list[dict]:
     """Compare every candidate position and return the largest deviations."""
     for field in ("model_sha256", "config_sha256", "dtype"):
         assert actual[field] == reference[field], f"{field} differs from the baseline"
-    for field in ("history_length", "candidate_length", "batch_size", "prompt_tokens"):
+    for field in ("user_id", "history_length", "candidate_length", "batch_size", "prompt_tokens"):
         assert actual[field] == reference[field], f"{field} differs from the baseline"
     actual_requests = {row["request_id"]: row for row in actual["requests"]}
     reference_requests = {row["request_id"]: row for row in reference["requests"]}

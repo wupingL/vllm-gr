@@ -25,20 +25,22 @@ def _args(monkeypatch, *options):
 
 
 @pytest.mark.parametrize(
-    "name",
+    ("name", "value"),
     [
-        "history-length",
-        "candidate-length",
-        "top-k",
-        "batch-size",
-        "runs",
-        "max-model-len",
-        "warmup-runs",
+        ("history-length", "0"),
+        ("candidate-length", "0"),
+        ("top-k", "0"),
+        ("batch-size", "0"),
+        ("runs", "0"),
+        ("max-model-len", "0"),
+        ("warmup-runs", "-1"),
+        ("gpu-memory-utilization", "0"),
+        ("gpu-memory-utilization", "1.5"),
     ],
 )
-def test_bad_cli(monkeypatch, name):
+def test_bad_cli(monkeypatch, name, value):
     with pytest.raises(SystemExit) as exc:
-        _args(monkeypatch, "--" + name, "-1" if name == "warmup-runs" else "0")
+        _args(monkeypatch, "--" + name, value)
     assert exc.value.code == 2
 
 
@@ -56,6 +58,11 @@ def test_engine_args(monkeypatch, device, block):
     assert kwargs["max_num_seqs"] == 3 and kwargs["skip_tokenizer_init"]
     assert kwargs["enforce_eager"] and not kwargs["async_scheduling"]
     assert not kwargs["enable_chunked_prefill"] and not kwargs["enable_prefix_caching"]
+    # A shared device is the reason the flag exists, so it has to reach the
+    # engine instead of staying in the argument namespace.
+    assert kwargs["gpu_memory_utilization"] == 0.9
+    shared = example.engine_kwargs(_args(monkeypatch, "--gpu-memory-utilization", "0.6"), 4096)
+    assert shared["gpu_memory_utilization"] == 0.6
 
 
 @pytest.mark.parametrize("flag", ["--async", "--enable-graph"])
@@ -239,6 +246,7 @@ def test_report_math(monkeypatch):
         "p95": 29.0,
     }
     assert report["user_id"] == 9, "the scored user is recorded with the report"
+    assert report["gpu_memory_utilization"] == 0.9, "the memory budget is recorded too"
     assert report["total_timed_seconds"] == pytest.approx(0.04)
     assert report["requests_per_second"] == 100 and report["candidates_per_second"] == 200
     assert [r["batch_latency_ms"] for r in report["run_details"]] == [30.0, 10.0]

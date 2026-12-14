@@ -156,13 +156,17 @@ def test_scatter_candidates_only(hstu, monkeypatch):
 
 # Per-layer tensors of the MLCommons checkpoint that `HSTUForCausalLM` does
 # not declare: the model keeps the bias of the fused UVQK projection only, so
-# every other norm and projection bias in the checkpoint has no target.  They
-# are reviewed, and reported rather than silently dropped, by the test below.
+# every other norm and projection bias in the checkpoint has no target.  The
+# contextual projection is a `ReplicatedLinear` without bias, so a checkpoint
+# that carries `_batched_contextual_linear_bias` has no destination for it
+# either.  They are reviewed, and reported rather than silently dropped, by the
+# test below.
 _CHECKPOINT_ONLY = (
     "_input_layernorm.bias",
     "_linear_proj.bias",
     "_output_layernorm.bias",
 )
+_CHECKPOINT_ONLY_NAMES = ("model._input_preprocessor._batched_contextual_linear.bias",)
 
 
 def _load_tp1_model(hstu, config, monkeypatch):
@@ -218,7 +222,8 @@ def test_real_weight_load_tp1(monkeypatch):
     unreviewed = sorted(
         name
         for name in unexpected
-        if not (name.startswith("model.layers.") and name.endswith(_CHECKPOINT_ONLY))
+        if name not in _CHECKPOINT_ONLY_NAMES
+        and not (name.startswith("model.layers.") and name.endswith(_CHECKPOINT_ONLY))
     )
     assert not unreviewed, f"converted checkpoint has model-external tensors {unreviewed}"
 
