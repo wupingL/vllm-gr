@@ -52,12 +52,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument(
-        "--runs", "--repeat", dest="runs", type=int, default=10
+        "--uid",
+        type=int,
+        help="user_id to build the request from; defaults to the first one in the CSV",
     )
+    parser.add_argument("--runs", "--repeat", dest="runs", type=int, default=10)
     parser.add_argument(
         "--max-model-len",
         type=int,
         help="Override model context length; defaults to the value in model config",
+    )
+    parser.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=0.9,
+        help="Fraction of accelerator memory reserved for the model, KV cache and "
+        "graphs, in (0, 1]; lower it when other processes share the device",
     )
     parser.add_argument(
         "--enable-graph",
@@ -98,6 +108,8 @@ def parse_args() -> argparse.Namespace:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if args.max_model_len is not None and args.max_model_len <= 0:
         parser.error("--max-model-len must be positive")
+    if not 0.0 < args.gpu_memory_utilization <= 1.0:
+        parser.error("--gpu-memory-utilization must be in (0, 1]")
     if args.warmup_runs < 0:
         parser.error("--warmup-runs must be nonnegative")
     return args
@@ -179,10 +191,22 @@ def load_example_request(
     candidate_length: int,
     item_vocab_size: int,
     action_vocab_size: int = 32,
+    uid: int | None = None,
 ) -> tuple[list[int], dict[str, Any]]:
-    """Build the reference interleaved [item, action] history plus candidates."""
+    """Build the reference interleaved [item, action] history plus candidates.
 
-    record: dict[str, Any] | None = None
+    Rows are grouped by ``user_id`` and exactly one user builds the request:
+    ``uid`` when given, otherwise the first ``user_id`` in file order.  Rows
+    of the other users are skipped, so one user's history is never scored
+    against another user's candidates, and the user that was used stays
+    visible in the returned parameters.
+    ``action_weights`` is aligned per row: a list is cropped to that row's
+    item count or padded with zero, so a short list never borrows the next
+    row's actions.
+    """
+
+    selected = uid
+    seen: set[int] = set()
     items: list[int] = []
     actions: list[int] = []
     with _sequence_file(dataset).open(newline="", encoding="utf-8") as handle:
@@ -190,20 +214,29 @@ def load_example_request(
         missing = {"user_id", "video_id"} - set(reader.fieldnames or ())
         if missing:
             raise ValueError(
-                "sequence CSV is missing required columns: "
-                + ", ".join(sorted(missing))
+                "sequence CSV is missing required columns: " + ", ".join(sorted(missing))
             )
         for row in reader:
-            record = row
+            row_uid = int(row.get("user_id", 0))
+            seen.add(row_uid)
+            if selected is None:
+                selected = row_uid
+            if row_uid != selected:
+                continue
             row_items = _json_list(row["video_id"])
             raw_actions = row.get("action_weights", "[]")
             row_actions = _json_list(raw_actions) if raw_actions else []
+            row_actions = [int(value) for value in row_actions[: len(row_items)]]
+            row_actions += [0] * (len(row_items) - len(row_actions))
             items.extend(int(value) % item_vocab_size for value in row_items)
-            actions.extend(int(value) for value in row_actions[: len(row_items)])
+            actions.extend(row_actions)
             if len(items) >= history_length + candidate_length:
                 break
 
-    if record is None or not items:
+    if selected is None or not items:
+        if uid is not None and uid not in seen:
+            available = ", ".join(str(value) for value in sorted(seen)) or "none"
+            raise ValueError(f"sequence CSV has no rows for user_id {uid}; it holds {available}")
         raise ValueError("sequence CSV contains no usable rows")
     actions.extend([0] * (len(items) - len(actions)))
     if len(items) < history_length + candidate_length:
@@ -220,9 +253,8 @@ def load_example_request(
         prompt_token_ids.extend((item, item_vocab_size + action % action_vocab_size))
     prompt_token_ids.extend(items[history_length : history_length + candidate_length])
 
-    uid = int(record.get("user_id", 0))
     gr_params = {
-        "uid": [uid],
+        "uid": [selected],
         "candidate_num": [candidate_length],
     }
     return prompt_token_ids, gr_params
@@ -263,9 +295,7 @@ def _candidate_ranking_values(output: Any, candidate_length: int) -> list[float]
     if prompt_logprobs is None:
         raise RuntimeError(f"request {output.request_id} returned no ranking values")
     if hasattr(prompt_logprobs, "tolist"):
-        values = [
-            float(value) for value in prompt_logprobs.detach().cpu().flatten()
-        ]
+        values = [float(value) for value in prompt_logprobs.detach().cpu().flatten()]
         # A backend that scores the folded sequence returns one value per
         # position; the candidates occupy the tail of that sequence.
         return values[-candidate_length:] if len(values) > candidate_length else values
@@ -314,15 +344,12 @@ def print_results(outputs: list[Any], candidate_length: int, top_k: int) -> None
             reverse=True,
         )[:top_k]
         print(
-            f"request_id={output.request_id} "
-            f"top_{top_k}_of_{candidate_length} (score descending):",
+            f"request_id={output.request_id} top_{top_k}_of_{candidate_length} (score descending):",
             flush=True,
         )
         for rank, candidate in enumerate(ranked, start=1):
             print(
-                f"  rank={rank:>2} "
-                f"item_id={candidate['item_id']:<8} "
-                f"score={candidate['score']:.6f}"
+                f"  rank={rank:>2} item_id={candidate['item_id']:<8} score={candidate['score']:.6f}"
             )
         print(
             json.dumps(
@@ -355,11 +382,13 @@ def benchmark_report(
         "model_path": str(args.model_path.resolve()),
         "dataset": str(args.dataset.resolve()),
         "device": args.device,
+        "user_id": args.uid,
         "batch_size": args.batch_size,
         "history_length": args.history_length,
         "candidate_length": args.candidate_length,
         "prompt_tokens": prompt_tokens,
         "max_model_len": max_model_len,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
         "graph_enabled": args.enable_graph,
         "profile_enabled": args.profile,
         "warmup_runs": args.warmup_runs,
@@ -408,6 +437,7 @@ def engine_kwargs(args: argparse.Namespace, max_model_len: int) -> dict[str, Any
             (2 * args.history_length + args.candidate_length) * args.batch_size,
         ),
         "max_model_len": max_model_len,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
         "block_size": 128 if args.device == "npu" else 32,
     }
     if args.enable_graph:
@@ -439,7 +469,10 @@ def main() -> None:
         candidate_length=args.candidate_length,
         item_vocab_size=item_vocab_size,
         action_vocab_size=_action_vocab_size(config_path, item_vocab_size),
+        uid=args.uid,
     )
+    # Record the user the request was actually built from, not only the flag.
+    args.uid = gr_params["uid"][0]
     prompts, sampling_params = build_inputs(
         prompt_token_ids,
         gr_params,
@@ -450,9 +483,7 @@ def main() -> None:
         2 * args.history_length + args.candidate_length + 1,
     )
     configured_max_len = (
-        args.max_model_len
-        if args.max_model_len is not None
-        else _model_max_len(config_path)
+        args.max_model_len if args.max_model_len is not None else _model_max_len(config_path)
     )
     max_model_len = requested_len if configured_max_len is None else configured_max_len
     if max_model_len < requested_len:
@@ -463,7 +494,7 @@ def main() -> None:
     from vllm import LLM
 
     print(
-        f"device={args.device} "
+        f"device={args.device} uid={args.uid} "
         f"prompt_tokens={len(prompt_token_ids)} candidates={args.candidate_length} "
         f"batch_size={args.batch_size}"
     )
@@ -482,11 +513,10 @@ def main() -> None:
                 outputs = llm.generate(prompts, sampling_params, use_tqdm=False)
                 latency_ms = (time.perf_counter() - started) * 1000
                 if len(outputs) != args.batch_size:
-                    raise RuntimeError(
-                        f"expected {args.batch_size} outputs, got {len(outputs)}"
-                    )
+                    raise RuntimeError(f"expected {args.batch_size} outputs, got {len(outputs)}")
                 returned = sum(
-                    len(_candidate_ranking_values(output, args.candidate_length)) for output in outputs
+                    len(_candidate_ranking_values(output, args.candidate_length))
+                    for output in outputs
                 )
                 timings.append(latency_ms)
                 returned_candidates.append(returned)

@@ -72,10 +72,15 @@ def _convert_entry(name: str, tensor: torch.Tensor) -> tuple[str, torch.Tensor]:
         if rest.startswith(_STU_LAYERS_ROOT):
             return _convert_stu_layer(rest, tensor)
         if rest.startswith("_input_preprocessor._batched_contextual_linear_"):
-            # torchrec keeps a leading batch dim on the batched linear.
-            suffix = "weight" if rest.endswith("_weights") else "bias"
-            target = f"model._input_preprocessor._batched_contextual_linear.{suffix}"
-            return target, tensor.squeeze(0)
+            # torchrec keeps a leading batch dim on the batched linear and
+            # stores its weight as [in, out]; the MLCommons preprocessor
+            # computes x @ W + b while ReplicatedLinear applies x @ weight.T + b.
+            # The weight is therefore transposed after the leading batch dim
+            # is dropped; the bias is only squeezed.
+            target = "model._input_preprocessor._batched_contextual_linear"
+            if rest.endswith("_weights"):
+                return f"{target}.weight", tensor.squeeze(0).T
+            return f"{target}.bias", tensor.squeeze(0)
         # `_input_preprocessor`, `_positional_encoder` and `_output_postprocessor`
         # keep their names; only the transducer root moves under `model.`.
         return f"model.{rest}", tensor
