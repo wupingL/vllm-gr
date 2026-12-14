@@ -54,6 +54,61 @@ def test_required_embedding_tables() -> None:
             HSTUConfig(task_config=RankingConfig(tables))
 
 
+def test_embedding_mixed_declarations() -> None:
+    """Dicts and dataclasses mix, an extra table survives, order is kept."""
+    brand = HSTUEmbeddingConfig(table_name="brand", vocab_size=9, dim=2)
+    cfg = HSTUConfig(
+        task_config={
+            "embedding_configs": [
+                {"table_name": "user", "vocab_size": 4, "dim": 2},
+                brand,
+                {"table_name": "item", "vocab_size": 10, "dim": 2},
+                {"table_name": "category", "vocab_size": 3, "dim": 2},
+            ]
+        }
+    )
+    assert [t.table_name for t in cfg.task_config.embedding_configs] == [
+        "user",
+        "brand",
+        "item",
+        "category",
+    ]
+    assert cfg.embedding_config("brand") == brand
+    assert cfg.embedding_config("item").vocab_size == 10
+    assert cfg.input_item_vocab_size == 10
+
+    data = cfg.to_dict()
+    assert data["task_config"]["embedding_configs"][1] == {
+        "table_name": "brand",
+        "vocab_size": 9,
+        "dim": 2,
+    }
+    restored = HSTUConfig.from_dict(data)
+    assert [t.table_name for t in restored.task_config.embedding_configs] == [
+        "user",
+        "brand",
+        "item",
+        "category",
+    ]
+    assert restored.embedding_config("brand") == brand
+
+    with pytest.raises(ValueError, match="'device'"):
+        cfg.embedding_config("device")
+    # An extra table does not relax the duplicate-name rule.
+    with pytest.raises(ValueError, match="unique"):
+        HSTUConfig(
+            task_config={
+                "embedding_configs": [
+                    {"table_name": "item", "vocab_size": 1, "dim": 2},
+                    {"table_name": "user", "vocab_size": 1, "dim": 2},
+                    {"table_name": "category", "vocab_size": 1, "dim": 2},
+                    brand,
+                    brand,
+                ]
+            }
+        )
+
+
 def test_registry_scope() -> None:
     cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=HSTUConfig()))
     entry = ranking_model_registration(cfg)

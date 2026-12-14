@@ -538,3 +538,96 @@ def test_real_checkpoint_conversion(tmp_path, monkeypatch, capsys) -> None:
     )
     recorded = json.loads((path / "conversion_provenance.json").read_text(encoding="utf-8"))
     assert recorded["outputs"]["model.safetensors"] == _digest(path / "model.safetensors")
+
+
+# ---------------------------------------------------------------------------
+# Conversion risks that are cheap to keep: a trained table is replaced, the
+# 86-tensor count alone is not a completeness proof, and a degenerate table
+# size survives conversion but cannot become a model.
+_PLACEHOLDERS = 86
+
+
+def _placeholder_dense(count: int = _PLACEHOLDERS) -> dict:
+    return {ROOT + f"_positional_encoder.w{i}": torch.tensor([float(i)]) for i in range(count)}
+
+
+@pytest.mark.l2
+def test_trained_embedding_tables_are_rebuilt(tmp_path, monkeypatch) -> None:
+    """CVT-11: a checkpoint that already carries a lookup table loses it.
+
+    The converter always regenerates the item, user and category tables, so a
+    trained item table is overwritten and the output holds 88 tensors instead
+    of 89.  The provenance record is what makes the substitution visible.
+    """
+    dense = _placeholder_dense(_PLACEHOLDERS - 1)
+    trained = torch.full((13, 512), 0.5)
+    dense["_item_embedding.weight"] = trained
+    assert len(dense) == _PLACEHOLDERS
+
+    path = _run(tmp_path, monkeypatch, {"dense_dict": dense})
+    weights = load_file(path / "model.safetensors")
+    key = "_embedding_collection._item_embedding.weight"
+    assert len(weights) == _PLACEHOLDERS + 2, (
+        "the two missing tables are added, the item one is not"
+    )
+    assert weights[key].shape == (13, 512)
+    assert not torch.equal(weights[key], trained), "the trained table was preserved"
+    assert weights[key].std().item() == pytest.approx(0.02, abs=0.002)
+
+
+@pytest.mark.l2
+def test_count_only_validation_accepts_wrong_keys(tmp_path, monkeypatch) -> None:
+    """CVT-12: 86 tensors is not proof of completeness.
+
+    A stray STU layer index passes the count check and is written to a layer
+    the model does not have, so the converted file covers none of the five
+    declared layers.  Only a key-set diff against the model catches this.
+    """
+    dense = _placeholder_dense(_PLACEHOLDERS - 1)
+    dense[ROOT + "_stu_module._stu_layers.9._uvqk_weight"] = torch.zeros(4, 4)
+    assert len(dense) == _PLACEHOLDERS
+
+    path = _run(tmp_path, monkeypatch, {"dense_dict": dense})
+    weights = load_file(path / "model.safetensors")
+    assert len(weights) == _PLACEHOLDERS + 3
+    assert "model.layers.9._linear_uvqk.weight" in weights
+    declared = {f"model.layers.{layer}._linear_uvqk.weight" for layer in range(5)}
+    assert set(weights) & declared == set(), "the file cannot satisfy the model"
+
+
+@pytest.mark.l2
+def test_invalid_conversion_parameters(tmp_path, monkeypatch) -> None:
+    """CVT-13: which stage rejects a degenerate table size.
+
+    A zero item table is written by the converter (a [0, 512] table and a
+    config vocabulary of 32) and only the config layer rejects it; a negative
+    size fails inside torch, and a missing checkpoint fails before writing.
+    """
+    from vllm_gr.models.config.hstu import HSTUConfig
+
+    dense = _placeholder_dense()
+    zero = _run(tmp_path, monkeypatch, {"dense_dict": dense}, item=0, name="zero.pt", out="zero")
+    weights = load_file(zero / "model.safetensors")
+    assert weights["_embedding_collection._item_embedding.weight"].shape == (0, 512)
+    config = json.loads((zero / "config.json").read_text(encoding="utf-8"))
+    assert config["vocab_size"] == 32
+    with pytest.raises(ValueError, match="positive vocab_size"):
+        HSTUConfig.from_pretrained(str(zero))
+
+    with pytest.raises(RuntimeError, match="negative dimension"):
+        _run(tmp_path, monkeypatch, {"dense_dict": dense}, item=-1, name="neg.pt", out="neg")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "convert_hstu",
+            "--checkpoint",
+            str(tmp_path / "missing.pt"),
+            "--output-dir",
+            str(tmp_path / "missing-out"),
+        ],
+    )
+    with pytest.raises(FileNotFoundError):
+        converter.main()
+    assert not (tmp_path / "missing-out").exists()
