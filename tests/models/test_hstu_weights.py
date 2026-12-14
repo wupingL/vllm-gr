@@ -3,16 +3,18 @@
 
 """Exercise HSTU loading and input assembly without creating a distributed group."""
 
+import os
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
 import torch
+from safetensors.torch import load_file
 from torch import nn
 
 from vllm_gr.models.config.hstu import HSTUConfig
 
-pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
+pytestmark = pytest.mark.cpu_test
 
 
 @pytest.fixture
@@ -39,6 +41,7 @@ def _model(hstu):
     return model
 
 
+@pytest.mark.l1
 def test_default_buffer_and_unknown(hstu, monkeypatch):
     model = _model(hstu)
     monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -54,6 +57,7 @@ def test_default_buffer_and_unknown(hstu, monkeypatch):
     assert model.load_weights([]) == set()
 
 
+@pytest.mark.l1
 def test_dummy_weights(hstu, monkeypatch):
     model = _model(hstu)
     model.config.use_random_model = True
@@ -63,6 +67,7 @@ def test_dummy_weights(hstu, monkeypatch):
     assert [c.kwargs["name"] for c in init.call_args_list] == ["fc.weight", "mask"]
 
 
+@pytest.mark.l1
 @pytest.mark.parametrize("tp", [1, 2, 4])
 def test_projection_layouts(hstu, monkeypatch, tp):
     class Merged(nn.Linear):
@@ -102,6 +107,7 @@ def test_projection_layouts(hstu, monkeypatch, tp):
         assert torch.equal(model.proj.weight.weight_loader.call_args.args[1], expected)
 
 
+@pytest.mark.l1
 def test_prepare_inputs(hstu):
     model = _model(hstu)
     model._embedding_collection = hstu.HSTUEmbedding(model.config)
@@ -123,6 +129,7 @@ def test_prepare_inputs(hstu):
         model._prepare_batch_inputs(ids, torch.arange(9), [0, 5], [2], (9,))
 
 
+@pytest.mark.l1
 def test_scatter_candidates_only(hstu, monkeypatch):
     from vllm_gr.v1.attention.backends import hstu_attn
 
@@ -145,3 +152,102 @@ def test_scatter_candidates_only(hstu, monkeypatch):
     result = model(ids, torch.arange(10))
     assert result.flatten().tolist() == [0, 0, 0, 0, 0.25, 0.5, 0, 0, 0.75, 0]
     assert model.compute_logits(result) is result
+
+
+# Per-layer tensors of the MLCommons checkpoint that `HSTUForCausalLM` does
+# not declare: the model keeps the bias of the fused UVQK projection only, so
+# every other norm and projection bias in the checkpoint has no target.  They
+# are reviewed, and reported rather than silently dropped, by the test below.
+_CHECKPOINT_ONLY = (
+    "_input_layernorm.bias",
+    "_linear_proj.bias",
+    "_output_layernorm.bias",
+)
+
+
+def _load_tp1_model(hstu, config, monkeypatch):
+    """Build the real HSTU module for one tensor-parallel rank on the host."""
+    monkeypatch.setattr(hstu, "current_platform", NS(device_type="cuda"))
+    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(hstu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(hstu, "get_model_attention_backend", lambda _config: object())
+
+    class Attention:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+    monkeypatch.setattr(hstu, "Attention", Attention)
+    vllm_config = NS(model_config=NS(hf_config=config, dtype=torch.bfloat16))
+    # vLLM builds modules under the model dtype: dropout the fp32 default so
+    # plain `torch.nn` submodules (the three lookup tables) match the rest.
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        return hstu.HSTUForCausalLM(vllm_config=vllm_config)
+    finally:
+        torch.set_default_dtype(previous)
+
+
+@pytest.mark.l3
+@pytest.mark.gpu_test
+@pytest.mark.npu_test
+@pytest.mark.timeout(600)
+def test_real_weight_load_tp1(monkeypatch):
+    """Load one converted directory into a TP=1 model and compare every tensor.
+
+    Set ``HSTU_MODEL_PATH`` to the directory ``convert_hstu.py`` wrote.  The
+    model is built for a single tensor-parallel rank, so the merged U/V/Q/K
+    projection must reach its four contiguous row blocks unchanged and the
+    three lookup tables must land verbatim.
+    """
+    model_dir = os.getenv("HSTU_MODEL_PATH")
+    if not model_dir:
+        pytest.skip("set HSTU_MODEL_PATH to a converted HSTU directory")
+    hstu = pytest.importorskip("vllm_gr.models.model.hstu")
+
+    config = hstu.HSTUConfig.from_pretrained(model_dir)
+    assert not config.use_random_model, "loading a dummy-initialised model proves nothing"
+    weights = load_file(os.path.join(model_dir, "model.safetensors"))
+    model = _load_tp1_model(hstu, config, monkeypatch)
+
+    parameters = dict(model.named_parameters())
+    buffers = dict(model.named_buffers())
+    missing = set(parameters) - set(weights)
+    assert not missing, f"converted checkpoint misses {sorted(missing)}"
+    unexpected = set(weights) - set(parameters) - set(buffers)
+    unreviewed = sorted(
+        name
+        for name in unexpected
+        if not (name.startswith("model.layers.") and name.endswith(_CHECKPOINT_ONLY))
+    )
+    assert not unreviewed, f"converted checkpoint has model-external tensors {unreviewed}"
+
+    dtype = next(iter(parameters.values())).dtype
+    assert dtype == torch.bfloat16, f"model dtype is {dtype}"
+    for name, value in weights.items():
+        if name in parameters:
+            assert parameters[name].shape == value.shape, f"{name} shape mismatch"
+
+    loaded = model.load_weights(weights.items())
+    # Every parameter is loaded; the reviewed checkpoint-only tensors are the
+    # ones the loader must report as having no destination.
+    assert loaded == set(parameters), "load_weights skipped: " + str(
+        sorted(set(parameters) - (loaded or set()))
+    )
+
+    # Values match after the loader's cast into the model dtype.
+    for name, parameter in parameters.items():
+        expected = weights[name].to(parameter.dtype)
+        torch.testing.assert_close(parameter.detach(), expected, rtol=0, atol=0)
+    for table in ("item", "user", "category"):
+        key = f"_embedding_collection._{table}_embedding.weight"
+        assert key in weights
+        target = parameters[key]
+        assert torch.equal(target.detach(), weights[key].to(target.dtype))
+
+    # U, V, Q, K are one merged projection and one row range each at TP=1; the
+    # loader must not permute them, so the parameter keeps the checkpoint rows.
+    for layer in range(config.num_hidden_layers):
+        key = f"model.layers.{layer}._linear_uvqk.weight"
+        assert torch.equal(parameters[key].detach(), weights[key].to(dtype))
+        assert weights[key].shape[0] == 4 * config.head_dim * config.num_attention_heads

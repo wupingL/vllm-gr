@@ -135,6 +135,59 @@ def test_bad_csv(tmp_path, data, match):
         example.load_example_request(path, **params)
 
 
+def test_csv_uid_grouping_and_action_alignment(tmp_path):
+    """A multi-row CSV picks one user and keeps every action on its own row.
+
+    Item ids are below ``item_vocab_size`` (V=10) so the encoded action token is
+    ``10 + action``: item 1 without an action is ``[1, 10]`` and item 2 with
+    action 3 is ``[2, 13]``.
+    """
+
+    def encode(rows, uid=None):
+        path = tmp_path / "seq.csv"
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["user_id", "video_id", "action_weights"])
+            for row_uid, items, actions in rows:
+                writer.writerow([row_uid, json.dumps(items), json.dumps(actions)])
+        return example.load_example_request(
+            path, history_length=2, candidate_length=2, item_vocab_size=10, uid=uid
+        )
+
+    # The first row has no actions: it pads zero for item 1 and must not pull
+    # the second row's action back onto it.
+    assert encode([(9, [1], []), (9, [2, 7, 8], [3])]) == (
+        [1, 10, 2, 13, 7, 8],
+        {"uid": [9], "candidate_num": [2]},
+    )
+    assert encode([(9, [1], [3]), (9, [2, 7, 8], [])]) == (
+        [1, 13, 2, 10, 7, 8],
+        {"uid": [9], "candidate_num": [2]},
+    )
+    # A row that over-supplies actions is still cropped to its own item count,
+    # and a short row pads rather than borrowing the next row's actions.
+    assert encode([(9, [1], [3, 4]), (9, [2], []), (9, [7, 8], [5])]) == (
+        [1, 13, 2, 10, 7, 8],
+        {"uid": [9], "candidate_num": [2]},
+    )
+    # Two users interleaved in one CSV: every row of the first user is kept and
+    # the other user's items never reach the request or its UID.
+    two_users = [(7, [1, 2], [1, 2]), (8, [3, 4], [3, 4]), (7, [5, 6], [3, 4])]
+    assert encode(two_users) == (
+        [1, 11, 2, 12, 5, 6],
+        {"uid": [7], "candidate_num": [2]},
+    )
+    # The user can be chosen explicitly when the CSV holds several of them.
+    assert encode([(7, [1, 2], [1, 2]), (8, [3, 4, 7, 8], [3])], uid=8) == (
+        [3, 13, 4, 10, 7, 8],
+        {"uid": [8], "candidate_num": [2]},
+    )
+    # A user that is not in the CSV is reported instead of silently reusing
+    # another user's history.
+    with pytest.raises(ValueError, match="no rows for user_id 11"):
+        encode([(9, [1], [])], uid=11)
+
+
 def test_score_formats_and_topk(capsys):
     out = SimpleNamespace(
         request_id="a",
@@ -168,6 +221,8 @@ def test_report_math(monkeypatch):
         "1",
         "--candidate-length",
         "2",
+        "--uid",
+        "9",
     )
     report = example.benchmark_report(
         args,
@@ -183,6 +238,7 @@ def test_report_math(monkeypatch):
         "p50": 20.0,
         "p95": 29.0,
     }
+    assert report["user_id"] == 9, "the scored user is recorded with the report"
     assert report["total_timed_seconds"] == pytest.approx(0.04)
     assert report["requests_per_second"] == 100 and report["candidates_per_second"] == 200
     assert [r["batch_latency_ms"] for r in report["run_details"]] == [30.0, 10.0]
