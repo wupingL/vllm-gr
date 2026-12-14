@@ -28,14 +28,8 @@ MODEL_REGISTRY = {
         max_ranking_uids=1,
         publishes_ranking_attention_metadata=True,
         attention_backends={
-            "cuda": (
-                "vllm_gr.v1.attention.backends.cuda.hstu_attn."
-                "CudaHSTUAttentionBackend"
-            ),
-            "ascend": (
-                "vllm_gr.v1.attention.backends.ascend.hstu_attn."
-                "AscendHSTUAttentionBackend"
-            ),
+            "cuda": ("vllm_gr.v1.attention.backends.cuda.hstu_attn.CudaHSTUAttentionBackend"),
+            "ascend": ("vllm_gr.v1.attention.backends.ascend.hstu_attn.AscendHSTUAttentionBackend"),
         },
     ),
 }
@@ -67,9 +61,7 @@ def get_model_attention_backend(vllm_config: object) -> type:
     platform = get_current_gr_platform()
     path = registration.attention_backends.get(platform.backend_id)
     if path is None:
-        raise RuntimeError(
-            f"{platform.backend_id} has no registered attention backend"
-        )
+        raise RuntimeError(f"{platform.backend_id} has no registered attention backend")
     backend = resolve_obj_by_qualname(path)
     if not isinstance(backend, type):
         raise TypeError(f"Registered attention backend {path!r} is not a class")

@@ -30,8 +30,7 @@ class _CudaAsyncRankingOutput(AsyncModelRunnerOutput):
         self.copy_event = torch.Event()
         stream = torch.accelerator.current_stream(runner.device)
         self.prompt_logprobs = {
-            req_id: values.to_cpu_nonblocking()
-            for req_id, values in prompt_logprobs.items()
+            req_id: values.to_cpu_nonblocking() for req_id, values in prompt_logprobs.items()
         }
         for values in prompt_logprobs.values():
             values.logprob_token_ids.record_stream(stream)

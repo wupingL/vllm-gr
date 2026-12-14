@@ -5,15 +5,14 @@
 
 from __future__ import annotations
 
+# Importing ops_rec registers hstu_forward_v2 in torch.ops.ops_rec.
+import ops_rec  # noqa: E402, F401
 import torch
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionMetadataBuilder,
 )
-
-# Importing ops_rec registers hstu_forward_v2 in torch.ops.ops_rec.
-import ops_rec  # noqa: E402, F401
 
 from vllm_gr.v1.attention.backends.hstu_attn import (
     HSTU_RANKING_METADATA_KEY,
@@ -174,9 +173,7 @@ class AscendHSTUAttentionBackend(HSTUAttentionBackend):
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
         del cache_dtype_str
-        implementation = getattr(
-            AscendAttentionBackend, "get_kv_cache_shape", None
-        )
+        implementation = getattr(AscendAttentionBackend, "get_kv_cache_shape", None)
         if implementation is not None:
             return implementation(num_blocks, block_size, num_kv_heads, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)

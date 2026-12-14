@@ -11,7 +11,12 @@ from typing import ClassVar
 
 import torch
 from vllm.config.cache import CacheDType
-from vllm.v1.attention.backend import AttentionBackend, AttentionImpl, AttentionType, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionImpl,
+    AttentionType,
+    MultipleOf,
+)
 
 HSTU_RANKING_METADATA_KEY = "hstu_ranking"
 
@@ -37,14 +42,10 @@ def build_hstu_ranking_metadata(
     target_count = int(num_targets.numel())
     if target_count <= 0 or len(uids) != target_count:
         raise ValueError("HSTU ranking metadata requires one UID per request")
-    raw_starts = tuple(
-        int(value) for value in query_start_loc[: target_count + 1].tolist()
-    )
+    raw_starts = tuple(int(value) for value in query_start_loc[: target_count + 1].tolist())
     targets_cpu = [int(value) for value in num_targets.tolist()]
     folded = []
-    for start, end, target in zip(
-        raw_starts[:-1], raw_starts[1:], targets_cpu, strict=True
-    ):
+    for start, end, target in zip(raw_starts[:-1], raw_starts[1:], targets_cpu, strict=True):
         history_tokens = end - start - target
         if history_tokens < 0 or history_tokens % 2:
             raise ValueError("HSTU history must be [item, action] pairs")
@@ -103,12 +104,8 @@ class HSTUAttentionMetadataBuilderMixin:
 
     def _ranking_context_len(self) -> int:
         if self._ranking_context_len_cache is None:
-            hf_config = getattr(
-                getattr(self.vllm_config, "model_config", None), "hf_config", None
-            )
-            self._ranking_context_len_cache = int(
-                getattr(hf_config, "contextual_seq_len", 0) or 0
-            )
+            hf_config = getattr(getattr(self.vllm_config, "model_config", None), "hf_config", None)
+            self._ranking_context_len_cache = int(getattr(hf_config, "contextual_seq_len", 0) or 0)
         return self._ranking_context_len_cache
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
@@ -223,9 +220,7 @@ class HSTUAttentionImpl(AttentionImpl):
         if output is None:
             raise ValueError("HSTU attention requires a caller-owned output buffer")
         if output_scale is not None or output_block_scale is not None:
-            raise NotImplementedError(
-                "HSTU attention does not support fused output quantization"
-            )
+            raise NotImplementedError("HSTU attention does not support fused output quantization")
         if attn_metadata is None:
             return output.fill_(0)
         state = get_hstu_ranking_metadata(attn_metadata)

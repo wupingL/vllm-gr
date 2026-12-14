@@ -10,7 +10,6 @@ module and the kernel sequence folding lives in the HSTU attention backend.
 from __future__ import annotations
 
 import torch
-
 from vllm.v1.outputs import LogprobsTensors, ModelRunnerOutput
 
 
@@ -70,9 +69,7 @@ def build_candidate_ranking_output(
             ).unsqueeze(-1)
         )
         ranking_chunks.append(
-            model_output[offset + candidate_start : offset + uid_end].reshape(
-                candidate_num, -1
-            )
+            model_output[offset + candidate_start : offset + uid_end].reshape(candidate_num, -1)
         )
 
     ranking_values = torch.cat(ranking_chunks).to(torch.float32)

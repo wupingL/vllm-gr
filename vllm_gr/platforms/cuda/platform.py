@@ -41,9 +41,7 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         GPUModelRunner.execute_model = ranking.make_patched_execute_model(
             GPUModelRunner.execute_model
         )
-        GPUModelRunner.add_requests = ranking.make_patched_add_requests(
-            GPUModelRunner.add_requests
-        )
+        GPUModelRunner.add_requests = ranking.make_patched_add_requests(GPUModelRunner.add_requests)
         GPUModelRunner.prepare_inputs = ranking.make_patched_prepare_inputs(
             GPUModelRunner.prepare_inputs
         )

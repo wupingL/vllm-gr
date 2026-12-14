@@ -86,9 +86,7 @@ def publish_ranking_params_v2(runner: Any, ranking: Any) -> None:
                     setter(ranking)
                     published = True
     if ranking is not None and not published:
-        raise RuntimeError(
-            "Ranking batch reached a V2 runner with no ranking metadata builder"
-        )
+        raise RuntimeError("Ranking batch reached a V2 runner with no ranking metadata builder")
 
 
 def prepare_ranking_batch_v2(runner: Any, input_batch: Any, device: Any) -> None:
@@ -96,9 +94,7 @@ def prepare_ranking_batch_v2(runner: Any, input_batch: Any, device: Any) -> None
     registration = ranking_model_registration(getattr(runner, "vllm_config", None))
     if registration is None or not registration.publishes_ranking_attention_metadata:
         return
-    publish_ranking_params_v2(
-        runner, collect_ranking_params_v2(runner, input_batch, device)
-    )
+    publish_ranking_params_v2(runner, collect_ranking_params_v2(runner, input_batch, device))
 
 
 def maybe_return_ranking_output_v2(
@@ -128,9 +124,7 @@ def maybe_return_ranking_output_v2(
         return None
     for req_id in req_ids:
         if req_id not in table:
-            raise ValueError(
-                "Ranking batches cannot mix requests with and without gr_params"
-            )
+            raise ValueError("Ranking batches cannot mix requests with and without gr_params")
 
     prompt_logprobs = {}
     offset = 0
@@ -143,8 +137,7 @@ def maybe_return_ranking_output_v2(
         num_uids = len(ranking_common.ranking_uids(params))
         if num_tokens % num_uids:
             raise ValueError(
-                f"Ranking request {req_id!r} scheduled {num_tokens} tokens "
-                f"for {num_uids} uids"
+                f"Ranking request {req_id!r} scheduled {num_tokens} tokens for {num_uids} uids"
             )
         prompt_logprobs[req_id] = ranking_common.build_candidate_ranking_output(
             params,
@@ -160,9 +153,7 @@ def maybe_return_ranking_output_v2(
     runner.execute_model_state = None
     setattr(runner, _V2_RANKING_SCHEDULER_OUTPUT_ATTR, None)
     output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs, None)
-    scheduler_config = getattr(
-        getattr(runner, "vllm_config", None), "scheduler_config", None
-    )
+    scheduler_config = getattr(getattr(runner, "vllm_config", None), "scheduler_config", None)
     if getattr(scheduler_config, "async_scheduling", False):
         if async_output_factory is None:
             raise RuntimeError("This platform does not support async HSTU ranking output")

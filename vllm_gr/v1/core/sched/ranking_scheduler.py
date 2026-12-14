@@ -19,9 +19,7 @@ def update_ranking_from_output(
 
     prompt_logprobs = model_runner_output.prompt_logprobs_dict
     request_ids = [
-        req_id
-        for req_id in scheduler_output.num_scheduled_tokens
-        if req_id in prompt_logprobs
+        req_id for req_id in scheduler_output.num_scheduled_tokens if req_id in prompt_logprobs
     ]
     if not request_ids:
         raise ValueError("Ranking output did not contain any candidate values")
@@ -32,8 +30,7 @@ def update_ranking_from_output(
             raise ValueError(f"Ranking output references unknown request {req_id!r}")
         request.num_in_flight_tokens = max(
             0,
-            request.num_in_flight_tokens
-            - int(scheduler_output.num_scheduled_tokens[req_id]),
+            request.num_in_flight_tokens - int(scheduler_output.num_scheduled_tokens[req_id]),
         )
         # AsyncScheduler reserves one sampled-token placeholder per step before
         # the model runs. Ranking-only requests terminate without producing that

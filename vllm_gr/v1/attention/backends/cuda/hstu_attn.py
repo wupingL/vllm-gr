@@ -149,9 +149,7 @@ class CudaHSTUAttentionBackend(HSTUAttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        implementation = getattr(
-            FlashAttentionBackend, "get_kv_cache_shape", None
-        )
+        implementation = getattr(FlashAttentionBackend, "get_kv_cache_shape", None)
         if implementation is not None:
             return implementation(
                 num_blocks,

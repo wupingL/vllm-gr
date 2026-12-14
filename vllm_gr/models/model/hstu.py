@@ -13,7 +13,6 @@ from typing import Optional
 
 import torch
 import torch.nn.functional as F
-
 from vllm.config import VllmConfig
 from vllm.distributed import (
     divide,
@@ -90,12 +89,8 @@ class HSTUEmbedding(torch.nn.Module):
         item_config = hstu_config.embedding_config("item")
         user_config = hstu_config.embedding_config("user")
         category_config = hstu_config.embedding_config("category")
-        self._item_embedding = torch.nn.Embedding(
-            item_config.vocab_size, item_config.dim
-        )
-        self._user_embedding = torch.nn.Embedding(
-            user_config.vocab_size, user_config.dim
-        )
+        self._item_embedding = torch.nn.Embedding(item_config.vocab_size, item_config.dim)
+        self._user_embedding = torch.nn.Embedding(user_config.vocab_size, user_config.dim)
         self._category_embedding = torch.nn.Embedding(
             category_config.vocab_size, category_config.dim
         )
@@ -116,9 +111,7 @@ class HSTUEmbedding(torch.nn.Module):
     def embed_candidates(self, candidate_ids: torch.Tensor) -> torch.Tensor:
         item_embeddings = self.embed_items(candidate_ids)
         category_config = self.config.embedding_config("category")
-        category_embeddings = self.embed_categories(
-            candidate_ids % category_config.vocab_size
-        )
+        category_embeddings = self.embed_categories(candidate_ids % category_config.vocab_size)
         return torch.cat((item_embeddings, category_embeddings), dim=-1)
 
 
@@ -126,8 +119,7 @@ class HSTUPredictionHead(torch.nn.Module):
     def __init__(self, hstu_config: HSTUConfig) -> None:
         super().__init__()
         candidate_embedding_dim = (
-            hstu_config.embedding_config("item").dim
-            + hstu_config.embedding_config("category").dim
+            hstu_config.embedding_config("item").dim + hstu_config.embedding_config("category").dim
         )
         self._item_embedding_mlp = _SwishLayerNormMLP(
             candidate_embedding_dim, 512, hstu_config.hidden_size
@@ -197,9 +189,7 @@ class HSTUInferLayer(torch.nn.Module):
     def forward(self, layer_input: torch.Tensor) -> torch.Tensor:
         normed_input = self._input_layernorm(layer_input)
         uvqk = self._linear_uvqk(normed_input)
-        user, value, query, key = torch.split(
-            uvqk, [self._local_linear_dim] * 4, dim=-1
-        )
+        user, value, query, key = torch.split(uvqk, [self._local_linear_dim] * 4, dim=-1)
         user = F.silu(user)
         # split leaves the head axis striding over the full uvqk row, so
         # the fused kernel would read past the packed query block.
@@ -209,16 +199,13 @@ class HSTUInferLayer(torch.nn.Module):
         value = value.view(-1, self._local_heads, self._hidden_dim).contiguous()
         attn_output = self.self_attn(query, key, value).flatten(1)
         full_attn_output = (
-            tensor_model_parallel_all_gather(attn_output)
-            if self._tp_size > 1
-            else attn_output
+            tensor_model_parallel_all_gather(attn_output) if self._tp_size > 1 else attn_output
         )
         normed_output = self._output_layernorm(full_attn_output)
         rank_start = self._tp_rank * self._local_linear_dim
         rank_end = rank_start + self._local_linear_dim
         output = torch.cat(
-            (user, attn_output, user * normed_output[:, rank_start:rank_end]),
-            dim=-1
+            (user, attn_output, user * normed_output[:, rank_start:rank_end]), dim=-1
         )
         _r = layer_input + self._linear_proj(output)
         return _r
@@ -249,8 +236,7 @@ class HSTUModel(torch.nn.Module):
 
     def forward(self, batch: _HSTUBatch) -> torch.Tensor:
         model_lengths = [
-            length + self.config.contextual_seq_len
-            for length in batch.sequence_lengths
+            length + self.config.contextual_seq_len for length in batch.sequence_lengths
         ]
         lengths = torch.tensor(
             batch.sequence_lengths,
@@ -287,10 +273,7 @@ class HSTUModel(torch.nn.Module):
 
         total_tokens = sum(model_lengths)
         hidden_states = torch.cat(
-            [
-                hidden_states[index, :length]
-                for index, length in enumerate(model_lengths)
-            ]
+            [hidden_states[index, :length] for index, length in enumerate(model_lengths)]
         )
         if hidden_states.shape[0] != total_tokens:
             raise RuntimeError("HSTU token count mismatch")
@@ -330,9 +313,7 @@ class HSTUForCausalLM(torch.nn.Module):
         self.config: HSTUConfig = vllm_config.model_config.hf_config
         self.model_config = vllm_config.model_config
         self._embedding_collection = HSTUEmbedding(self.config)
-        self.model = HSTUModel(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
-        )
+        self.model = HSTUModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self._dense_module = HSTUPredictionHead(self.config)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -377,9 +358,7 @@ class HSTUForCausalLM(torch.nn.Module):
 
             length = sequence_lengths[index]
             item_ids[index, :length] = sequence_items % item_config.vocab_size
-            category_ids[index, :length] = (
-                sequence_items % category_config.vocab_size
-            )
+            category_ids[index, :length] = sequence_items % category_config.vocab_size
             actions[index, : history_items.numel()] = (
                 history_actions - self.config.input_item_vocab_size
             ).clamp_min(0)
@@ -395,9 +374,7 @@ class HSTUForCausalLM(torch.nn.Module):
 
         return _HSTUBatch(
             item_embeddings=self._embedding_collection.embed_items(item_ids),
-            category_embeddings=self._embedding_collection.embed_categories(
-                category_ids
-            ),
+            category_embeddings=self._embedding_collection.embed_categories(category_ids),
             actions=actions,
             user_embeddings=self._embedding_collection.embed_users(
                 torch.tensor(batch_user_ids, device=input_ids.device)
@@ -461,9 +438,7 @@ class HSTUForCausalLM(torch.nn.Module):
         and merged-projection layouts remain to be handled here.
         """
         if self.config.use_random_model:
-            for name, tensor in chain(
-                self.named_parameters(), self.named_buffers()
-            ):
+            for name, tensor in chain(self.named_parameters(), self.named_buffers()):
                 initialize_single_dummy_weight(tensor, name=name)
             return None
 
@@ -534,9 +509,7 @@ class _ActionEncoder(torch.nn.Module):
 
     def forward(self, actions: torch.Tensor) -> torch.Tensor:
         exploded = (actions.unsqueeze(-1) & self._combined_action_weights) > 0
-        return (exploded.unsqueeze(-1) * self._action_embedding_table).flatten(
-            -2, -1
-        )
+        return (exploded.unsqueeze(-1) * self._action_embedding_table).flatten(-2, -1)
 
 
 class _InputPreprocessor(torch.nn.Module):
@@ -552,12 +525,8 @@ class _InputPreprocessor(torch.nn.Module):
         self.register_buffer(
             "_context_positions", torch.arange(config.contextual_seq_len), persistent=False
         )
-        self._content_embedding_mlp = _SwishLayerNormMLP(
-            item_dim, hidden_dim, embedding_dim
-        )
-        self._additional_embedding_mlp = _SwishLayerNormMLP(
-            category_dim, hidden_dim, embedding_dim
-        )
+        self._content_embedding_mlp = _SwishLayerNormMLP(item_dim, hidden_dim, embedding_dim)
+        self._additional_embedding_mlp = _SwishLayerNormMLP(category_dim, hidden_dim, embedding_dim)
         self._action_encoder = _ActionEncoder(config)
         self._action_embedding_mlp = _SwishLayerNormMLP(
             len(config.action_weights) * config.action_embedding_dim,
@@ -582,9 +551,8 @@ class _InputPreprocessor(torch.nn.Module):
 
         action_embeddings = self._action_encoder(actions)
         positions = self._token_positions[: actions.shape[1]]
-        is_target = (
-            (positions >= lengths[:, None] - num_targets[:, None])
-            & (positions < lengths[:, None])
+        is_target = (positions >= lengths[:, None] - num_targets[:, None]) & (
+            positions < lengths[:, None]
         )
         target_action = self._action_encoder._target_action_embedding_table.view(1, 1, -1)
         action_embeddings = torch.where(is_target[..., None], target_action, action_embeddings)
@@ -665,11 +633,11 @@ class _OutputPostprocessor(torch.nn.Module):
     ) -> torch.Tensor:
         units = torch.div(timestamps[..., None], self._period_units, rounding_mode="floor")
         elapsed = torch.remainder(units, self._units_per_period) / self._units_per_period * 6.28
-        time_features = torch.view_as_real(
-            torch.polar(self._unit_real.float(), elapsed.float())
-        ).flatten(-2).to(embeddings.dtype)
+        time_features = (
+            torch.view_as_real(torch.polar(self._unit_real.float(), elapsed.float()))
+            .flatten(-2)
+            .to(embeddings.dtype)
+        )
         return self._layer_norm(
-            self._time_feature_combiner(
-                torch.cat((embeddings, time_features), dim=-1)
-            )
+            self._time_feature_combiner(torch.cat((embeddings, time_features), dim=-1))
         )

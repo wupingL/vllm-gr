@@ -27,9 +27,7 @@ class HSTUEmbeddingConfig:
                 f"HSTU embedding table {self.table_name!r} requires a positive vocab_size"
             )
         if type(self.dim) is not int or self.dim <= 0:
-            raise ValueError(
-                f"HSTU embedding table {self.table_name!r} requires a positive dim"
-            )
+            raise ValueError(f"HSTU embedding table {self.table_name!r} requires a positive dim")
 
 
 @dataclass
@@ -44,9 +42,7 @@ class RankingConfig:
 
     def __post_init__(self) -> None:
         self.embedding_configs = [
-            config
-            if isinstance(config, HSTUEmbeddingConfig)
-            else HSTUEmbeddingConfig(**config)
+            config if isinstance(config, HSTUEmbeddingConfig) else HSTUEmbeddingConfig(**config)
             for config in self.embedding_configs or ()
         ]
         table_names = [config.table_name for config in self.embedding_configs]

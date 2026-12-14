@@ -101,10 +101,8 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         NPUModelRunner.sample_tokens = ranking.make_patched_sample_tokens_ranking_npu(
             NPUModelRunner.sample_tokens
         )
-        NPUModelRunner._dummy_sampler_run = (
-            ranking.make_patched_dummy_sampler_run_ranking_npu(
-                NPUModelRunner._dummy_sampler_run
-            )
+        NPUModelRunner._dummy_sampler_run = ranking.make_patched_dummy_sampler_run_ranking_npu(
+            NPUModelRunner._dummy_sampler_run
         )
 
     def get_beam_limits(self, config):
