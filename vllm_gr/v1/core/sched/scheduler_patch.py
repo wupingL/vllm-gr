@@ -479,6 +479,15 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
 
     @wraps(_original_update)
     def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
+        from vllm_gr.models.registry import ranking_gr_model
+        from vllm_gr.v1.core.sched.ranking_scheduler import update_ranking_from_output
+
+        if (
+            ranking_gr_model(getattr(self, "vllm_config", None))
+            and model_runner_output.prompt_logprobs_dict
+        ):
+            return update_ranking_from_output(self, scheduler_output, model_runner_output)
+
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
         from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
 

@@ -61,6 +61,46 @@ def _beam_worker_decision_default(
     return worker_decision
 
 
+def _ranking_model_requested(model_ref):
+    """Return whether the requested model is a vLLM-GR ranking model.
+
+    ``create_engine_config`` resolves the HF config later, so the registry
+    match is read from ``config.json`` while the worker class is still open.
+    """
+    from vllm_gr.models.registry import MODEL_REGISTRY
+
+    if not isinstance(model_ref, str) or not model_ref:
+        return False
+    config_path = Path(model_ref) / "config.json"
+    try:
+        with config_path.open(encoding="utf-8") as handle:
+            model_type = json.load(handle).get("model_type")
+    except (OSError, ValueError):
+        return False
+    return model_type in MODEL_REGISTRY
+
+
+def _apply_ranking_model_defaults(config):
+    """Dense ranking returns one score per candidate, not text.
+
+    The whole prompt must reach the model in one pass, so chunked prefill
+    and prefix caching are both off and the runner is the plain generate one.
+    Dense ranking runs on ModelRunner V2 only.
+    """
+    from vllm_gr.models.registry import ranking_gr_model
+
+    if ranking_gr_model(config):
+        config.scheduler_config.enable_chunked_prefill = False
+        config.cache_config.enable_prefix_caching = False
+        config.model_config.runner_type = "generate"
+        # Dense ranking carries one score per candidate, so the model emits a
+        # single logit per position. vLLM caps logprob requests by this value,
+        # and the 0.34 warmup asks for the maximum, so it must stay at 1.
+        config.model_config.max_logprobs = 1
+        get_current_gr_platform(required=False).configure_ranking_model(config)
+    return config
+
+
 def _backend_name(value: object) -> str:
     return str(getattr(value, "name", value))
 
@@ -100,7 +140,9 @@ def create_engine_config(self, usage_context=None, headless=False):
         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
         for key in additional
     ):
-        return origin_create_engine_config(self, usage_context, headless)
+        return _apply_ranking_model_defaults(
+            origin_create_engine_config(self, usage_context, headless)
+        )
     # Upstream can add kernel selectors to its dictionary during construction.
     # Give each creation its own copy, including when creation raises.
     validate_additional_keys(additional)
@@ -139,10 +181,12 @@ def create_engine_config(self, usage_context=None, headless=False):
     needs_worker = (
         effective_gr_config.beam_max_width is not None
         or effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
+        or _ranking_model_requested(getattr(native_args, "model", None))
     )
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
     config = origin_create_engine_config(native_args, usage_context, headless)
+    _apply_ranking_model_defaults(config)
     worker_decision = _beam_worker_decision_default(
         service,
         beam_width_configured=effective_gr_config.beam_max_width is not None,
