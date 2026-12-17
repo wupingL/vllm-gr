@@ -202,7 +202,9 @@ def load_example_request(
     visible in the returned parameters.
     ``action_weights`` is aligned per row: a list is cropped to that row's
     item count or padded with zero, so a short list never borrows the next
-    row's actions.
+    row's actions.  Item ids must fall inside the model item table
+    (``0 <= id < item_vocab_size``); an out-of-range id raises instead of
+    wrapping into another item.
     """
 
     selected = uid
@@ -223,12 +225,19 @@ def load_example_request(
                 selected = row_uid
             if row_uid != selected:
                 continue
-            row_items = _json_list(row["video_id"])
+            row_items = [int(value) for value in _json_list(row["video_id"])]
+            for item_id in row_items:
+                if not 0 <= item_id < item_vocab_size:
+                    raise ValueError(
+                        f"item id {item_id} is outside the model item table of size "
+                        f"{item_vocab_size}; re-run convert_hstu.py with a larger "
+                        "--item-vocab-size or use item ids inside the table"
+                    )
             raw_actions = row.get("action_weights", "[]")
             row_actions = _json_list(raw_actions) if raw_actions else []
             row_actions = [int(value) for value in row_actions[: len(row_items)]]
             row_actions += [0] * (len(row_items) - len(row_actions))
-            items.extend(int(value) % item_vocab_size for value in row_items)
+            items.extend(row_items)
             actions.extend(row_actions)
             if len(items) >= history_length + candidate_length:
                 break
@@ -270,9 +279,10 @@ def build_inputs(
 
     prompts = []
     sampling_params = []
-    for batch_index in range(batch_size):
+    for _ in range(batch_size):
+        # Every replicated request scores the same selected user; a distinct
+        # user needs its own CSV row and a separate call.
         request_params = copy.deepcopy(gr_params)
-        request_params["uid"][0] += batch_index
         prompts.append(
             TokensPrompt(
                 prompt_token_ids=list(prompt_token_ids),

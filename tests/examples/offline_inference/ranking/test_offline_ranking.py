@@ -7,7 +7,7 @@ import csv
 import json
 import os
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -104,7 +104,7 @@ def test_config_precedence(tmp_path):
 @pytest.mark.parametrize(
     ("items", "actions", "tokens"),
     [
-        ([11, 2, 7, 18], [1, 35, 5, 5, 9], [1, 11, 2, 13, 7, 8]),
+        ([1, 2, 7, 8], [1, 35, 5, 5, 9], [1, 11, 2, 13, 7, 8]),
         ([1, 2], [], [1, 10, 2, 10, 1, 2]),
         ([1, 2, 7, 8], [1], [1, 11, 2, 10, 7, 8]),
     ],
@@ -119,6 +119,46 @@ def test_csv_encoding(tmp_path, items, actions, tokens):
         path, history_length=2, candidate_length=2, item_vocab_size=10
     )
     assert result == (tokens, {"uid": [9], "candidate_num": [2]})
+
+
+@pytest.mark.parametrize("item_id", [-1, 10, 4097])
+def test_csv_item_id_outside_table(tmp_path, item_id):
+    path = tmp_path / "seq.csv"
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerows(
+            [
+                ["user_id", "video_id", "action_weights"],
+                [9, json.dumps([1, item_id]), "[]"],
+            ]
+        )
+    with pytest.raises(ValueError, match="--item-vocab-size"):
+        example.load_example_request(path, history_length=1, candidate_length=1, item_vocab_size=10)
+
+
+def test_build_inputs_keeps_selected_uid(monkeypatch):
+    """Replicated batch requests score the selected user, not uid + index."""
+
+    class SamplingParams:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    def tokens_prompt(**kwargs):
+        return kwargs
+
+    vllm = ModuleType("vllm")
+    vllm.SamplingParams = SamplingParams
+    inputs = ModuleType("vllm.inputs")
+    inputs.TokensPrompt = tokens_prompt
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.inputs", inputs)
+
+    gr_params = {"uid": [7], "candidate_num": [2]}
+    prompts, sampling_params = example.build_inputs([1, 10, 2, 11, 3, 4], gr_params, batch_size=2)
+    assert len(prompts) == len(sampling_params) == 2
+    for prompt, params in zip(prompts, sampling_params, strict=True):
+        assert prompt["additional_information"]["uid"] == [7]
+        assert params.kwargs["extra_args"]["gr_params"]["uid"] == [7]
+    assert gr_params["uid"] == [7]
 
 
 @pytest.mark.parametrize(

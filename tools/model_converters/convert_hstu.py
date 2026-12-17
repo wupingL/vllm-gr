@@ -115,7 +115,7 @@ def main() -> None:
     checkpoint = torch.load(
         args.checkpoint,
         map_location="cpu",
-        weights_only=False,
+        weights_only=True,
     )
     dense = checkpoint.get("dense_dict")
     if not isinstance(dense, dict):

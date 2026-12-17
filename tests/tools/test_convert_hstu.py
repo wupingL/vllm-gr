@@ -437,7 +437,7 @@ def test_real_checkpoint_conversion(tmp_path, monkeypatch, capsys) -> None:
         }
         origin = "synthetic"
     else:
-        checkpoint = torch.load(real, map_location="cpu", weights_only=False)
+        checkpoint = torch.load(real, map_location="cpu", weights_only=True)
         dense = checkpoint["dense_dict"]
         origin = str(real.resolve())
         assert not set(schema) - set(dense), "schema tensor missing from the checkpoint"
