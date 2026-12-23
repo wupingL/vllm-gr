@@ -32,6 +32,7 @@ class HSTUEmbeddingConfig:
 
 @dataclass
 class RankingConfig:
+    user_embedding_min_length: int = 20
     embedding_configs: list[dict[str, Any] | HSTUEmbeddingConfig] | None = field(
         default_factory=lambda: cast(
             list[dict[str, Any] | HSTUEmbeddingConfig],
@@ -44,6 +45,8 @@ class RankingConfig:
     )
 
     def __post_init__(self) -> None:
+        if type(self.user_embedding_min_length) is not int or self.user_embedding_min_length < 0:
+            raise ValueError("user_embedding_min_length must be a non-negative integer")
         embedding_configs = [
             config if isinstance(config, HSTUEmbeddingConfig) else HSTUEmbeddingConfig(**config)
             for config in self.embedding_configs or ()
@@ -75,7 +78,6 @@ class HSTUConfig(PretrainedConfig):
         action_embedding_dim: int = 8,
         action_weights: list[int] | None = None,
         input_item_vocab_size: int | None = None,
-        user_embedding_min_length: int = 20,
         layernorm_epsilon: float = 1e-7,
         task_config: dict[str, Any] | RankingConfig | None = None,
         use_random_model: bool = False,
@@ -86,8 +88,6 @@ class HSTUConfig(PretrainedConfig):
                 "HSTU contextual_seq_len must be 1 until the preprocessor supports "
                 "multiple context tokens"
             )
-        if type(user_embedding_min_length) is not int or user_embedding_min_length < 0:
-            raise ValueError("user_embedding_min_length must be a non-negative integer")
         max_seq_len = kwargs.pop("max_seq_len", None)
         if max_seq_len is not None and "max_position_embeddings" not in kwargs:
             kwargs["max_position_embeddings"] = max_seq_len
@@ -101,7 +101,6 @@ class HSTUConfig(PretrainedConfig):
         self.preprocessor_hidden_dim = preprocessor_hidden_dim
         self.action_embedding_dim = action_embedding_dim
         self.action_weights = action_weights or [1, 2, 4, 8, 16]
-        self.user_embedding_min_length = user_embedding_min_length
         self.layernorm_epsilon = layernorm_epsilon
         self.task_config = (
             task_config

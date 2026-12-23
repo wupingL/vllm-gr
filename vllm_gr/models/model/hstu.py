@@ -20,7 +20,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import (
+    create_forward_context,
+    get_forward_context,
+    override_forward_context,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import LayerNorm
@@ -45,6 +49,10 @@ from vllm_gr.v1.attention.backends.hstu_attn import (
 )
 
 logger = init_logger(__name__)
+
+
+class _ProfileHSTUAttentionMetadata:
+    """Placeholder metadata for profiling runs where attention is skipped."""
 
 
 class _SwishLayerNormMLP(torch.nn.Sequential):
@@ -246,6 +254,7 @@ class HSTUPredictionHead(torch.nn.Module):
         self._item_embedding_mlp = _SwishLayerNormMLP(
             candidate_embedding_dim, 512, hstu_config.hidden_size
         )
+        # Keep the checkpoint's _multitask_module._prediction_module prefix.
         self._multitask_module = torch.nn.Module()
         self._multitask_module._prediction_module = _SwishLayerNormMLP(
             hstu_config.hidden_size, 512, 1, False
@@ -329,8 +338,7 @@ class HSTUInferLayer(torch.nn.Module):
         output = torch.cat(
             (user, attn_output, user * normed_output[:, rank_start:rank_end]), dim=-1
         )
-        _r = layer_input + self._linear_proj(output)
-        return _r
+        return layer_input + self._linear_proj(output)
 
 
 class HSTUFeatureEncoder(torch.nn.Module):
@@ -338,13 +346,11 @@ class HSTUFeatureEncoder(torch.nn.Module):
 
     def __init__(
         self,
-        config: HSTUConfig,
         embedding_collection: HSTUEmbedding,
         input_preprocessor: _InputPreprocessor,
         positional_encoder: _PositionalEncoder,
     ) -> None:
         super().__init__()
-        self.config = config
         self._embedding_collection = embedding_collection
         self._input_preprocessor = input_preprocessor
         self._positional_encoder = positional_encoder
@@ -381,8 +387,6 @@ class HSTUModel(torch.nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: HSTUConfig = vllm_config.model_config.hf_config
-        self.vllm_config = vllm_config
-        self.config = config
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda *, prefix: HSTUInferLayer(
@@ -441,7 +445,6 @@ class HSTUForCausalLM(torch.nn.Module):
         )
         self._embedding_collection = HSTUEmbedding(self.config)
         self._feature_encoder = HSTUFeatureEncoder(
-            self.config,
             self._embedding_collection,
             _InputPreprocessor(self.config),
             _PositionalEncoder(self.config),
@@ -534,14 +537,17 @@ class HSTUForCausalLM(torch.nn.Module):
         qsl, num_targets = self._profile_ranking_geometry(num_tokens)
         profile_input_ids = input_ids.new_zeros(qsl[-1])
         profile_positions = positions.new_zeros(qsl[-1])
-        return self._run_ranking(
-            profile_input_ids,
-            profile_positions,
-            qsl,
-            num_targets,
-            (0,) * len(num_targets),
-            output_tokens=num_tokens,
-        )
+        with override_forward_context(
+            create_forward_context(_ProfileHSTUAttentionMetadata(), self.vllm_config)
+        ):
+            return self._run_ranking(
+                profile_input_ids,
+                profile_positions,
+                qsl,
+                num_targets,
+                (0,) * len(num_targets),
+                output_tokens=num_tokens,
+            )
 
     def _profile_ranking_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
         scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
@@ -659,6 +665,9 @@ class _ActionEncoder(torch.nn.Module):
         exploded = (actions.unsqueeze(-1) & self._combined_action_weights) > 0
         return (exploded.unsqueeze(-1) * self._action_embedding_table).flatten(-2, -1)
 
+    def target_action_embedding(self) -> torch.Tensor:
+        return self._target_action_embedding_table.view(1, 1, -1)
+
 
 class _InputPreprocessor(torch.nn.Module):
     def __init__(self, config: HSTUConfig) -> None:
@@ -670,9 +679,6 @@ class _InputPreprocessor(torch.nn.Module):
         user_dim = config.embedding_config("user").dim
         max_seq_len = getattr(config, "max_position_embeddings", config.num_position_buckets)
         self.register_buffer("_token_positions", torch.arange(max_seq_len), persistent=False)
-        self.register_buffer(
-            "_context_positions", torch.arange(config.contextual_seq_len), persistent=False
-        )
         self._content_embedding_mlp = _SwishLayerNormMLP(item_dim, hidden_dim, embedding_dim)
         self._additional_embedding_mlp = _SwishLayerNormMLP(category_dim, hidden_dim, embedding_dim)
         self._action_encoder = _ActionEncoder(config)
@@ -684,7 +690,7 @@ class _InputPreprocessor(torch.nn.Module):
         self._batched_contextual_linear = ReplicatedLinear(
             user_dim, embedding_dim, return_bias=False
         )
-        self._user_embedding_min_length = config.user_embedding_min_length
+        self._user_embedding_min_length = config.task_config.user_embedding_min_length
 
     def forward(
         self,
@@ -703,7 +709,7 @@ class _InputPreprocessor(torch.nn.Module):
         is_target = (positions >= lengths[:, None] - num_targets[:, None]) & (
             positions < lengths[:, None]
         )
-        target_action = self._action_encoder._target_action_embedding_table.view(1, 1, -1)
+        target_action = self._action_encoder.target_action_embedding()
         action_embeddings = torch.where(is_target[..., None], target_action, action_embeddings)
         output = output + self._action_embedding_mlp(action_embeddings)
 
