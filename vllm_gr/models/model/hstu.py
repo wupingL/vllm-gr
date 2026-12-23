@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import islice
 from typing import Any, Optional
 
 import torch
@@ -99,6 +99,16 @@ class RankingFeatures:
     candidate_index: torch.Tensor
 
 
+def _folded_lengths(qsl: list[int], candidate_num: list[int]) -> list[int]:
+    lengths = []
+    for index, count in enumerate(candidate_num):
+        history_tokens = qsl[index + 1] - qsl[index] - count
+        if history_tokens < 0 or history_tokens % 2:
+            raise ValueError("HSTU history must be [item, action] pairs")
+        lengths.append(history_tokens // 2 + count)
+    return lengths
+
+
 def preprocess_ranking_batch(
     input_ids: torch.Tensor,
     positions: torch.Tensor,
@@ -118,12 +128,7 @@ def preprocess_ranking_batch(
 
     context_len = config.contextual_seq_len
     batch_size = len(candidate_num)
-    lengths = []
-    for index, count in enumerate(candidate_num):
-        history_tokens = qsl[index + 1] - qsl[index] - count
-        if history_tokens % 2:
-            raise ValueError("HSTU history must be [item, action] pairs")
-        lengths.append(history_tokens // 2 + count)
+    lengths = _folded_lengths(qsl, candidate_num)
     model_lengths = [length + context_len for length in lengths]
     row_width = max(lengths)
     model_width = row_width + context_len
@@ -427,6 +432,7 @@ class HSTUForCausalLM(torch.nn.Module):
         if vllm_config.model_config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("dense HSTU ranking mode requires float16 or bfloat16")
         self.config: HSTUConfig = vllm_config.model_config.hf_config
+        self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.register_buffer(
             "_context_timestamps",
@@ -453,26 +459,40 @@ class HSTUForCausalLM(torch.nn.Module):
         positions: torch.Tensor,
         **kwargs: Any,
     ) -> torch.Tensor:
-        # Profiling and capture run before any request exists, so the batch is
-        # optional there; they only need a forward that returns something.
         ranking_batch: Any = kwargs.get("ranking_batch")
         if ranking_batch is None:
-            return input_ids.new_zeros((input_ids.shape[0], 1), dtype=self.model_config.dtype)
+            return self._profile_ranking_forward(input_ids, positions)
 
         num_targets = list(ranking_batch.candidate_num)
-        forward_context = get_forward_context()
-        query_start_loc = get_query_start_loc(
-            forward_context.attn_metadata,
+        qsl = get_query_start_loc(
+            get_forward_context().attn_metadata,
             len(num_targets),
-        )
-        qsl = query_start_loc.tolist()
-
-        features = preprocess_ranking_batch(
+        ).tolist()
+        return self._run_ranking(
             input_ids,
             positions,
             qsl,
             num_targets,
             ranking_batch.uids,
+        )
+
+    def _run_ranking(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        qsl: list[int],
+        num_targets: list[int],
+        user_ids: tuple[int, ...] | None,
+        *,
+        output_tokens: int | None = None,
+    ) -> torch.Tensor:
+        forward_context = get_forward_context()
+        features = preprocess_ranking_batch(
+            input_ids,
+            positions,
+            qsl,
+            num_targets,
+            user_ids,
             config=self.config,
             context_timestamps=self._context_timestamps,
             device=input_ids.device,
@@ -480,7 +500,7 @@ class HSTUForCausalLM(torch.nn.Module):
         attach_hstu_attention_metadata(
             forward_context.attn_metadata,
             build_hstu_attention_metadata(
-                query_start_loc,
+                _folded_lengths(qsl, num_targets),
                 num_targets,
                 context_len=self.config.contextual_seq_len,
                 device=input_ids.device,
@@ -495,12 +515,50 @@ class HSTUForCausalLM(torch.nn.Module):
             self._embedding_collection.embed_candidates(features.candidate_ids),
         )
 
-        result = scores.new_zeros((input_ids.shape[0], 1))
+        result = scores.new_zeros((output_tokens or input_ids.shape[0], 1))
         offset = 0
         for end, count in zip(qsl[1:], num_targets, strict=True):
             result[end - count : end] = scores[offset : offset + count]
             offset += count
         return result
+
+    def _profile_ranking_forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run a worst-case padded ranking batch while vLLM profiles memory."""
+        num_tokens = input_ids.shape[0]
+        if num_tokens == 0:
+            return input_ids.new_zeros((0, 1), dtype=self.model_config.dtype)
+        qsl, num_targets = self._profile_ranking_geometry(num_tokens)
+        profile_input_ids = input_ids.new_zeros(qsl[-1])
+        profile_positions = positions.new_zeros(qsl[-1])
+        return self._run_ranking(
+            profile_input_ids,
+            profile_positions,
+            qsl,
+            num_targets,
+            (0,) * len(num_targets),
+            output_tokens=num_tokens,
+        )
+
+    def _profile_ranking_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
+        scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
+        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
+        num_reqs = max(1, min(int(max_num_seqs), num_tokens))
+        long_tokens = num_tokens - (num_reqs - 1)
+        max_model_len = getattr(self.model_config, "max_model_len", None)
+        if max_model_len:
+            long_tokens = min(long_tokens, int(max_model_len))
+        if long_tokens % 2 == 0:
+            long_tokens -= 1
+        long_tokens = max(long_tokens, 1)
+        raw_lengths = [long_tokens, *([1] * (num_reqs - 1))]
+        qsl = [0]
+        for raw_length in raw_lengths:
+            qsl.append(qsl[-1] + raw_length)
+        return qsl, [1] * num_reqs
 
     def compute_logits(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
         return hidden_states
@@ -517,7 +575,7 @@ class HSTUForCausalLM(torch.nn.Module):
         and merged-projection layouts remain to be handled here.
         """
         if self.config.use_random_model:
-            for name, tensor in chain(self.named_parameters(), self.named_buffers()):
+            for name, tensor in self.named_parameters():
                 initialize_single_dummy_weight(tensor, name=name)
             return None
 
@@ -626,6 +684,7 @@ class _InputPreprocessor(torch.nn.Module):
         self._batched_contextual_linear = ReplicatedLinear(
             user_dim, embedding_dim, return_bias=False
         )
+        self._user_embedding_min_length = config.user_embedding_min_length
 
     def forward(
         self,
@@ -648,6 +707,8 @@ class _InputPreprocessor(torch.nn.Module):
         action_embeddings = torch.where(is_target[..., None], target_action, action_embeddings)
         output = output + self._action_embedding_mlp(action_embeddings)
 
+        keep_user = (lengths >= self._user_embedding_min_length).unsqueeze(-1)
+        user_embeddings = user_embeddings.masked_fill(~keep_user, 0)
         contextual = self._batched_contextual_linear(user_embeddings)
         return torch.cat((contextual.unsqueeze(1), output), dim=1)
 
@@ -710,9 +771,9 @@ class _OutputPostprocessor(torch.nn.Module):
     def __init__(self, config: HSTUConfig) -> None:
         super().__init__()
         embedding_dim = config.hidden_size
-        self.register_buffer("_period_units", torch.tensor([[3600.0, 86400.0]]))
-        self.register_buffer("_units_per_period", torch.tensor([[24.0, 7.0]]))
-        self.register_buffer("_unit_real", torch.ones(1), persistent=False)
+        self.register_buffer("_period_units", torch.tensor([[3600, 86400]], dtype=torch.int64))
+        self.register_buffer("_units_per_period", torch.tensor([[24, 7]], dtype=torch.int64))
+        self.register_buffer("_unit_real", torch.ones(1, dtype=torch.float32), persistent=False)
         self._time_feature_combiner = torch.nn.Linear(embedding_dim + 4, embedding_dim)
         self._layer_norm = LayerNorm(embedding_dim, eps=1e-5)
 
@@ -721,10 +782,14 @@ class _OutputPostprocessor(torch.nn.Module):
         embeddings: torch.Tensor,
         timestamps: torch.Tensor,
     ) -> torch.Tensor:
+        timestamps = timestamps.to(torch.int64)
         units = torch.div(timestamps[..., None], self._period_units, rounding_mode="floor")
-        elapsed = torch.remainder(units, self._units_per_period) / self._units_per_period * 6.28
+        remainder = torch.remainder(units, self._units_per_period)
+        elapsed = (
+            remainder.to(torch.float32) / self._units_per_period.to(torch.float32) * 2.0 * math.pi
+        )
         time_features = (
-            torch.view_as_real(torch.polar(self._unit_real.float(), elapsed.float()))
+            torch.view_as_real(torch.polar(self._unit_real.float(), elapsed))
             .flatten(-2)
             .to(embeddings.dtype)
         )
