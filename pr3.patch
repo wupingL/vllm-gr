@@ -77,7 +77,7 @@ index 603447e6f31e9ea87ecffb1edec9ecf5b9c61777..25fee1560f02a1aaa17d09b02d9eb229
      from vllm.utils.import_utils import resolve_obj_by_qualname
  
 diff --git a/vllm_gr/engine/arg_utils.py b/vllm_gr/engine/arg_utils.py
-index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d5df92667 100644
+index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908cc11b996d 100644
 --- a/vllm_gr/engine/arg_utils.py
 +++ b/vllm_gr/engine/arg_utils.py
 @@ -19,13 +19,8 @@ from vllm_gr.config import (
@@ -96,7 +96,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d
  from vllm_gr.platforms import get_current_gr_platform
  from vllm_gr.platforms.interface import GRPlatform
  
-@@ -61,6 +56,65 @@ def _beam_worker_decision_default(
+@@ -61,6 +56,64 @@ def _beam_worker_decision_default(
      return worker_decision
  
  
@@ -121,7 +121,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d
 +    return ranking_model_requested_from_config(model_config)
 +
 +
-+def _apply_ranking_model_defaults(config):
++def _apply_ranking_model_defaults(config) -> None:
 +    """Dense ranking returns one score per candidate, not text.
 +
 +    The whole prompt must reach the model in one pass, so chunked prefill
@@ -140,7 +140,6 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d
 +        config.model_config.max_logprobs = 1
 +        get_current_gr_platform(required=False).configure_ranking_model(config)
 +        _validate_ranking_prefill_budget(config)
-+    return config
 +
 +
 +def _validate_ranking_prefill_budget(config) -> None:
@@ -162,7 +161,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d
  def _backend_name(value: object) -> str:
      return str(getattr(value, "name", value))
  
-@@ -95,12 +149,26 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -95,12 +148,26 @@ def create_engine_config(self, usage_context=None, headless=False):
      if requested_backend is None:
          requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
      requested_custom = _backend_name(requested_backend).upper() == "CUSTOM"
@@ -190,7 +189,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d
      # Upstream can add kernel selectors to its dictionary during construction.
      # Give each creation its own copy, including when creation raises.
      validate_additional_keys(additional)
-@@ -137,10 +205,11 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -137,10 +204,11 @@ def create_engine_config(self, usage_context=None, headless=False):
          effective_gr_config = replace(
              effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
          )
@@ -204,10 +203,10 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..b57518032ad82ba77e96e8a0f6fce65d
          service,
          beam_width_configured=beam_configured,
 diff --git a/vllm_gr/patch.py b/vllm_gr/patch.py
-index b1887f85a7ae42799ac3e9b45a4c33579f6af569..21b184da83456391992019f38d2a83b211422860 100644
+index b1887f85a7ae42799ac3e9b45a4c33579f6af569..5ae5d75e4826b5b608edd8de3ec4bddd005f4794 100644
 --- a/vllm_gr/patch.py
 +++ b/vllm_gr/patch.py
-@@ -229,7 +229,26 @@ def initialize_required_beam_patches() -> BeamPatchReport:
+@@ -229,7 +229,24 @@ def initialize_required_beam_patches() -> BeamPatchReport:
  
  def initialize_engine_core_beam_patches() -> BeamPatchReport:
      """Install only capabilities required by an EngineCore process."""
@@ -229,9 +228,7 @@ index b1887f85a7ae42799ac3e9b45a4c33579f6af569..21b184da83456391992019f38d2a83b2
 +        integration = get_current_gr_platform()
 +    except Exception:
 +        return
-+    from vllm_gr.plugin import _install_ranking_hooks
-+
-+    _install_ranking_hooks(integration)
++    integration.install_ranking_attention_hooks()
  
  
  def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
@@ -277,10 +274,20 @@ index 13451de315a7703c5ab69a03aed835da66b768ff..53519f9909abba3d9993baa5548c7df4
          from vllm_gr.v1.beam.admission import BeamLimits
  
 diff --git a/vllm_gr/plugin.py b/vllm_gr/plugin.py
-index afb4f7662c071f73cb8a661c42c75c758c08a2d7..31adaa2cd68657ed3b7d586031e5cea2ca3a8217 100644
+index afb4f7662c071f73cb8a661c42c75c758c08a2d7..55cfde71001491a076bd569bb0d35f91a795283f 100644
 --- a/vllm_gr/plugin.py
 +++ b/vllm_gr/plugin.py
-@@ -27,6 +27,7 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
+@@ -8,7 +8,8 @@ vLLM calls ``load_general_plugins()`` in every process (main, EngineCore subproc
+ Worker subprocess), which discovers and executes this entry point.
+ 
+ This module is the formal runtime initialization boundary for vllm-gr.
+-It checks runtime compatibility and installs the Beam frontend patch plan.
++It checks runtime compatibility and installs the Beam frontend patch plan
++and dense ranking hooks.
+ Beam attention routing itself lives on the native platform seam
+ (:meth:`GRPlatform.get_attn_backend_cls`), which the GR Worker installs for
+ its process via :func:`vllm_gr.platforms.install_gr_platform_on_worker`.
+@@ -27,6 +28,7 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
      startup paths in the main process. Each process checks its native platform before installing runtime patches.
      """
      from vllm_gr.engine.startup import configure_model_runner_default
@@ -288,33 +295,21 @@ index afb4f7662c071f73cb8a661c42c75c758c08a2d7..31adaa2cd68657ed3b7d586031e5cea2
      from vllm_gr.platforms import get_current_gr_platform
      from vllm_gr.platforms.errors import UnsupportedBackendError
  
-@@ -37,6 +38,8 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
+@@ -37,6 +39,8 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
              raise
          return {"patch_count": 0, "patches": {}}
      configure_model_runner_default()
 +    register_ranking_gr_models()
-+    _install_ranking_hooks(integration)
++    integration.install_ranking_attention_hooks()
      integration.check_environment()
  
      from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
-@@ -52,6 +55,11 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
-     return state
- 
- 
-+def _install_ranking_hooks(integration) -> None:
-+    """Delegate ranking hook installation to the selected GR platform."""
-+    integration.install_ranking_attention_hooks()
-+
-+
- def register() -> None:
-     """Entry point used by vLLM's general plugin loader."""
-     state = initialize_runtime(required=False)
 diff --git a/vllm_gr/v1/core/sched/ranking_scheduler.py b/vllm_gr/v1/core/sched/ranking_scheduler.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..935ace3a7cdbd7459b581265c3126bf0c37db81c
+index 0000000000000000000000000000000000000000..91ecd7f264d37e4d467b40287c83660f74a7dcd5
 --- /dev/null
 +++ b/vllm_gr/v1/core/sched/ranking_scheduler.py
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,131 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -419,21 +414,23 @@ index 0000000000000000000000000000000000000000..935ace3a7cdbd7459b581265c3126bf0
 +    )
 +
 +
-+class RankingSchedulerMixin(Scheduler):
++def _is_ranking_scheduler(scheduler: Any) -> bool:
++    from vllm_gr.models.registry import ranking_gr_model
++
++    return ranking_gr_model(getattr(scheduler, "vllm_config", None))
++
++
++class RankingSchedulerMixin:
 +    """Complete dense ranking requests on top of the native scheduler, without patching it."""
 +
 +    def add_request(self, request):
-+        from vllm_gr.models.registry import ranking_gr_model
-+
-+        if ranking_gr_model(getattr(self, "vllm_config", None)):
++        if _is_ranking_scheduler(self):
 +            _validate_ranking_request(request, self.vllm_config)
 +        return super().add_request(request)
 +
 +    def update_from_output(self, scheduler_output, model_runner_output):
-+        from vllm_gr.models.registry import ranking_gr_model
-+
 +        prompt_logprobs = getattr(model_runner_output, "prompt_logprobs_dict", None)
-+        if ranking_gr_model(getattr(self, "vllm_config", None)) and prompt_logprobs is not None:
++        if _is_ranking_scheduler(self) and prompt_logprobs is not None:
 +            return update_ranking_from_output(self, scheduler_output, model_runner_output)
 +        return super().update_from_output(scheduler_output, model_runner_output)
 +
@@ -590,10 +587,10 @@ index ee28696bcde629d21bca73a06af3d432ee124cf8..7091d85b4c08eb1aabad8c3940a71001
  
 diff --git a/vllm_gr/v1/worker/ranking_common.py b/vllm_gr/v1/worker/ranking_common.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e0572dbf751aa9cecdf848519c02fc841a02345
+index 0000000000000000000000000000000000000000..a950e2b84e8434c3100e9cd73711229b8aa33cf3
 --- /dev/null
 +++ b/vllm_gr/v1/worker/ranking_common.py
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,117 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Helpers for the dense HSTU ranking path.
@@ -703,25 +700,20 @@ index 0000000000000000000000000000000000000000..1e0572dbf751aa9cecdf848519c02fc8
 +    }
 +
 +
-+def assemble_ranking_output(req_ids, prompt_logprobs, kv_connector_output):
-+    """Package per-request candidate scores into a ModelRunnerOutput.
-+
-+    Under async scheduling the caller wraps the result for a non-blocking
-+    device-to-host copy; that decision stays with the runner.
-+    """
-+    output = ModelRunnerOutput(
++def assemble_ranking_output(req_ids, prompt_logprobs):
++    """Package per-request candidate scores into a ModelRunnerOutput."""
++    return ModelRunnerOutput(
 +        req_ids=req_ids,
 +        sampled_token_ids=None,
 +        prompt_logprobs_dict=prompt_logprobs,
-+        kv_connector_output=kv_connector_output,
++        kv_connector_output=None,
 +    )
-+    return output
 diff --git a/vllm_gr/v1/worker/ranking_v2.py b/vllm_gr/v1/worker/ranking_v2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..42e9cb44d2acf9a46b9c8ef10fe498fb8e7e7676
+index 0000000000000000000000000000000000000000..6077d16f796c846e48bdca5facb81505b8b398f6
 --- /dev/null
 +++ b/vllm_gr/v1/worker/ranking_v2.py
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,207 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -891,7 +883,7 @@ index 0000000000000000000000000000000000000000..42e9cb44d2acf9a46b9c8ef10fe498fb
 +        if state is not None:
 +            runner.execute_model_state = None
 +        req_ids = list(getattr(input_batch, "req_ids", ()) or ())
-+        output = ranking_common.assemble_ranking_output(req_ids, {}, None)
++        output = ranking_common.assemble_ranking_output(req_ids, {})
 +        async_output = _wrap_ranking_async_output(runner, output, {}, async_output_factory)
 +        return async_output if async_output is not None else output
 +
@@ -901,7 +893,6 @@ index 0000000000000000000000000000000000000000..42e9cb44d2acf9a46b9c8ef10fe498fb
 +    req_ids = list(input_batch.req_ids)
 +    if len(req_ids) != len(ranking_batch.candidate_ranges):
 +        raise ValueError("Ranking batch does not match the input request count")
-+    model_output = hidden_states
 +    # The Ascend eager batch carries host token ids as a tuple; the native
 +    # vLLM batch carries a device tensor.
 +    token_ids = getattr(input_batch, "token_ids", None)
@@ -914,15 +905,15 @@ index 0000000000000000000000000000000000000000..42e9cb44d2acf9a46b9c8ef10fe498fb
 +            candidate_ids = torch.tensor(
 +                token_ids[start:end],
 +                dtype=torch.int32,
-+                device=model_output.device,
++                device=hidden_states.device,
 +            ).unsqueeze(-1)
-+        candidate_scores = model_output[start:end].reshape(end - start, -1)
++        candidate_scores = hidden_states[start:end].reshape(end - start, -1)
 +        prompt_logprobs[req_id] = ranking_common.build_candidate_ranking_output(
 +            candidate_ids,
 +            candidate_scores,
 +        )
 +
-+    output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs, None)
++    output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs)
 +    if state is not None:
 +        runner.execute_model_state = None
 +    async_output = _wrap_ranking_async_output(runner, output, prompt_logprobs, async_output_factory)
