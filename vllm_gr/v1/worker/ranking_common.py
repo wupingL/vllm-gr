@@ -107,16 +107,11 @@ def prompt_logprobs_to_cpu(prompt_logprobs):
     }
 
 
-def assemble_ranking_output(req_ids, prompt_logprobs, kv_connector_output):
-    """Package per-request candidate scores into a ModelRunnerOutput.
-
-    Under async scheduling the caller wraps the result for a non-blocking
-    device-to-host copy; that decision stays with the runner.
-    """
-    output = ModelRunnerOutput(
+def assemble_ranking_output(req_ids, prompt_logprobs):
+    """Package per-request candidate scores into a ModelRunnerOutput."""
+    return ModelRunnerOutput(
         req_ids=req_ids,
         sampled_token_ids=None,
         prompt_logprobs_dict=prompt_logprobs,
-        kv_connector_output=kv_connector_output,
+        kv_connector_output=None,
     )
-    return output

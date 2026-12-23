@@ -77,7 +77,7 @@ def _ranking_model_requested(model_ref):
     return ranking_model_requested_from_config(model_config)
 
 
-def _apply_ranking_model_defaults(config):
+def _apply_ranking_model_defaults(config) -> None:
     """Dense ranking returns one score per candidate, not text.
 
     The whole prompt must reach the model in one pass, so chunked prefill
@@ -96,7 +96,6 @@ def _apply_ranking_model_defaults(config):
         config.model_config.max_logprobs = 1
         get_current_gr_platform(required=False).configure_ranking_model(config)
         _validate_ranking_prefill_budget(config)
-    return config
 
 
 def _validate_ranking_prefill_budget(config) -> None:

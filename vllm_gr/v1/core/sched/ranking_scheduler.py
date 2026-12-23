@@ -102,21 +102,23 @@ def _validate_ranking_request(request, vllm_config) -> None:
     )
 
 
-class RankingSchedulerMixin(Scheduler):
+def _is_ranking_scheduler(scheduler: Any) -> bool:
+    from vllm_gr.models.registry import ranking_gr_model
+
+    return ranking_gr_model(getattr(scheduler, "vllm_config", None))
+
+
+class RankingSchedulerMixin:
     """Complete dense ranking requests on top of the native scheduler, without patching it."""
 
     def add_request(self, request):
-        from vllm_gr.models.registry import ranking_gr_model
-
-        if ranking_gr_model(getattr(self, "vllm_config", None)):
+        if _is_ranking_scheduler(self):
             _validate_ranking_request(request, self.vllm_config)
         return super().add_request(request)
 
     def update_from_output(self, scheduler_output, model_runner_output):
-        from vllm_gr.models.registry import ranking_gr_model
-
         prompt_logprobs = getattr(model_runner_output, "prompt_logprobs_dict", None)
-        if ranking_gr_model(getattr(self, "vllm_config", None)) and prompt_logprobs is not None:
+        if _is_ranking_scheduler(self) and prompt_logprobs is not None:
             return update_ranking_from_output(self, scheduler_output, model_runner_output)
         return super().update_from_output(scheduler_output, model_runner_output)
 

@@ -167,7 +167,7 @@ def maybe_return_ranking_output_v2(
         if state is not None:
             runner.execute_model_state = None
         req_ids = list(getattr(input_batch, "req_ids", ()) or ())
-        output = ranking_common.assemble_ranking_output(req_ids, {}, None)
+        output = ranking_common.assemble_ranking_output(req_ids, {})
         async_output = _wrap_ranking_async_output(runner, output, {}, async_output_factory)
         return async_output if async_output is not None else output
 
@@ -177,7 +177,6 @@ def maybe_return_ranking_output_v2(
     req_ids = list(input_batch.req_ids)
     if len(req_ids) != len(ranking_batch.candidate_ranges):
         raise ValueError("Ranking batch does not match the input request count")
-    model_output = hidden_states
     # The Ascend eager batch carries host token ids as a tuple; the native
     # vLLM batch carries a device tensor.
     token_ids = getattr(input_batch, "token_ids", None)
@@ -190,15 +189,15 @@ def maybe_return_ranking_output_v2(
             candidate_ids = torch.tensor(
                 token_ids[start:end],
                 dtype=torch.int32,
-                device=model_output.device,
+                device=hidden_states.device,
             ).unsqueeze(-1)
-        candidate_scores = model_output[start:end].reshape(end - start, -1)
+        candidate_scores = hidden_states[start:end].reshape(end - start, -1)
         prompt_logprobs[req_id] = ranking_common.build_candidate_ranking_output(
             candidate_ids,
             candidate_scores,
         )
 
-    output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs, None)
+    output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs)
     if state is not None:
         runner.execute_model_state = None
     async_output = _wrap_ranking_async_output(runner, output, prompt_logprobs, async_output_factory)

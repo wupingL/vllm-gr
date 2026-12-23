@@ -246,9 +246,7 @@ def _install_ranking_v2_hooks() -> None:
         integration = get_current_gr_platform()
     except Exception:
         return
-    from vllm_gr.plugin import _install_ranking_hooks
-
-    _install_ranking_hooks(integration)
+    integration.install_ranking_attention_hooks()
 
 
 def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
