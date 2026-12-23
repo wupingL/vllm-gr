@@ -1,0 +1,489 @@
+diff --git a/vllm_gr/v1/attention/backends/__init__.py b/vllm_gr/v1/attention/backends/__init__.py
+index 8d12af4d36ae3c748f20991202d2121077e38ecc..eb5eb6c24375e0d4f8e498669101688a1d694153 100644
+--- a/vllm_gr/v1/attention/backends/__init__.py
++++ b/vllm_gr/v1/attention/backends/__init__.py
+@@ -9,9 +9,11 @@ from typing import TYPE_CHECKING, Any
+ 
+ if TYPE_CHECKING:
+     from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
++    from vllm_gr.v1.attention.backends.hstu_attn import HSTUAttentionBackend
+ 
+ __all__ = [
+     "BeamAttentionBackend",
++    "HSTUAttentionBackend",
+ ]
+ 
+ 
+@@ -21,4 +23,9 @@ def __getattr__(name: str) -> Any:
+ 
+         globals()[name] = BeamAttentionBackend
+         return BeamAttentionBackend
++    if name == "HSTUAttentionBackend":
++        from vllm_gr.v1.attention.backends.hstu_attn import HSTUAttentionBackend
++
++        globals()[name] = HSTUAttentionBackend
++        return HSTUAttentionBackend
+     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+diff --git a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889bc12ff32c
+--- /dev/null
++++ b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
+@@ -0,0 +1,177 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""CUDA HSTU backend using FBGEMM and FlashAttention metadata."""
++
++from __future__ import annotations
++
++import torch
++from vllm.v1.attention.backend import AttentionCGSupport
++from vllm.v1.attention.backends.flash_attn import (
++    FlashAttentionBackend,
++    FlashAttentionMetadataBuilder,
++)
++
++from vllm_gr.v1.attention.backends.hstu_attn import (
++    HSTUAttentionBackend,
++    HSTUAttentionImpl,
++    HSTUAttentionMetadata,
++    HSTUAttentionMetadataBuilderMixin,
++)
++
++_HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
++_CUDA_HSTU_SUPPORTED_HEAD_SIZES = (32, 64, 128, 256)
++
++
++def _get_hstu_attn():
++    from hstu import hstu_attn_varlen_func
++
++    return hstu_attn_varlen_func
++
++
++@torch.library.custom_op(_HSTU_ATTN_OP, mutates_args=())
++def hstu_attn_forward(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    max_seqlen_q: int,
++    max_seqlen_k: int,
++    scaling_seqlen: int,
++    alpha: float,
++    num_contexts: torch.Tensor | None,
++    num_targets: torch.Tensor | None,
++) -> torch.Tensor:
++    return _get_hstu_attn()(
++        q=q,
++        k=k,
++        v=v,
++        cu_seqlens_q=cu_seqlens_q,
++        cu_seqlens_k=cu_seqlens_k,
++        seqused_q=None,
++        seqused_k=None,
++        max_seqlen_q=max_seqlen_q,
++        max_seqlen_k=max_seqlen_k,
++        scaling_seqlen=scaling_seqlen,
++        num_contexts=num_contexts,
++        num_targets=num_targets,
++        target_group_size=1,
++        window_size=(-1, 0),
++        alpha=alpha,
++        rab=None,
++        has_drab=False,
++    )
++
++
++@hstu_attn_forward.register_fake
++def _hstu_attn_forward_fake(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    max_seqlen_q: int,
++    max_seqlen_k: int,
++    scaling_seqlen: int,
++    alpha: float,
++    num_contexts: torch.Tensor | None,
++    num_targets: torch.Tensor | None,
++) -> torch.Tensor:
++    del k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scaling_seqlen
++    del alpha, num_contexts, num_targets
++    return torch.empty_like(q)
++
++
++class CudaHSTUAttentionMetadataBuilder(
++    HSTUAttentionMetadataBuilderMixin, FlashAttentionMetadataBuilder
++):
++    _cudagraph_support = AttentionCGSupport.NEVER
++
++    @classmethod
++    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
++        del vllm_config, kv_cache_spec
++        return AttentionCGSupport.NEVER
++
++
++class CudaHSTUAttentionImpl(HSTUAttentionImpl):
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        if not CudaHSTUAttentionBackend.supports_head_size(self.head_size):
++            raise ValueError(
++                f"CUDA HSTU requires head_size in {_CUDA_HSTU_SUPPORTED_HEAD_SIZES}, "
++                f"got {self.head_size}"
++            )
++        if self.num_heads != self.num_kv_heads:
++            raise ValueError(
++                "CUDA HSTU requires equal query and KV head counts, "
++                f"got {self.num_heads} and {self.num_kv_heads}"
++            )
++
++    def _forward_hstu_attention(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        state: HSTUAttentionMetadata,
++    ) -> torch.Tensor:
++        return hstu_attn_forward(
++            query,
++            key,
++            value,
++            state.cu_seqlens_q,
++            state.cu_seqlens_q,
++            state.max_seq_len,
++            state.max_seq_len,
++            state.scaling_seqlen,
++            self.scale,
++            None,
++            state.num_targets,
++        )
++
++
++class CudaHSTUAttentionBackend(HSTUAttentionBackend):
++    @classmethod
++    def supports_head_size(cls, head_size: int) -> bool:
++        return head_size in _CUDA_HSTU_SUPPORTED_HEAD_SIZES
++
++    @staticmethod
++    def get_name() -> str:
++        return "CUSTOM"
++
++    @staticmethod
++    def get_impl_cls():
++        return CudaHSTUAttentionImpl
++
++    @staticmethod
++    def get_builder_cls():
++        return CudaHSTUAttentionMetadataBuilder
++
++    @classmethod
++    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None) -> list[int]:
++        del kv_cache_spec
++        return [32, 64]
++
++    @classmethod
++    def get_preferred_block_size(cls, default_block_size: int) -> int:
++        del default_block_size
++        return 32
++
++    @staticmethod
++    def get_kv_cache_shape(
++        num_blocks: int,
++        block_size: int,
++        num_kv_heads: int,
++        head_size: int,
++        cache_dtype_str: str = "",
++    ) -> tuple[int, ...]:
++        implementation = getattr(FlashAttentionBackend, "get_kv_cache_shape", None)
++        if implementation is not None:
++            return implementation(
++                num_blocks,
++                block_size,
++                num_kv_heads,
++                head_size,
++                cache_dtype_str,
++            )
++        return (2, num_blocks, block_size, num_kv_heads, head_size)
+diff --git a/vllm_gr/v1/attention/backends/hstu_attn.py b/vllm_gr/v1/attention/backends/hstu_attn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..40683e0f1f680995dfd9732c16fafee65bbb99ee
+--- /dev/null
++++ b/vllm_gr/v1/attention/backends/hstu_attn.py
+@@ -0,0 +1,274 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Platform-neutral dense HSTU ranking attention contracts."""
++
++from __future__ import annotations
++
++from collections.abc import Iterator, Mapping, Sequence
++from dataclasses import dataclass
++from typing import ClassVar
++
++import torch
++from vllm.config.cache import CacheDType
++from vllm.v1.attention.backend import (
++    AttentionBackend,
++    AttentionImpl,
++    AttentionType,
++    MultipleOf,
++)
++
++HSTU_ATTENTION_METADATA_KEY = "hstu_attention"
++
++
++@dataclass(frozen=True)
++class HSTUAttentionMetadata:
++    """HSTU-only fields attached to native attention metadata."""
++
++    query_start_loc: torch.Tensor
++    cu_seqlens_q: torch.Tensor
++    max_seq_len: int
++    scaling_seqlen: int
++    packed_tokens: int
++    num_targets: torch.Tensor
++    max_num_targets: int
++
++
++def build_hstu_attention_metadata(
++    lengths: Sequence[int],
++    target_counts: Sequence[int],
++    *,
++    context_len: int,
++    device: torch.device,
++) -> HSTUAttentionMetadata:
++    """Build folded HSTU metadata from host-side request lengths.
++
++    ``lengths`` holds the folded history-plus-candidate length of every
++    request before the context tokens; ``target_counts`` holds its candidate
++    count. The caller computes both on the host once, so this builder never
++    reads a device tensor back to the CPU.
++    """
++    if len(lengths) != len(target_counts) or not lengths:
++        raise ValueError("HSTU attention requires one target count per request")
++    if context_len < 0:
++        raise ValueError(f"context_len must be non-negative, got {context_len}")
++    histories: list[int] = []
++    folded: list[int] = []
++    raw_offsets = [0]
++    for index, (length, target) in enumerate(zip(lengths, target_counts, strict=True)):
++        length = int(length)
++        target = int(target)
++        if length < 0 or target < 0:
++            raise ValueError(f"HSTU request {index} has a negative length or target count")
++        history = length - target
++        if history < 0:
++            raise ValueError(f"HSTU request {index} length is smaller than its target count")
++        histories.append(history)
++        folded.append(length + context_len)
++        raw_offsets.append(raw_offsets[-1] + 2 * history + target)
++    offsets = [0]
++    for length in folded:
++        offsets.append(offsets[-1] + length)
++    max_targets = max(int(count) for count in target_counts)
++    max_history = max(histories)
++    scaling_seqlen = max_history + max_targets + context_len
++    query_start_loc = torch.tensor(raw_offsets, dtype=torch.int32, device=device)
++    cu_seqlens_q = torch.tensor(offsets, dtype=torch.int32, device=device)
++    target_counts_tensor = torch.tensor(target_counts, dtype=torch.int32, device=device)
++    return HSTUAttentionMetadata(
++        query_start_loc=query_start_loc,
++        cu_seqlens_q=cu_seqlens_q,
++        max_seq_len=max(folded),
++        scaling_seqlen=scaling_seqlen,
++        packed_tokens=offsets[-1],
++        num_targets=target_counts_tensor,
++        max_num_targets=max_targets,
++    )
++
++
++def _attach_hstu_attention_metadata(metadata, state: HSTUAttentionMetadata) -> None:
++    if metadata is None:
++        return
++    additional = getattr(metadata, "additional_metadata", None)
++    additional = dict(additional) if isinstance(additional, Mapping) else {}
++    additional[HSTU_ATTENTION_METADATA_KEY] = state
++    metadata.additional_metadata = additional
++
++
++def _iter_hstu_attention_metadata(metadata_map) -> Iterator[object]:
++    if isinstance(metadata_map, Mapping):
++        yield from metadata_map.values()
++        return
++    if isinstance(metadata_map, Sequence) and not isinstance(metadata_map, (str, bytes)):
++        for group in metadata_map:
++            if isinstance(group, Mapping):
++                yield from group.values()
++            else:
++                yield group
++        return
++    yield metadata_map
++
++
++def attach_hstu_attention_metadata(metadata_map, state: HSTUAttentionMetadata) -> None:
++    """Attach HSTU-only fields to every native attention metadata object."""
++    if metadata_map is None:
++        return
++    for metadata in _iter_hstu_attention_metadata(metadata_map):
++        _attach_hstu_attention_metadata(metadata, state)
++
++
++def get_hstu_attention_metadata(metadata) -> HSTUAttentionMetadata | None:
++    additional = getattr(metadata, "additional_metadata", None)
++    if not isinstance(additional, Mapping):
++        return None
++    state = additional.get(HSTU_ATTENTION_METADATA_KEY)
++    return state if isinstance(state, HSTUAttentionMetadata) else None
++
++
++def get_query_start_loc(metadata_map, num_reqs: int) -> torch.Tensor:
++    """Return the native attention query layout for the active batch."""
++    for metadata in _iter_hstu_attention_metadata(metadata_map):
++        query_start_loc = getattr(metadata, "query_start_loc", None)
++        if isinstance(query_start_loc, (tuple, list)):
++            query_start_loc = torch.tensor(query_start_loc, dtype=torch.int32)
++        if isinstance(query_start_loc, torch.Tensor) and query_start_loc.numel() >= num_reqs + 1:
++            return query_start_loc[: num_reqs + 1]
++    raise RuntimeError("HSTU attention metadata requires query_start_loc")
++
++
++def find_hstu_attention_metadata(metadata_map) -> HSTUAttentionMetadata | None:
++    return next(
++        (
++            state
++            for metadata in _iter_hstu_attention_metadata(metadata_map)
++            if (state := get_hstu_attention_metadata(metadata)) is not None
++        ),
++        None,
++    )
++
++
++class HSTUAttentionMetadataBuilderMixin:
++    """Configure vendor builders for the HSTU attention backend."""
++
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        self.aot_schedule = False
++
++
++class HSTUAttentionBackend(AttentionBackend):
++    """Common dense HSTU backend contract with platform-specific execution."""
++
++    accept_output_buffer = True
++    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
++
++    @classmethod
++    def supports_attn_type(cls, attn_type: str) -> bool:
++        return attn_type == AttentionType.DECODER
++
++    @classmethod
++    def supports_head_size(cls, head_size: int) -> bool:
++        return 0 < head_size <= 512 and head_size % 8 == 0
++
++    @classmethod
++    def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
++        return kv_cache_dtype in (None, "auto", "float16", "bfloat16")
++
++    @staticmethod
++    def get_supported_kernel_block_sizes(
++        kv_cache_spec=None,
++    ) -> list[int | MultipleOf]:
++        del kv_cache_spec
++        return [MultipleOf(16)]
++
++
++class HSTUAttentionImpl(AttentionImpl):
++    """Shared HSTU validation and output lifecycle."""
++
++    can_return_lse_for_decode = False
++    batch_invariant_enabled = False
++    supports_quant_query_input = False
++
++    def __init__(
++        self,
++        num_heads: int,
++        head_size: int,
++        scale: float,
++        num_kv_heads: int,
++        alibi_slopes: list[float] | None,
++        sliding_window: int | None,
++        kv_cache_dtype: str,
++        logits_soft_cap: float | None = None,
++        attn_type: AttentionType = AttentionType.DECODER,
++        kv_sharing_target_layer_name: str | None = None,
++        sinks: torch.Tensor | None = None,
++        **kwargs,
++    ) -> None:
++        del kwargs
++        if attn_type != AttentionType.DECODER:
++            raise NotImplementedError("HSTU attention is decoder-only")
++        if sliding_window is not None or alibi_slopes is not None:
++            raise NotImplementedError("HSTU attention does not support window or ALiBi")
++        if logits_soft_cap not in (None, 0.0) or sinks is not None:
++            raise NotImplementedError("HSTU attention does not support softcap or sinks")
++        if kv_sharing_target_layer_name is not None:
++            raise NotImplementedError("HSTU attention does not support KV sharing")
++        if kv_cache_dtype not in ("auto", "float16", "bfloat16"):
++            raise NotImplementedError("HSTU attention supports FP16/BF16 only")
++        if num_kv_heads <= 0 or num_heads % num_kv_heads:
++            raise ValueError("HSTU attention requires num_heads divisible by num_kv_heads")
++        self.num_heads = num_heads
++        self.head_size = head_size
++        self.scale = float(scale)
++        self.num_kv_heads = num_kv_heads
++        self.attn_type = attn_type
++        self.kv_cache_dtype = kv_cache_dtype
++        self.sliding_window = None
++        self.alibi_slopes = None
++        self.logits_soft_cap = 0
++        self.kv_sharing_target_layer_name = None
++        self.sinks = None
++        self.num_queries_per_kv = num_heads // num_kv_heads
++        self.use_bnsd_kv_cache = False
++
++    def forward(
++        self,
++        layer: torch.nn.Module,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        kv_cache: torch.Tensor,
++        attn_metadata,
++        output: torch.Tensor | None,
++        output_scale: torch.Tensor | None = None,
++        output_block_scale: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        del layer, kv_cache
++        if output is None:
++            raise ValueError("HSTU attention requires a caller-owned output buffer")
++        if output_scale is not None or output_block_scale is not None:
++            raise NotImplementedError("HSTU attention does not support fused output quantization")
++        if attn_metadata is None:
++            raise RuntimeError("HSTU attention requires attention metadata")
++        state = get_hstu_attention_metadata(attn_metadata)
++        if state is None:
++            state = find_hstu_attention_metadata(attn_metadata)
++        if state is None:
++            raise RuntimeError("HSTU attention metadata is missing for a real forward")
++        if query.shape[0] != state.packed_tokens:
++            raise ValueError(
++                f"HSTU packed query rows {query.shape[0]} do not match metadata "
++                f"packed_tokens {state.packed_tokens}"
++            )
++
++        result = self._forward_hstu_attention(query, key, value, state)
++        output[: result.shape[0]].copy_(result.view_as(output[: result.shape[0]]))
++        return output
++
++    def _forward_hstu_attention(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        state: HSTUAttentionMetadata,
++    ) -> torch.Tensor:
++        raise NotImplementedError("The platform HSTU implementation must run attention")
