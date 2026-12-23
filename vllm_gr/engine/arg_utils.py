@@ -95,7 +95,24 @@ def _apply_ranking_model_defaults(config):
         # and the 0.34 warmup asks for the maximum, so it must stay at 1.
         config.model_config.max_logprobs = 1
         get_current_gr_platform(required=False).configure_ranking_model(config)
+        _validate_ranking_prefill_budget(config)
     return config
+
+
+def _validate_ranking_prefill_budget(config) -> None:
+    for owner in (config, getattr(config, "scheduler_config", None)):
+        resolver = getattr(owner, "resolve_unchunked_prefill", None)
+        if callable(resolver):
+            resolver()
+            return
+    scheduler = config.scheduler_config
+    model_len = config.model_config.max_model_len
+    if scheduler.max_num_batched_tokens < model_len:
+        raise ValueError(
+            "Dense ranking disables chunked prefill, so max_num_batched_tokens "
+            f"({scheduler.max_num_batched_tokens}) must be at least "
+            f"max_model_len ({model_len})"
+        )
 
 
 def _backend_name(value: object) -> str:
@@ -133,6 +150,8 @@ def create_engine_config(self, usage_context=None, headless=False):
         requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
     requested_custom = _backend_name(requested_backend).upper() == "CUSTOM"
     ranking_requested = _ranking_model_requested(getattr(self, "model", None))
+    if ranking_requested:
+        self.enable_chunked_prefill = False
     additional = getattr(self, "additional_config", None)
     if not isinstance(additional, Mapping) or not any(
         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")

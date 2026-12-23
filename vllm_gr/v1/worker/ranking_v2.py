@@ -68,12 +68,13 @@ def collect_ranking_batch_v2(runner: Any, input_batch: Any) -> RankingBatch | No
         if hasattr(query_start_loc, "tolist"):
             query_start_loc = query_start_loc.tolist()
 
+    user_vocab_size = ranking_common.ranking_user_vocab_size(getattr(runner, "vllm_config", None))
     candidate_num = []
     uids = []
     candidate_ranges = []
     for index, params in enumerate(selected):
         count = ranking_common.ranking_candidate_num(params)
-        request_uids = ranking_common.ranking_uids(params)
+        request_uids = ranking_common.ranking_uids(params, user_vocab_size=user_vocab_size)
         if len(request_uids) > _MAX_RANKING_UIDS:
             raise ValueError(
                 f"{type(runner).__name__} ranking supports at most "
@@ -130,6 +131,15 @@ def prepare_ranking_batch_v2(runner: Any, input_batch: Any) -> RankingBatch | No
     return ranking_batch
 
 
+def _wrap_ranking_async_output(runner, output, prompt_logprobs, async_output_factory):
+    scheduler_config = getattr(getattr(runner, "vllm_config", None), "scheduler_config", None)
+    if not getattr(scheduler_config, "async_scheduling", False):
+        return None
+    if async_output_factory is None:
+        raise RuntimeError("This platform does not support async HSTU ranking output")
+    return async_output_factory(runner, output, prompt_logprobs)
+
+
 def maybe_return_ranking_output_v2(
     runner: Any,
     hidden_states: Any = None,
@@ -140,6 +150,7 @@ def maybe_return_ranking_output_v2(
     """Build ranking output, delegating optional async D2H to the platform."""
     if not ranking_gr_model(getattr(runner, "vllm_config", None)):
         return None
+    state = None
     if hidden_states is None or input_batch is None:
         state = getattr(runner, "execute_model_state", None)
         if state is None:
@@ -147,12 +158,21 @@ def maybe_return_ranking_output_v2(
 
         hidden_states = state.hidden_states
         input_batch = state.input_batch
-    if not isinstance(hidden_states, torch.Tensor):
-        raise TypeError("Ranking output must be a tensor")
 
     ranking_batch = collect_ranking_batch_v2(runner, input_batch)
     if ranking_batch is None:
-        return None
+        # Ranking models also run synthetic profiling/warmup steps without
+        # gr_params. Consume the runner state and return an output without
+        # scores so the native sampler never receives candidate logits.
+        if state is not None:
+            runner.execute_model_state = None
+        req_ids = list(getattr(input_batch, "req_ids", ()) or ())
+        output = ranking_common.assemble_ranking_output(req_ids, {}, None)
+        async_output = _wrap_ranking_async_output(runner, output, {}, async_output_factory)
+        return async_output if async_output is not None else output
+
+    if not isinstance(hidden_states, torch.Tensor):
+        raise TypeError("Ranking output must be a tensor")
 
     req_ids = list(input_batch.req_ids)
     if len(req_ids) != len(ranking_batch.candidate_ranges):
@@ -179,10 +199,10 @@ def maybe_return_ranking_output_v2(
         )
 
     output = ranking_common.assemble_ranking_output(req_ids, prompt_logprobs, None)
-    scheduler_config = getattr(getattr(runner, "vllm_config", None), "scheduler_config", None)
-    if getattr(scheduler_config, "async_scheduling", False):
-        if async_output_factory is None:
-            raise RuntimeError("This platform does not support async HSTU ranking output")
-        return async_output_factory(runner, output, prompt_logprobs)
-    output.prompt_logprobs_dict = prompt_logprobs
+    if state is not None:
+        runner.execute_model_state = None
+    async_output = _wrap_ranking_async_output(runner, output, prompt_logprobs, async_output_factory)
+    if async_output is not None:
+        return async_output
+    output.prompt_logprobs_dict = ranking_common.prompt_logprobs_to_cpu(prompt_logprobs)
     return output

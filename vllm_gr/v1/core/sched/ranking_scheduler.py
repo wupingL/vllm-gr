@@ -89,8 +89,28 @@ def update_ranking_from_output(
     return engine_core_outputs
 
 
+def _validate_ranking_request(request, vllm_config) -> None:
+    from vllm_gr.v1.worker import ranking_common
+
+    sampling_params = getattr(request, "sampling_params", None)
+    params = ranking_common.ranking_request_params(sampling_params)
+    ranking_common.validate_ranking_sampling_params(sampling_params)
+    ranking_common.ranking_candidate_num(params)
+    ranking_common.ranking_uids(
+        params,
+        user_vocab_size=ranking_common.ranking_user_vocab_size(vllm_config),
+    )
+
+
 class RankingSchedulerMixin(Scheduler):
     """Complete dense ranking requests on top of the native scheduler, without patching it."""
+
+    def add_request(self, request):
+        from vllm_gr.models.registry import ranking_gr_model
+
+        if ranking_gr_model(getattr(self, "vllm_config", None)):
+            _validate_ranking_request(request, self.vllm_config)
+        return super().add_request(request)
 
     def update_from_output(self, scheduler_output, model_runner_output):
         from vllm_gr.models.registry import ranking_gr_model

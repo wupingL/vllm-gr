@@ -35,11 +35,43 @@ def ranking_candidate_num(params):
     return value
 
 
-def ranking_uids(params):
+def ranking_uids(params, *, user_vocab_size: int | None = None):
     value = params.get("uid")
     if not isinstance(value, list) or not value:
         raise ValueError("Ranking uid must be a non-empty list")
-    return tuple(value)
+    uids = []
+    for uid in value:
+        if type(uid) is not int:
+            raise ValueError("Ranking uid entries must be integers")
+        if user_vocab_size is not None and not 0 <= uid < user_vocab_size:
+            raise ValueError(
+                f"Ranking uid {uid} is outside the HSTU user table [0, {user_vocab_size})"
+            )
+        uids.append(uid)
+    return tuple(uids)
+
+
+def ranking_request_params(sampling_params):
+    extra_args = getattr(sampling_params, "extra_args", None)
+    params = extra_args.get("gr_params") if isinstance(extra_args, dict) else None
+    if not isinstance(params, dict):
+        raise ValueError('Dense ranking requests require extra_args["gr_params"]')
+    return params
+
+
+def validate_ranking_sampling_params(sampling_params) -> None:
+    if getattr(sampling_params, "max_tokens", None) != 1:
+        raise ValueError("Dense ranking requests require max_tokens=1")
+    if getattr(sampling_params, "prompt_logprobs", None) != 1:
+        raise ValueError("Dense ranking requests require prompt_logprobs=1")
+
+
+def ranking_user_vocab_size(vllm_config) -> int:
+    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+    embedding_config = getattr(hf_config, "embedding_config", None)
+    if not callable(embedding_config):
+        raise ValueError("Dense ranking requires an HSTU model configuration")
+    return int(embedding_config("user").vocab_size)
 
 
 def build_candidate_ranking_output(
@@ -59,6 +91,20 @@ def build_candidate_ranking_output(
             device=ranking_values.device,
         ),
     )
+
+
+def prompt_logprobs_to_cpu(prompt_logprobs):
+    """Copy ranking prompt logprob tensors to CPU for synchronous consumers."""
+    return {
+        req_id: None
+        if values is None
+        else LogprobsTensors(
+            logprob_token_ids=values.logprob_token_ids.cpu(),
+            logprobs=values.logprobs.cpu(),
+            selected_token_ranks=values.selected_token_ranks.cpu(),
+        )
+        for req_id, values in prompt_logprobs.items()
+    }
 
 
 def assemble_ranking_output(req_ids, prompt_logprobs, kv_connector_output):
