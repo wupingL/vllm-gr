@@ -10,10 +10,10 @@ index 0000000000000000000000000000000000000000..1b7828b2783ee17e64adf691b4348d58
 +"""Model configuration classes registered by vLLM-GR."""
 diff --git a/vllm_gr/models/config/hstu.py b/vllm_gr/models/config/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d164c8e7e8f9b6cf5fa727c46cd2ffd7fb3e29ed
+index 0000000000000000000000000000000000000000..9386458935f997b4e7d436dc1d4226c51213a9d0
 --- /dev/null
 +++ b/vllm_gr/models/config/hstu.py
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,134 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -48,6 +48,7 @@ index 0000000000000000000000000000000000000000..d164c8e7e8f9b6cf5fa727c46cd2ffd7
 +
 +@dataclass
 +class RankingConfig:
++    user_embedding_min_length: int = 20
 +    embedding_configs: list[dict[str, Any] | HSTUEmbeddingConfig] | None = field(
 +        default_factory=lambda: cast(
 +            list[dict[str, Any] | HSTUEmbeddingConfig],
@@ -60,6 +61,8 @@ index 0000000000000000000000000000000000000000..d164c8e7e8f9b6cf5fa727c46cd2ffd7
 +    )
 +
 +    def __post_init__(self) -> None:
++        if type(self.user_embedding_min_length) is not int or self.user_embedding_min_length < 0:
++            raise ValueError("user_embedding_min_length must be a non-negative integer")
 +        embedding_configs = [
 +            config if isinstance(config, HSTUEmbeddingConfig) else HSTUEmbeddingConfig(**config)
 +            for config in self.embedding_configs or ()
@@ -91,7 +94,6 @@ index 0000000000000000000000000000000000000000..d164c8e7e8f9b6cf5fa727c46cd2ffd7
 +        action_embedding_dim: int = 8,
 +        action_weights: list[int] | None = None,
 +        input_item_vocab_size: int | None = None,
-+        user_embedding_min_length: int = 20,
 +        layernorm_epsilon: float = 1e-7,
 +        task_config: dict[str, Any] | RankingConfig | None = None,
 +        use_random_model: bool = False,
@@ -102,8 +104,6 @@ index 0000000000000000000000000000000000000000..d164c8e7e8f9b6cf5fa727c46cd2ffd7
 +                "HSTU contextual_seq_len must be 1 until the preprocessor supports "
 +                "multiple context tokens"
 +            )
-+        if type(user_embedding_min_length) is not int or user_embedding_min_length < 0:
-+            raise ValueError("user_embedding_min_length must be a non-negative integer")
 +        max_seq_len = kwargs.pop("max_seq_len", None)
 +        if max_seq_len is not None and "max_position_embeddings" not in kwargs:
 +            kwargs["max_position_embeddings"] = max_seq_len
@@ -117,7 +117,6 @@ index 0000000000000000000000000000000000000000..d164c8e7e8f9b6cf5fa727c46cd2ffd7
 +        self.preprocessor_hidden_dim = preprocessor_hidden_dim
 +        self.action_embedding_dim = action_embedding_dim
 +        self.action_weights = action_weights or [1, 2, 4, 8, 16]
-+        self.user_embedding_min_length = user_embedding_min_length
 +        self.layernorm_epsilon = layernorm_epsilon
 +        self.task_config = (
 +            task_config
@@ -161,10 +160,10 @@ index 0000000000000000000000000000000000000000..3e0b3c6c23425a530cbb341538a211ac
 +"""Model implementations registered by vLLM-GR."""
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d134358164
+index 0000000000000000000000000000000000000000..b3eba03a2dbd354f2eb32f1e9f478b89e1abc582
 --- /dev/null
 +++ b/vllm_gr/models/model/hstu.py
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,804 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -187,7 +186,11 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +    get_tensor_model_parallel_world_size,
 +    tensor_model_parallel_all_gather,
 +)
-+from vllm.forward_context import get_forward_context
++from vllm.forward_context import (
++    create_forward_context,
++    get_forward_context,
++    override_forward_context,
++)
 +from vllm.logger import init_logger
 +from vllm.model_executor.layers.attention import Attention
 +from vllm.model_executor.layers.layernorm import LayerNorm
@@ -212,6 +215,10 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +)
 +
 +logger = init_logger(__name__)
++
++
++class _ProfileHSTUAttentionMetadata:
++    """Placeholder metadata for profiling runs where attention is skipped."""
 +
 +
 +class _SwishLayerNormMLP(torch.nn.Sequential):
@@ -413,6 +420,7 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        self._item_embedding_mlp = _SwishLayerNormMLP(
 +            candidate_embedding_dim, 512, hstu_config.hidden_size
 +        )
++        # Keep the checkpoint's _multitask_module._prediction_module prefix.
 +        self._multitask_module = torch.nn.Module()
 +        self._multitask_module._prediction_module = _SwishLayerNormMLP(
 +            hstu_config.hidden_size, 512, 1, False
@@ -496,8 +504,7 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        output = torch.cat(
 +            (user, attn_output, user * normed_output[:, rank_start:rank_end]), dim=-1
 +        )
-+        _r = layer_input + self._linear_proj(output)
-+        return _r
++        return layer_input + self._linear_proj(output)
 +
 +
 +class HSTUFeatureEncoder(torch.nn.Module):
@@ -505,13 +512,11 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +
 +    def __init__(
 +        self,
-+        config: HSTUConfig,
 +        embedding_collection: HSTUEmbedding,
 +        input_preprocessor: _InputPreprocessor,
 +        positional_encoder: _PositionalEncoder,
 +    ) -> None:
 +        super().__init__()
-+        self.config = config
 +        self._embedding_collection = embedding_collection
 +        self._input_preprocessor = input_preprocessor
 +        self._positional_encoder = positional_encoder
@@ -548,8 +553,6 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
 +        super().__init__()
 +        config: HSTUConfig = vllm_config.model_config.hf_config
-+        self.vllm_config = vllm_config
-+        self.config = config
 +        self.start_layer, self.end_layer, self.layers = make_layers(
 +            config.num_hidden_layers,
 +            lambda *, prefix: HSTUInferLayer(
@@ -608,7 +611,6 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        )
 +        self._embedding_collection = HSTUEmbedding(self.config)
 +        self._feature_encoder = HSTUFeatureEncoder(
-+            self.config,
 +            self._embedding_collection,
 +            _InputPreprocessor(self.config),
 +            _PositionalEncoder(self.config),
@@ -701,14 +703,17 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        qsl, num_targets = self._profile_ranking_geometry(num_tokens)
 +        profile_input_ids = input_ids.new_zeros(qsl[-1])
 +        profile_positions = positions.new_zeros(qsl[-1])
-+        return self._run_ranking(
-+            profile_input_ids,
-+            profile_positions,
-+            qsl,
-+            num_targets,
-+            (0,) * len(num_targets),
-+            output_tokens=num_tokens,
-+        )
++        with override_forward_context(
++            create_forward_context(_ProfileHSTUAttentionMetadata(), self.vllm_config)
++        ):
++            return self._run_ranking(
++                profile_input_ids,
++                profile_positions,
++                qsl,
++                num_targets,
++                (0,) * len(num_targets),
++                output_tokens=num_tokens,
++            )
 +
 +    def _profile_ranking_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
 +        scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
@@ -826,6 +831,9 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        exploded = (actions.unsqueeze(-1) & self._combined_action_weights) > 0
 +        return (exploded.unsqueeze(-1) * self._action_embedding_table).flatten(-2, -1)
 +
++    def target_action_embedding(self) -> torch.Tensor:
++        return self._target_action_embedding_table.view(1, 1, -1)
++
 +
 +class _InputPreprocessor(torch.nn.Module):
 +    def __init__(self, config: HSTUConfig) -> None:
@@ -837,9 +845,6 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        user_dim = config.embedding_config("user").dim
 +        max_seq_len = getattr(config, "max_position_embeddings", config.num_position_buckets)
 +        self.register_buffer("_token_positions", torch.arange(max_seq_len), persistent=False)
-+        self.register_buffer(
-+            "_context_positions", torch.arange(config.contextual_seq_len), persistent=False
-+        )
 +        self._content_embedding_mlp = _SwishLayerNormMLP(item_dim, hidden_dim, embedding_dim)
 +        self._additional_embedding_mlp = _SwishLayerNormMLP(category_dim, hidden_dim, embedding_dim)
 +        self._action_encoder = _ActionEncoder(config)
@@ -851,7 +856,7 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        self._batched_contextual_linear = ReplicatedLinear(
 +            user_dim, embedding_dim, return_bias=False
 +        )
-+        self._user_embedding_min_length = config.user_embedding_min_length
++        self._user_embedding_min_length = config.task_config.user_embedding_min_length
 +
 +    def forward(
 +        self,
@@ -870,7 +875,7 @@ index 0000000000000000000000000000000000000000..2ac57ca9b7fea84899b1b25ba1e8d3d1
 +        is_target = (positions >= lengths[:, None] - num_targets[:, None]) & (
 +            positions < lengths[:, None]
 +        )
-+        target_action = self._action_encoder._target_action_embedding_table.view(1, 1, -1)
++        target_action = self._action_encoder.target_action_embedding()
 +        action_embeddings = torch.where(is_target[..., None], target_action, action_embeddings)
 +        output = output + self._action_embedding_mlp(action_embeddings)
 +
