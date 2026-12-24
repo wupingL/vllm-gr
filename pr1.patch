@@ -26,10 +26,10 @@ index 8d12af4d36ae3c748f20991202d2121077e38ecc..eb5eb6c24375e0d4f8e498669101688a
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889bc12ff32c
+index 0000000000000000000000000000000000000000..9426e470d82d385b442fa607ddffe36e1b2a7a99
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,195 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -53,6 +53,19 @@ index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889b
 +
 +_HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
 +_CUDA_HSTU_SUPPORTED_HEAD_SIZES = (32, 64, 128, 256)
++_SM100_PLUS_HSTU_SUPPORTED_HEAD_SIZES = (64, 128, 256)
++
++
++def _is_sm100_or_newer(device: torch.device | None = None) -> bool:
++    if not torch.cuda.is_available():
++        return False
++    return torch.cuda.get_device_capability(device)[0] >= 10
++
++
++def _supported_head_sizes() -> tuple[int, ...]:
++    if _is_sm100_or_newer():
++        return _SM100_PLUS_HSTU_SUPPORTED_HEAD_SIZES
++    return _CUDA_HSTU_SUPPORTED_HEAD_SIZES
 +
 +
 +def _get_hstu_attn():
@@ -129,10 +142,10 @@ index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889b
 +class CudaHSTUAttentionImpl(HSTUAttentionImpl):
 +    def __init__(self, *args, **kwargs) -> None:
 +        super().__init__(*args, **kwargs)
-+        if not CudaHSTUAttentionBackend.supports_head_size(self.head_size):
++        supported_head_sizes = _supported_head_sizes()
++        if self.head_size not in supported_head_sizes:
 +            raise ValueError(
-+                f"CUDA HSTU requires head_size in {_CUDA_HSTU_SUPPORTED_HEAD_SIZES}, "
-+                f"got {self.head_size}"
++                f"CUDA HSTU requires head_size in {supported_head_sizes}, got {self.head_size}"
 +            )
 +        if self.num_heads != self.num_kv_heads:
 +            raise ValueError(
@@ -147,6 +160,11 @@ index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889b
 +        value: torch.Tensor,
 +        state: HSTUAttentionMetadata,
 +    ) -> torch.Tensor:
++        if state.scaling_seqlen != state.max_seq_len and _is_sm100_or_newer(query.device):
++            raise NotImplementedError(
++                "SM100+ HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
++                "this batch requires a separate normalization divisor"
++            )
 +        return hstu_attn_forward(
 +            query,
 +            key,
@@ -165,7 +183,7 @@ index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889b
 +class CudaHSTUAttentionBackend(HSTUAttentionBackend):
 +    @classmethod
 +    def supports_head_size(cls, head_size: int) -> bool:
-+        return head_size in _CUDA_HSTU_SUPPORTED_HEAD_SIZES
++        return head_size in _supported_head_sizes()
 +
 +    @staticmethod
 +    def get_name() -> str:
@@ -209,10 +227,10 @@ index 0000000000000000000000000000000000000000..af908877ae815b0c4396210416b9889b
 +        return (2, num_blocks, block_size, num_kv_heads, head_size)
 diff --git a/vllm_gr/v1/attention/backends/hstu_attn.py b/vllm_gr/v1/attention/backends/hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..40683e0f1f680995dfd9732c16fafee65bbb99ee
+index 0000000000000000000000000000000000000000..6f7ab47887679fb2f9ae7a01880e58c61ca03e34
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/hstu_attn.py
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,275 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -469,9 +487,10 @@ index 0000000000000000000000000000000000000000..40683e0f1f680995dfd9732c16fafee6
 +            state = find_hstu_attention_metadata(attn_metadata)
 +        if state is None:
 +            raise RuntimeError("HSTU attention metadata is missing for a real forward")
-+        if query.shape[0] != state.packed_tokens:
++        packed_rows = (query.shape[0], key.shape[0], value.shape[0])
++        if packed_rows != (state.packed_tokens,) * 3:
 +            raise ValueError(
-+                f"HSTU packed query rows {query.shape[0]} do not match metadata "
++                f"HSTU packed q/k/v rows {packed_rows} must all equal metadata "
 +                f"packed_tokens {state.packed_tokens}"
 +            )
 +
