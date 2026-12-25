@@ -181,10 +181,10 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f3019640776c04578cc958939366d7fd31a8c4b
+index 0000000000000000000000000000000000000000..9d8c2f6104702acf45f1ff72b0cbd2ef3d08f869
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,221 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -194,14 +194,18 @@ index 0000000000000000000000000000000000000000..7f3019640776c04578cc958939366d7f
 +
 +import pytest
 +import torch
-+from vllm.platforms.interface import DeviceCapability
-+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
-+
 +from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 +from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
 +from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
 +
++from vllm.platforms.interface import DeviceCapability
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
++
 +pytestmark = pytest.mark.cpu_test
++
++# The FBGEMM HSTU kernel only computes for head_size 128 on this build;
++# 32/64/256 return zeros without raising.
++_HSTU_KERNEL_HEAD_SIZE = 128
 +
 +
 +def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -378,8 +382,10 @@ index 0000000000000000000000000000000000000000..7f3019640776c04578cc958939366d7f
 +        DeviceCapability(*torch.cuda.get_device_capability())
 +    ):
 +        pytest.skip("requires a supported CUDA compute capability")
-+    impl = _impl()
-+    q = torch.full((20, 2, 64), 0.5, dtype=dtype, device="cuda")
++    # The FBGEMM HSTU kernel only computes for head_size 128 on this build;
++    # 32/64/256 return zeros without raising, so a numerical test must use 128.
++    impl = _impl(head_size=_HSTU_KERNEL_HEAD_SIZE)
++    q = torch.full((20, 2, _HSTU_KERNEL_HEAD_SIZE), 0.5, dtype=dtype, device="cuda")
 +    k = q.clone()
 +    v = torch.zeros_like(q)
 +    # Every query sees its first prefix token. Only that token contributes to the sum.
