@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""CUDA HSTU backend using FBGEMM and FlashAttention metadata."""
+
+from __future__ import annotations
+
+import torch
+from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.flash_attn import (
+    FlashAttentionBackend,
+    FlashAttentionMetadataBuilder,
+)
+
+from vllm_gr.v1.attention.backends.hstu_attn import (
+    HSTUAttentionBackend,
+    HSTUAttentionImpl,
+    HSTUAttentionMetadata,
+    HSTUAttentionMetadataBuilderMixin,
+)
+
+_HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
+_CUDA_HSTU_SUPPORTED_MAJORS = (8, 9, 10, 12)
+_CUDA_HSTU_SUPPORTED_HEAD_SIZES = (32, 64, 128, 256)
+_SM100_HSTU_SUPPORTED_HEAD_SIZES = (64, 128, 256)
+# FBGEMM d6249db routes FP16/BF16 on SM120 to hstu_varlen_fwd_80.
+_SM100_MAJOR = 10
+
+
+def _cuda_major(device: torch.device | None = None) -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_capability(device)[0]
+
+
+def _supported_head_sizes(major: int | None) -> tuple[int, ...]:
+    if major is not None and major not in _CUDA_HSTU_SUPPORTED_MAJORS:
+        return ()
+    if major == _SM100_MAJOR:
+        return _SM100_HSTU_SUPPORTED_HEAD_SIZES
+    return _CUDA_HSTU_SUPPORTED_HEAD_SIZES
+
+
+def _get_hstu_attn():
+    from hstu import hstu_attn_varlen_func
+
+    return hstu_attn_varlen_func
+
+
+@torch.library.custom_op(_HSTU_ATTN_OP, mutates_args=())
+def hstu_attn_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    scaling_seqlen: int,
+    alpha: float,
+    num_contexts: torch.Tensor | None,
+    num_targets: torch.Tensor | None,
+) -> torch.Tensor:
+    return _get_hstu_attn()(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_q=None,
+        seqused_k=None,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        scaling_seqlen=scaling_seqlen,
+        num_contexts=num_contexts,
+        num_targets=num_targets,
+        target_group_size=1,
+        window_size=(-1, 0),
+        alpha=alpha,
+        rab=None,
+        has_drab=False,
+    )
+
+
+@hstu_attn_forward.register_fake
+def _hstu_attn_forward_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    scaling_seqlen: int,
+    alpha: float,
+    num_contexts: torch.Tensor | None,
+    num_targets: torch.Tensor | None,
+) -> torch.Tensor:
+    del k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, scaling_seqlen
+    del alpha, num_contexts, num_targets
+    return torch.empty_like(q)
+
+
+class CudaHSTUAttentionMetadataBuilder(
+    HSTUAttentionMetadataBuilderMixin, FlashAttentionMetadataBuilder
+):
+    _cudagraph_support = AttentionCGSupport.NEVER
+
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        del vllm_config, kv_cache_spec
+        return AttentionCGSupport.NEVER
+
+
+class CudaHSTUAttentionImpl(HSTUAttentionImpl):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._capability_major = _cuda_major()
+        supported_head_sizes = _supported_head_sizes(self._capability_major)
+        if not supported_head_sizes:
+            raise ValueError(
+                "CUDA HSTU requires compute capability major in "
+                f"{_CUDA_HSTU_SUPPORTED_MAJORS}, got {self._capability_major}"
+            )
+        if self.head_size not in supported_head_sizes:
+            raise ValueError(
+                f"CUDA HSTU requires head_size in {supported_head_sizes}, got {self.head_size}"
+            )
+        if self.num_heads != self.num_kv_heads:
+            raise ValueError(
+                "CUDA HSTU requires equal query and KV head counts, "
+                f"got {self.num_heads} and {self.num_kv_heads}"
+            )
+
+    def _forward_hstu_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        state: HSTUAttentionMetadata,
+    ) -> torch.Tensor:
+        if state.scaling_seqlen != state.max_seq_len and self._capability_major == _SM100_MAJOR:
+            raise NotImplementedError(
+                "SM100 HSTU currently scales by max_seqlen_q and ignores scaling_seqlen; "
+                "this batch requires a separate normalization divisor"
+            )
+        return hstu_attn_forward(
+            query,
+            key,
+            value,
+            state.cu_seqlens_q,
+            state.cu_seqlens_q,
+            state.max_seq_len,
+            state.max_seq_len,
+            state.scaling_seqlen,
+            self.scale,
+            None,
+            state.num_targets,
+        )
+
+
+class CudaHSTUAttentionBackend(HSTUAttentionBackend):
+    @classmethod
+    def supports_compute_capability(cls, capability: DeviceCapability | None) -> bool:
+        return capability is not None and capability.major in _CUDA_HSTU_SUPPORTED_MAJORS
+
+    @classmethod
+    def supports_head_size(cls, head_size: int) -> bool:
+        return head_size in _supported_head_sizes(_cuda_major())
+
+    @staticmethod
+    def get_name() -> str:
+        return "CUSTOM"
+
+    @staticmethod
+    def get_impl_cls():
+        return CudaHSTUAttentionImpl
+
+    @staticmethod
+    def get_builder_cls():
+        return CudaHSTUAttentionMetadataBuilder
+
+    @classmethod
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None) -> list[int]:
+        del kv_cache_spec
+        return [32, 64]
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        del default_block_size
+        return 32
+
+    @staticmethod
+    def get_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "",
+    ) -> tuple[int, ...]:
+        implementation = getattr(FlashAttentionBackend, "get_kv_cache_shape", None)
+        if implementation is not None:
+            return implementation(
+                num_blocks,
+                block_size,
+                num_kv_heads,
+                head_size,
+                cache_dtype_str,
+            )
+        return (2, num_blocks, block_size, num_kv_heads, head_size)
