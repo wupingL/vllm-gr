@@ -1,9 +1,9 @@
 diff --git a/tests/kernels/attention/test_hstu_attention.py b/tests/kernels/attention/test_hstu_attention.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a7144b0770f3c68a62d3ace8163e7cabbb86f56
+index 0000000000000000000000000000000000000000..501508b00cbf908892c7c563c9260bc352264f00
 --- /dev/null
 +++ b/tests/kernels/attention/test_hstu_attention.py
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,140 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -43,8 +43,17 @@ index 0000000000000000000000000000000000000000..7a7144b0770f3c68a62d3ace8163e7ca
 +def _cuda_impl():
 +    if not torch.cuda.is_available():
 +        pytest.skip("requires CUDA")
-+    from vllm_gr.v1.attention.backends.cuda.hstu_attn import CudaHSTUAttentionImpl
++    from vllm.platforms.interface import DeviceCapability
 +
++    from vllm_gr.v1.attention.backends.cuda.hstu_attn import (
++        CudaHSTUAttentionBackend,
++        CudaHSTUAttentionImpl,
++    )
++
++    if not CudaHSTUAttentionBackend.supports_compute_capability(
++        DeviceCapability(*torch.cuda.get_device_capability())
++    ):
++        pytest.skip("requires a supported CUDA compute capability")
 +    return CudaHSTUAttentionImpl(
 +        num_heads=_HEADS,
 +        head_size=_HEAD_DIM,
@@ -137,10 +146,10 @@ index 0000000000000000000000000000000000000000..7a7144b0770f3c68a62d3ace8163e7ca
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..40f322050a4179710d21133c5929f93ab1171490
+index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97afb5b39da5
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,191 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -302,12 +311,17 @@ index 0000000000000000000000000000000000000000..40f322050a4179710d21133c5929f93a
 +        load_hstu.assert_not_called()
 +
 +
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 +@pytest.mark.l2  # type: ignore[misc]
 +@pytest.mark.gpu_test  # type: ignore[misc]
 +@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 +@pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
 +def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], divisor: int) -> None:
 +    pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
++    if not cuda.CudaHSTUAttentionBackend.supports_compute_capability(
++        DeviceCapability(*torch.cuda.get_device_capability())
++    ):
++        pytest.skip("requires a supported CUDA compute capability")
 +    impl = _impl()
 +    q = torch.full((20, 2, 64), 0.5, dtype=dtype, device="cuda")
 +    k = q.clone()
@@ -329,17 +343,17 @@ index 0000000000000000000000000000000000000000..40f322050a4179710d21133c5929f93a
 +    torch.testing.assert_close(output, expected.to(dtype), rtol=0.02, atol=0)
 diff --git a/tests/v1/attention/test_hstu_backend_gpu.py b/tests/v1/attention/test_hstu_backend_gpu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3634e13696b4d5515a527a900d989a9912b78689
+index 0000000000000000000000000000000000000000..7fb44a5cc687e2c0a4302c04c9ee3d82cf549d58
 --- /dev/null
 +++ b/tests/v1/attention/test_hstu_backend_gpu.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,98 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
 +"""CUDA HSTU backend contract without running the FBGEMM kernel.
 +
-+The wrapper is exercised with a spy, so these cases only need the vLLM CUDA
-+backend import and never touch a device.
++The wrapper is exercised with a spy and a mocked supported CUDA capability,
++so these cases only need the vLLM CUDA backend import and never touch a device.
 +"""
 +
 +from unittest.mock import Mock
@@ -354,6 +368,16 @@ index 0000000000000000000000000000000000000000..3634e13696b4d5515a527a900d989a99
 +    return pytest.importorskip("vllm_gr.v1.attention.backends.cuda.hstu_attn")
 +
 +
++@pytest.fixture
++def supported_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(
++        torch.cuda,
++        "get_device_capability",
++        lambda *args, **kwargs: (9, 0),
++    )
++
++
 +def _impl(module):
 +    return module.CudaHSTUAttentionImpl(
 +        num_heads=4,
@@ -366,7 +390,7 @@ index 0000000000000000000000000000000000000000..3634e13696b4d5515a527a900d989a99
 +    )
 +
 +
-+def test_cuda_varlen_arguments(monkeypatch):
++def test_cuda_varlen_arguments(monkeypatch, supported_cuda):
 +    """GPU-02: the folded batch and both offsets reach the kernel once."""
 +    module = _module()
 +    hstu_attn = pytest.importorskip("vllm_gr.v1.attention.backends.hstu_attn")
