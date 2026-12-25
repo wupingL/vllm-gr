@@ -1,6 +1,6 @@
 diff --git a/tests/helpers/hstu_attention.py b/tests/helpers/hstu_attention.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..28e34ede56a6fdd563516dc0fa54f9581e5d4b21
+index 0000000000000000000000000000000000000000..65dc135add2481c64a37be855c6cdd1fc88a3c4b
 --- /dev/null
 +++ b/tests/helpers/hstu_attention.py
 @@ -0,0 +1,38 @@
@@ -14,13 +14,13 @@ index 0000000000000000000000000000000000000000..28e34ede56a6fdd563516dc0fa54f958
 +import torch
 +
 +
-+def make_hstu_impl(impl_cls, **overrides):
++def make_hstu_impl(impl_cls, *, num_heads=4, num_kv_heads=4, head_size=128, **overrides):
 +    """Build an HSTU attention impl with the common valid test arguments."""
 +    args = {
-+        "num_heads": 4,
-+        "num_kv_heads": 4,
-+        "head_size": 128,
-+        "scale": 128**-0.5,
++        "num_heads": num_heads,
++        "num_kv_heads": num_kv_heads,
++        "head_size": head_size,
++        "scale": head_size**-0.5,
 +        "alibi_slopes": None,
 +        "sliding_window": None,
 +        "kv_cache_dtype": "auto",
