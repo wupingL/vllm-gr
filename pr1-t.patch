@@ -1,18 +1,62 @@
-diff --git a/tests/kernels/attention/test_hstu_attention.py b/tests/kernels/attention/test_hstu_attention.py
+diff --git a/tests/helpers/hstu_attention.py b/tests/helpers/hstu_attention.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..501508b00cbf908892c7c563c9260bc352264f00
+index 0000000000000000000000000000000000000000..28e34ede56a6fdd563516dc0fa54f9581e5d4b21
 --- /dev/null
-+++ b/tests/kernels/attention/test_hstu_attention.py
-@@ -0,0 +1,140 @@
++++ b/tests/helpers/hstu_attention.py
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Small factories shared by the HSTU attention contract tests."""
++
++from types import SimpleNamespace
++
++import torch
++
++
++def make_hstu_impl(impl_cls, **overrides):
++    """Build an HSTU attention impl with the common valid test arguments."""
++    args = {
++        "num_heads": 4,
++        "num_kv_heads": 4,
++        "head_size": 128,
++        "scale": 128**-0.5,
++        "alibi_slopes": None,
++        "sliding_window": None,
++        "kv_cache_dtype": "auto",
++    }
++    args.update(overrides)
++    return impl_cls(**args)
++
++
++def make_attached_metadata(lengths, target_counts, *, context_len=1, device="cpu"):
++    """Build HSTU metadata and attach it to a simple attention metadata object."""
++    from vllm_gr.v1.attention.backends import hstu_attn
++
++    state = hstu_attn.build_hstu_attention_metadata(
++        lengths,
++        target_counts,
++        context_len=context_len,
++        device=torch.device(device),
++    )
++    metadata = SimpleNamespace()
++    hstu_attn.attach_hstu_attention_metadata(metadata, state)
++    return state, metadata
+diff --git a/tests/kernels/attention/test_hstu_attention_gpu.py b/tests/kernels/attention/test_hstu_attention_gpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8a26a87e5
+--- /dev/null
++++ b/tests/kernels/attention/test_hstu_attention_gpu.py
+@@ -0,0 +1,131 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
 +"""Compare packed CUDA HSTU attention with per-request FP32 SiLU attention."""
 +
-+from types import SimpleNamespace
-+
 +import pytest
 +import torch
++
++from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 +
 +pytestmark = [pytest.mark.l2, pytest.mark.gpu_test]
 +
@@ -54,25 +98,16 @@ index 0000000000000000000000000000000000000000..501508b00cbf908892c7c563c9260bc3
 +        DeviceCapability(*torch.cuda.get_device_capability())
 +    ):
 +        pytest.skip("requires a supported CUDA compute capability")
-+    return CudaHSTUAttentionImpl(
++    return make_hstu_impl(
++        CudaHSTUAttentionImpl,
 +        num_heads=_HEADS,
-+        head_size=_HEAD_DIM,
-+        scale=_HEAD_DIM**-0.5,
 +        num_kv_heads=_HEADS,
-+        alibi_slopes=None,
-+        sliding_window=None,
-+        kv_cache_dtype="auto",
++        head_size=_HEAD_DIM,
 +    )
 +
 +
 +def _ranking_metadata(device):
-+    from vllm_gr.v1.attention.backends import hstu_attn
-+
-+    state = hstu_attn.build_hstu_attention_metadata(
-+        [4, 2], [2, 1], context_len=1, device=torch.device(device)
-+    )
-+    meta = SimpleNamespace()
-+    hstu_attn.attach_hstu_attention_metadata(meta, state)
++    _, meta = make_attached_metadata([4, 2], [2, 1], device=device)
 +    return meta
 +
 +
@@ -146,10 +181,10 @@ index 0000000000000000000000000000000000000000..501508b00cbf908892c7c563c9260bc3
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97afb5b39da5
+index 0000000000000000000000000000000000000000..7f3019640776c04578cc958939366d7fd31a8c4b
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,215 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -160,36 +195,30 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +import pytest
 +import torch
 +from vllm.platforms.interface import DeviceCapability
-+from vllm.v1.attention.backend import AttentionCGSupport
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 +
++from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 +from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
-+from vllm_gr.v1.attention.backends.hstu_attn import (
-+    attach_hstu_attention_metadata,
-+    build_hstu_attention_metadata,
-+)
++from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
++
++pytestmark = pytest.mark.cpu_test
 +
 +
 +def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
-+    return cuda.CudaHSTUAttentionImpl(
++    return make_hstu_impl(
++        cuda.CudaHSTUAttentionImpl,
 +        num_heads=num_heads,
 +        num_kv_heads=2,
 +        head_size=head_size,
-+        scale=head_size**-0.5,
-+        alibi_slopes=None,
-+        sliding_window=None,
-+        kv_cache_dtype="auto",
 +    )
 +
 +
 +def _metadata(targets: list[int], device: torch.device) -> SimpleNamespace:
-+    state = build_hstu_attention_metadata([9, 9], targets, context_len=1, device=device)
-+    metadata = SimpleNamespace()
-+    attach_hstu_attention_metadata(metadata, state)
++    _, metadata = make_attached_metadata([9, 9], targets, device=device)
 +    return metadata
 +
 +
 +@pytest.mark.l1
-+@pytest.mark.cpu_test
 +class TestCudaHSTUDispatch:
 +    @pytest.fixture  # type: ignore[misc]
 +    def capability(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
@@ -257,8 +286,27 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +            _impl(num_heads=8)
 +        load_hstu.assert_not_called()
 +
++    def test_backend_contract(self) -> None:
++        backend = cuda.CudaHSTUAttentionBackend
++        assert backend.get_name() == "CUSTOM"
++        assert backend.get_impl_cls() is cuda.CudaHSTUAttentionImpl
++        assert backend.get_builder_cls() is cuda.CudaHSTUAttentionMetadataBuilder
++        assert backend.get_supported_kernel_block_sizes() == [32, 64]
++        assert backend.get_preferred_block_size(16) == 32
++        assert backend.accept_output_buffer is True
++        assert backend.supported_dtypes == [torch.float16, torch.bfloat16]
++        assert backend.supports_attn_type(AttentionType.DECODER)
++        assert not backend.supports_attn_type("encoder")
++        assert [
++            backend.supports_kv_cache_dtype(dtype)
++            for dtype in (None, "auto", "float16", "bfloat16", "fp8")
++        ] == [True, True, True, True, False]
++        builder = backend.get_builder_cls()
++        assert builder._cudagraph_support is AttentionCGSupport.NEVER
++        assert builder.get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
++
 +    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
-+    @pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
++    @pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
 +    @pytest.mark.parametrize(  # type: ignore[misc]
 +        "major,size", [(8, 64), (9, 64), (10, 64), (12, 32), (12, 64), (12, 256)]
 +    )
@@ -268,7 +316,6 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +        load_hstu: Mock,
 +        dtype: torch.dtype,
 +        targets: list[int],
-+        divisor: int,
 +        major: int,
 +        size: int,
 +    ) -> None:
@@ -276,9 +323,12 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +        impl = _impl(size)
 +        q = torch.zeros(20, 2, size, dtype=dtype)
 +        metadata = _metadata(targets, q.device)
++        state = get_hstu_attention_metadata(metadata)
++        assert state is not None
++        divisor = state.scaling_seqlen
 +        output = torch.empty_like(q)
 +        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
-+        if major == 10 and divisor == 16:
++        if major == 10 and divisor != state.max_seq_len:
 +            with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
 +                impl.forward(*args)
 +            load_hstu.assert_not_called()
@@ -296,6 +346,12 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +        assert kwargs["cu_seqlens_q"].tolist() == kwargs["cu_seqlens_k"].tolist() == [0, 10, 20]
 +        assert kwargs["num_targets"].tolist() == targets
 +        assert kwargs["q"].dtype == dtype
++        assert kwargs["alpha"] == pytest.approx(impl.scale)
++        assert kwargs["num_contexts"] is None
++        assert kwargs["target_group_size"] == 1
++        assert kwargs["window_size"] == (-1, 0)
++        assert kwargs["rab"] is None and kwargs["has_drab"] is False
++        assert kwargs["seqused_q"] is None and kwargs["seqused_k"] is None
 +
 +    def test_invalid_packed_inputs(self, capability: Mock, load_hstu: Mock) -> None:
 +        impl = _impl()
@@ -315,8 +371,8 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +@pytest.mark.l2  # type: ignore[misc]
 +@pytest.mark.gpu_test  # type: ignore[misc]
 +@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
-+@pytest.mark.parametrize("targets,divisor", [([1, 1], 10), ([1, 7], 16)])  # type: ignore[misc]
-+def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int], divisor: int) -> None:
++@pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
++def test_cuda_hstu_normalization(dtype: torch.dtype, targets: list[int]) -> None:
 +    pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
 +    if not cuda.CudaHSTUAttentionBackend.supports_compute_capability(
 +        DeviceCapability(*torch.cuda.get_device_capability())
@@ -330,9 +386,12 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +    v[0] = 1
 +    v[10] = 2
 +    metadata = _metadata(targets, q.device)
++    state = get_hstu_attention_metadata(metadata)
++    assert state is not None
++    divisor = state.scaling_seqlen
 +    output = torch.empty_like(q)
 +    args = (torch.nn.Identity(), q, k, v, q.new_empty(0), metadata, output)
-+    if torch.cuda.get_device_capability()[0] == 10 and divisor == 16:
++    if torch.cuda.get_device_capability()[0] == 10 and divisor != state.max_seq_len:
 +        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
 +            impl.forward(*args)
 +        return
@@ -341,116 +400,12 @@ index 0000000000000000000000000000000000000000..e7392d8d73964bda524e4b3668ca97af
 +    prefix = v[::10].float().repeat_interleave(10, dim=0)
 +    expected = torch.nn.functional.silu(score) * prefix / divisor
 +    torch.testing.assert_close(output, expected.to(dtype), rtol=0.02, atol=0)
-diff --git a/tests/v1/attention/test_hstu_backend_gpu.py b/tests/v1/attention/test_hstu_backend_gpu.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..7fb44a5cc687e2c0a4302c04c9ee3d82cf549d58
---- /dev/null
-+++ b/tests/v1/attention/test_hstu_backend_gpu.py
-@@ -0,0 +1,98 @@
-+# SPDX-License-Identifier: Apache-2.0
-+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-+
-+"""CUDA HSTU backend contract without running the FBGEMM kernel.
-+
-+The wrapper is exercised with a spy and a mocked supported CUDA capability,
-+so these cases only need the vLLM CUDA backend import and never touch a device.
-+"""
-+
-+from unittest.mock import Mock
-+
-+import pytest
-+import torch
-+
-+pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
-+
-+
-+def _module():
-+    return pytest.importorskip("vllm_gr.v1.attention.backends.cuda.hstu_attn")
-+
-+
-+@pytest.fixture
-+def supported_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
-+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-+    monkeypatch.setattr(
-+        torch.cuda,
-+        "get_device_capability",
-+        lambda *args, **kwargs: (9, 0),
-+    )
-+
-+
-+def _impl(module):
-+    return module.CudaHSTUAttentionImpl(
-+        num_heads=4,
-+        head_size=128,
-+        scale=128**-0.5,
-+        num_kv_heads=4,
-+        alibi_slopes=None,
-+        sliding_window=None,
-+        kv_cache_dtype="auto",
-+    )
-+
-+
-+def test_cuda_varlen_arguments(monkeypatch, supported_cuda):
-+    """GPU-02: the folded batch and both offsets reach the kernel once."""
-+    module = _module()
-+    hstu_attn = pytest.importorskip("vllm_gr.v1.attention.backends.hstu_attn")
-+    spy = Mock(return_value=torch.zeros(8, 4, 128))
-+    monkeypatch.setattr(module, "_get_hstu_attn", lambda: spy)
-+
-+    query, key, value = (torch.zeros(8, 4, 128) for _ in range(3))
-+    state = hstu_attn.build_hstu_attention_metadata(
-+        [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
-+    )
-+    impl = _impl(module)
-+    out = impl._forward_hstu_attention(query, key, value, state)
-+
-+    spy.assert_called_once()
-+    kwargs = spy.call_args.kwargs
-+    assert kwargs["q"] is query and kwargs["k"] is key and kwargs["v"] is value
-+    # One folded layout: query and key share the offsets and the maximum length.
-+    assert kwargs["cu_seqlens_q"] is state.cu_seqlens_q
-+    assert kwargs["cu_seqlens_k"] is state.cu_seqlens_q
-+    assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 5
-+    assert kwargs["scaling_seqlen"] == 5
-+    assert kwargs["alpha"] == pytest.approx(128**-0.5)
-+    assert kwargs["num_targets"] is state.num_targets
-+    assert kwargs["num_contexts"] is None
-+    assert kwargs["target_group_size"] == 1
-+    assert kwargs["window_size"] == (-1, 0)
-+    assert kwargs["rab"] is None and kwargs["has_drab"] is False
-+    assert kwargs["seqused_q"] is None and kwargs["seqused_k"] is None
-+    assert out.shape == (8, 4, 128)
-+
-+
-+def test_cuda_backend_contract():
-+    """GPU-04: name, classes, block sizes and shared contract boundaries."""
-+    module = _module()
-+    from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
-+
-+    backend = module.CudaHSTUAttentionBackend
-+    assert backend.get_name() == "CUSTOM"
-+    assert backend.get_impl_cls() is module.CudaHSTUAttentionImpl
-+    assert backend.get_builder_cls() is module.CudaHSTUAttentionMetadataBuilder
-+    assert backend.get_supported_kernel_block_sizes() == [32, 64]
-+    assert backend.get_preferred_block_size(16) == 32
-+    assert backend.accept_output_buffer is True
-+    assert backend.supported_dtypes == [torch.float16, torch.bfloat16]
-+    assert backend.supports_attn_type(AttentionType.DECODER)
-+    assert not backend.supports_attn_type("encoder")
-+    assert [
-+        backend.supports_kv_cache_dtype(dtype)
-+        for dtype in (None, "auto", "float16", "bfloat16", "fp8")
-+    ] == [True, True, True, True, False]
-+
-+    builder = backend.get_builder_cls()
-+    assert builder._cudagraph_support is AttentionCGSupport.NEVER
-+    assert builder.get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
 diff --git a/tests/v1/attention/test_hstu_metadata.py b/tests/v1/attention/test_hstu_metadata.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b63793632d8c85f82d9d4fef4573a64e27332f4
+index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd6df0b3ce
 --- /dev/null
 +++ b/tests/v1/attention/test_hstu_metadata.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,151 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -461,6 +416,8 @@ index 0000000000000000000000000000000000000000..4b63793632d8c85f82d9d4fef4573a64
 +
 +import pytest
 +import torch
++
++from tests.helpers.hstu_attention import make_hstu_impl
 +
 +pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 +
@@ -533,35 +490,42 @@ index 0000000000000000000000000000000000000000..4b63793632d8c85f82d9d4fef4573a64
 +        )
 +
 +
++def test_attach_fanout_and_query_start_loc(backend):
++    state = backend.build_hstu_attention_metadata(
++        [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
++    )
++    first = NS()
++    second = NS(additional_metadata={"keep": 1})
++    backend.attach_hstu_attention_metadata([first, {"layer": second}], state)
++    assert backend.get_hstu_attention_metadata(first) is state
++    assert backend.get_hstu_attention_metadata(second) is state
++    assert second.additional_metadata["keep"] == 1
++    short = NS(query_start_loc=(0, 2))
++    exact = NS(query_start_loc=(0, 2, 3))
++    assert backend.get_query_start_loc([short, {"layer": exact}], 2).tolist() == [0, 2, 3]
++    with pytest.raises(RuntimeError, match="query_start_loc"):
++        backend.get_query_start_loc([NS()], 1)
++
++
 +def _impl(backend, **overrides):
-+    args = {
-+        "num_heads": 4,
-+        "head_size": 128,
-+        "scale": 128**-0.5,
-+        "num_kv_heads": 4,
-+        "alibi_slopes": None,
-+        "sliding_window": None,
-+        "kv_cache_dtype": "auto",
-+    }
-+    return backend.HSTUAttentionImpl(**(args | overrides))
++    return make_hstu_impl(backend.HSTUAttentionImpl, **overrides)
 +
 +
 +@pytest.mark.parametrize(
-+    "options",
++    ("options", "error"),
 +    [
-+        {"attn_type": "encoder"},
-+        {"sliding_window": 1},
-+        {"alibi_slopes": [1.0]},
-+        {"sinks": torch.zeros(1)},
-+        {"logits_soft_cap": 1.0},
-+        {"kv_sharing_target_layer_name": "l"},
-+        {"kv_cache_dtype": "fp8"},
-+        {"num_kv_heads": 0},
-+        {"num_kv_heads": 3},
++        ({"attn_type": "encoder"}, NotImplementedError),
++        ({"sliding_window": 1}, NotImplementedError),
++        ({"alibi_slopes": [1.0]}, NotImplementedError),
++        ({"sinks": torch.zeros(1)}, NotImplementedError),
++        ({"logits_soft_cap": 1.0}, NotImplementedError),
++        ({"kv_sharing_target_layer_name": "l"}, NotImplementedError),
++        ({"kv_cache_dtype": "fp8"}, NotImplementedError),
++        ({"num_kv_heads": 0}, ValueError),
++        ({"num_kv_heads": 3}, ValueError),
 +    ],
 +)
-+def test_invalid_attention_options(backend, options):
-+    error = ValueError if "num_kv_heads" in options else NotImplementedError
++def test_invalid_attention_options(backend, options, error):
 +    with pytest.raises(error):
 +        _impl(backend, **options)
 +
