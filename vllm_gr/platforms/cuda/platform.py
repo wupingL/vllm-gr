@@ -34,6 +34,17 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
     def check_and_update_gr_config(self, config: VllmConfig) -> None:
         cuda_family.check_and_update_gr_config(config, "CUDA")
 
+    def configure_ranking_model(self, config) -> None:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if config.model_config.enforce_eager or config.scheduler_config.max_num_seqs != 1:
+            return
+        mode = getattr(config.compilation_config, "cudagraph_mode", None)
+        if mode is None or mode.has_full_cudagraphs():
+            # HSTU is not torch-compiled; its singleton FULL graphs do not need
+            # the piecewise mode. Keep an explicit PIECEWISE-only request.
+            config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+
     def install_ranking_attention_hooks(self) -> None:
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 

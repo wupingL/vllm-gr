@@ -47,6 +47,14 @@ class _CudaAsyncRankingOutput(AsyncModelRunnerOutput):
         return self.model_runner_output
 
 
+def install_ranking_bridges(runner: Any) -> None:
+    """Install the ranking inputs bridge and its optional native graph bridge."""
+    ranking_v2.install_ranking_model_inputs_bridge(runner)
+    from vllm_gr.v1.worker.cuda.v2 import ranking_graph
+
+    ranking_graph.install_ranking_graph_bridge(runner)
+
+
 def make_patched_execute_model(original: Callable[..., Any]):
     if getattr(original, _CUDA_RANKING_EXECUTE_MARKER, False):
         return original
@@ -54,7 +62,7 @@ def make_patched_execute_model(original: Callable[..., Any]):
     @wraps(original)
     def patched_execute_model(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any) -> Any:
         if ranking_gr_model(getattr(self, "vllm_config", None)):
-            ranking_v2.install_ranking_model_inputs_bridge(self)
+            install_ranking_bridges(self)
             ranking_v2.forget_ranking_requests_v2(
                 self, getattr(scheduler_output, "finished_req_ids", ())
             )

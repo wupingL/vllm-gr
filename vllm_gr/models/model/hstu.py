@@ -43,6 +43,7 @@ from vllm.platforms import current_platform
 from vllm_gr.models.config.hstu import HSTUConfig
 from vllm_gr.models.registry import get_model_attention_backend
 from vllm_gr.v1.attention.backends.hstu_attn import (
+    HSTUAttentionMetadata,
     attach_hstu_attention_metadata,
     build_hstu_attention_metadata,
     get_query_start_loc,
@@ -105,6 +106,16 @@ class RankingFeatures:
     target_counts: torch.Tensor
     token_index: torch.Tensor
     candidate_index: torch.Tensor
+
+
+@dataclass(frozen=True)
+class RankingGraphBatch:
+    """Fixed-shape feature buffers refreshed before each FULL graph replay."""
+
+    features: RankingFeatures
+    metadata: HSTUAttentionMetadata
+    output_index: torch.Tensor
+    output_tokens: int
 
 
 def _folded_lengths(qsl: list[int], candidate_num: list[int]) -> list[int]:
@@ -463,6 +474,8 @@ class HSTUForCausalLM(torch.nn.Module):
         **kwargs: Any,
     ) -> torch.Tensor:
         ranking_batch: Any = kwargs.get("ranking_batch")
+        if isinstance(ranking_batch, RankingGraphBatch):
+            return self._run_ranking_graph(ranking_batch)
         if ranking_batch is None:
             return self._profile_ranking_forward(input_ids, positions)
 
@@ -524,6 +537,23 @@ class HSTUForCausalLM(torch.nn.Module):
             result[end - count : end] = scores[offset : offset + count]
             offset += count
         return result
+
+    def _run_ranking_graph(self, ranking_batch: RankingGraphBatch) -> torch.Tensor:
+        """Run one captured-shape ranking forward from refreshed static buffers."""
+        forward_context = get_forward_context()
+        state = ranking_batch.metadata
+        attach_hstu_attention_metadata(forward_context.attn_metadata, state)
+        features = ranking_batch.features
+        hidden_states, flat_timestamps = self._feature_encoder(features)
+        hidden_states = self.model(hidden_states)
+        candidate_user_embeddings = self._ranking_head(hidden_states, flat_timestamps, features)
+        scores = self._dense_module(
+            candidate_user_embeddings,
+            self._embedding_collection.embed_candidates(features.candidate_ids),
+        )
+        result = scores.new_zeros((ranking_batch.output_tokens + 1, 1))
+        result.index_copy_(0, ranking_batch.output_index, scores)
+        return result[: ranking_batch.output_tokens]
 
     def _profile_ranking_forward(
         self,

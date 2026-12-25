@@ -109,7 +109,16 @@ class CudaHSTUAttentionMetadataBuilder(
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
-        del vllm_config, kv_cache_spec
+        del kv_cache_spec
+        scheduler = getattr(vllm_config, "scheduler_config", None)
+        compilation = getattr(vllm_config, "compilation_config", None)
+        mode = getattr(compilation, "cudagraph_mode", None)
+        if (
+            getattr(scheduler, "max_num_seqs", None) == 1
+            and mode is not None
+            and mode.has_full_cudagraphs()
+        ):
+            return AttentionCGSupport.ALWAYS
         return AttentionCGSupport.NEVER
 
 

@@ -32,6 +32,9 @@ class HSTUAttentionMetadata:
     packed_tokens: int
     num_targets: torch.Tensor
     max_num_targets: int
+    # A static FULL graph captures one scaling_seqlen; this per-step factor
+    # applies a different actual normalization divisor at replay time.
+    normalization_scale: torch.Tensor | None = None
 
 
 def build_hstu_attention_metadata(
@@ -262,6 +265,8 @@ class HSTUAttentionImpl(AttentionImpl):
             )
 
         result = self._forward_hstu_attention(query, key, value, state)
+        if state.normalization_scale is not None:
+            result = result * state.normalization_scale
         output[: result.shape[0]].copy_(result.view_as(output[: result.shape[0]]))
         return output
 
