@@ -1,6 +1,6 @@
 diff --git a/tests/helpers/hstu_attention.py b/tests/helpers/hstu_attention.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f4ceaddc0631a8c8589c53c988c812163477b3f
+index 0000000000000000000000000000000000000000..023254135abe3c945f25ac8fa8145f5bc51ae731
 --- /dev/null
 +++ b/tests/helpers/hstu_attention.py
 @@ -0,0 +1,53 @@
@@ -54,7 +54,7 @@ index 0000000000000000000000000000000000000000..8f4ceaddc0631a8c8589c53c988c8121
 +        context_len=context_len,
 +        device=torch.device(device),
 +    )
-+    metadata = SimpleNamespace()
++    metadata = SimpleNamespace(query_start_loc=state.query_start_loc.clone())
 +    hstu_attn.attach_hstu_attention_metadata(metadata, state)
 +    return state, metadata
 diff --git a/tests/kernels/attention/test_hstu_attention_gpu.py b/tests/kernels/attention/test_hstu_attention_gpu.py
@@ -203,10 +203,10 @@ index 0000000000000000000000000000000000000000..fb80b01f3834fc486c640fdfc26451ca
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084feb784c8
+index 0000000000000000000000000000000000000000..337b4a29dea0fed1b8d2ab95027a017f1246f9d8
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,416 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -221,7 +221,10 @@ index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084
 +
 +from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 +from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
-+from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
++from vllm_gr.v1.attention.backends.hstu_attn import (
++    HSTUAttentionBackend,
++    get_hstu_attention_metadata,
++)
 +
 +pytestmark = pytest.mark.cpu_test
 +
@@ -354,6 +357,37 @@ index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084
 +        assert builder._cudagraph_support is AttentionCGSupport.NEVER
 +        assert builder.get_cudagraph_support(None, None) is AttentionCGSupport.NEVER
 +
++    def test_kv_connector_is_rejected(self) -> None:
++        assert HSTUAttentionBackend.supports_kv_connector() is False
++        backend = cuda.CudaHSTUAttentionBackend
++        assert backend.supports_kv_connector() is False
++        invalid_reasons = backend.validate_configuration(
++            head_size=64,
++            dtype=torch.float16,
++            kv_cache_dtype="auto",
++            block_size=32,
++            use_mla=False,
++            has_sink=False,
++            use_sparse=False,
++            use_mm_prefix=False,
++            use_per_head_quant_scales=False,
++            device_capability=DeviceCapability(9, 0),
++            attn_type=AttentionType.DECODER,
++            use_kv_connector=True,
++        )
++        assert invalid_reasons == ["KV connector not supported"]
++
++    def test_explicit_backend_rejects_active_kv_transfer(
++        self, monkeypatch: pytest.MonkeyPatch, load_hstu: Mock
++    ) -> None:
++        vllm_config = SimpleNamespace(
++            kv_transfer_config=SimpleNamespace(is_kv_transfer_instance=True)
++        )
++        monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: vllm_config)
++        with pytest.raises(ValueError, match="active KV transfer"):
++            _impl()
++        load_hstu.assert_not_called()
++
 +    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 +    @pytest.mark.parametrize("targets", [[1, 1], [1, 7]])  # type: ignore[misc]
 +    @pytest.mark.parametrize(  # type: ignore[misc]
@@ -375,6 +409,9 @@ index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084
 +        metadata = _metadata(targets, q.device)
 +        state = get_hstu_attention_metadata(metadata)
 +        assert state is not None
++        expected_native_offsets = [0, 17, 34] if targets == [1, 1] else [0, 17, 28]
++        native_offsets = metadata.query_start_loc.clone()
++        assert native_offsets.tolist() == expected_native_offsets
 +        divisor = state.scaling_seqlen
 +        output = torch.empty_like(q)
 +        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
@@ -391,6 +428,7 @@ index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084
 +        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 10
 +        assert kwargs["scaling_seqlen"] == divisor
 +        assert kwargs["cu_seqlens_q"].tolist() == kwargs["cu_seqlens_k"].tolist() == [0, 10, 20]
++        assert metadata.query_start_loc.tolist() == native_offsets.tolist()
 +        assert kwargs["num_targets"].tolist() == targets
 +        assert kwargs["q"].dtype == dtype
 +        assert kwargs["alpha"] == pytest.approx(impl.scale)
@@ -587,10 +625,10 @@ index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084
 +    torch.testing.assert_close(output, expected.to(dtype), rtol=0.02, atol=0)
 diff --git a/tests/v1/attention/test_hstu_metadata.py b/tests/v1/attention/test_hstu_metadata.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..61b3ef3747e2cf942452216403f5830c7d54e126
+index 0000000000000000000000000000000000000000..faf4b13ca9b1dc0f0f253c31757f814cc54e7f10
 --- /dev/null
 +++ b/tests/v1/attention/test_hstu_metadata.py
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,161 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -646,11 +684,17 @@ index 0000000000000000000000000000000000000000..61b3ef3747e2cf942452216403f5830c
 +    assert backend.find_hstu_attention_metadata(None) is None
 +
 +
-+def test_fold_separates_scaling_seqlen(backend: Any) -> None:
++@pytest.mark.parametrize(  # type: ignore[misc]
++    ("target_counts", "expected_query_start_loc"),
++    [([1, 7], [0, 17, 28]), ([7, 1], [0, 11, 28])],
++)
++def test_fold_separates_scaling_seqlen(
++    backend: Any, target_counts: list[int], expected_query_start_loc: list[int]
++) -> None:
 +    state = backend.build_hstu_attention_metadata(
-+        [9, 9], [1, 7], context_len=1, device=torch.device("cpu")
++        [9, 9], target_counts, context_len=1, device=torch.device("cpu")
 +    )
-+    assert state.query_start_loc.tolist() == [0, 17, 28]
++    assert state.query_start_loc.tolist() == expected_query_start_loc
 +    assert state.cu_seqlens_q.tolist() == [0, 10, 20]
 +    assert state.max_seq_len == 10
 +    assert state.scaling_seqlen == 16
