@@ -61,6 +61,7 @@ nav:
     - benchmarking/README.md
     - benchmarking/accuracy.md
     - benchmarking/throughput.md
+    - benchmarking/hstu_ranking_graph.md
   - API Reference:
     - HTTP Completions: serving/completions.md
     - gRPC: serving/grpc.md

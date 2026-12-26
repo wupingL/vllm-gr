@@ -228,6 +228,12 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
     @wraps(_orig_capture_model)
     def patched_capture_model(self: Any, *args: Any, **kwargs: Any) -> Any:
         profile_only = kwargs.get("profile_only", False)
+        from vllm_gr.models.registry import ranking_gr_model
+
+        if ranking_gr_model(getattr(self, "vllm_config", None)):
+            from vllm_gr.v1.worker.cuda.v2 import ranking
+
+            ranking.install_ranking_bridges(self)
         # The Engine admits only beam_search for V2 Beam engines. The
         # execution layer checks whether Beam is enabled, not its protocol.
         if _get_gr_config(self).beam_max_width is not None:

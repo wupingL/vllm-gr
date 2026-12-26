@@ -16,6 +16,11 @@ class CudaGRWorker(Worker):
     gr_freeze_gc_after_warmup = freeze_gc_after_warmup
     reload_trie = reload_trie
 
+    def get_gr_ranking_graph_runtime_stats(self):
+        from vllm_gr.v1.worker.cuda.v2.ranking_graph import get_ranking_graph_runtime_stats
+
+        return get_ranking_graph_runtime_stats(self)
+
     def __init__(self, *args, **kwargs):
         from vllm_gr.platforms import install_gr_platform_on_worker
 
@@ -25,8 +30,6 @@ class CudaGRWorker(Worker):
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
             return super()._make_model_runner()
-        if getattr(self.vllm_config, "use_v2_model_runner", True) is False:
-            raise ValueError("CUDA GR requires ModelRunner V2; unset VLLM_USE_V2_MODEL_RUNNER")
 
         from .v2.model_runner import CudaGRModelRunnerV2
 
