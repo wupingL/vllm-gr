@@ -203,10 +203,10 @@ index 0000000000000000000000000000000000000000..fb80b01f3834fc486c640fdfc26451ca
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..337b4a29dea0fed1b8d2ab95027a017f1246f9d8
+index 0000000000000000000000000000000000000000..5bf22758da8558c0eb6e3407e3e47aaa0b2179ef
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,417 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -381,7 +381,8 @@ index 0000000000000000000000000000000000000000..337b4a29dea0fed1b8d2ab95027a017f
 +        self, monkeypatch: pytest.MonkeyPatch, load_hstu: Mock
 +    ) -> None:
 +        vllm_config = SimpleNamespace(
-+            kv_transfer_config=SimpleNamespace(is_kv_transfer_instance=True)
++            kv_transfer_config=SimpleNamespace(is_kv_transfer_instance=True),
++            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
 +        )
 +        monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: vllm_config)
 +        with pytest.raises(ValueError, match="active KV transfer"):
