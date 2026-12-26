@@ -52,3 +52,22 @@ def test_enable_graph_option_is_plumbed_to_engine_and_report(
     )
     assert report["enable_graph"] is expected_graph
     assert "enforce_eager" not in report
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--enable-graph", "--batch-size", "2"),
+        ("--enable-graph", "--device", "npu"),
+    ],
+)
+def test_enable_graph_rejects_unsupported_singleton_cuda_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    options: tuple[str, ...],
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        _parse_args(monkeypatch, tmp_path, *options)
+    assert exc.value.code == 2
+    assert "--enable-graph requires --device gpu and --batch-size 1" in capsys.readouterr().err

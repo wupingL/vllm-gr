@@ -98,7 +98,7 @@ def parse_args() -> argparse.Namespace:
         dest="enable_graph",
         action="store_true",
         help="Enable native graph capture for singleton CUDA HSTU ranking "
-        "(eager execution by default)",
+        "(requires --device gpu and --batch-size 1; eager by default)",
     )
     parser.add_argument(
         "--warmup-runs",
@@ -121,6 +121,11 @@ def parse_args() -> argparse.Namespace:
         parser.error("--gpu-memory-utilization must be in (0, 1]")
     if args.warmup_runs < 0:
         parser.error("--warmup-runs must be nonnegative")
+    if args.enable_graph and (args.device != "gpu" or args.batch_size != 1):
+        parser.error(
+            "--enable-graph requires --device gpu and --batch-size 1 "
+            "for singleton CUDA HSTU ranking"
+        )
     return args
 
 
