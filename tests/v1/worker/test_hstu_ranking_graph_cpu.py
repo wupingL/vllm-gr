@@ -57,7 +57,7 @@ def test_slot_refresh_tracks_actual_geometry() -> None:
     assert slot.batch.output_index.tolist() == [4, 5, 6, 7, 8, 8, 8, 8]
     assert features.candidate_ids.tolist() == [5, 6, 7, 8, 0, 0, 0, 0]
     assert features.candidate_index.tolist() == [3, 4, 5, 6, 0, 0, 0, 0]
-    assert torch.isclose(metadata.normalization_scale.float(), torch.tensor(7 / 9), atol=0.01)
+    assert torch.isclose(metadata.normalization_scale.float(), torch.tensor(9 / 7), atol=0.01)
 
     graph._fill_slot(slot, ids[:6], positions[:6], [0, 6], [2], (2,))
     assert features.lengths.tolist() == [4]
@@ -81,7 +81,81 @@ def test_slot_caps_feature_width_to_model_length() -> None:
     assert slot.batch.output_tokens == 16
 
 
-def _runner(max_num_seqs: int = 1) -> SimpleNamespace:
+def test_slot_uses_folded_geometry_and_candidate_capacity() -> None:
+    slot = graph._make_slot(
+        None,
+        3896,
+        _config(),
+        dtype=torch.float16,
+        device=torch.device("cpu"),
+        max_model_len=3897,
+        candidate_capacity=200,
+    )
+    assert slot.feature_width == 2048
+    assert slot.candidate_width == 200
+    assert slot.batch.features.item_ids.shape == (1, 2048)
+    assert slot.batch.features.candidate_ids.shape == (200,)
+    assert slot.batch.features.token_index.shape == (2049,)
+    assert slot.batch.output_index.shape == (200,)
+    assert slot.batch.metadata.max_num_targets == 200
+
+    input_ids = torch.arange(3896) % 17
+    positions = torch.arange(3896)
+    graph._fill_slot(slot, input_ids, positions, [0, 3896], [200], (7,))
+    state = slot.batch.metadata
+    features = slot.batch.features
+    assert features.lengths.tolist() == [2048]
+    assert features.model_lengths.tolist() == [2049]
+    assert features.target_counts.tolist() == [200]
+    assert state.query_start_loc.tolist() == [0, 3896]
+    assert state.cu_seqlens_q.tolist() == [0, 2049]
+    assert slot.batch.output_index.tolist() == list(range(3696, 3896))
+    assert torch.isclose(
+        state.normalization_scale.float(),
+        torch.tensor(3898 / 2049),
+        atol=0.0001,
+    )
+    first_geometry = slot.geometry_cache[(2048, 200)]
+    assert slot.batch.features.token_index[-1].item() == 2048
+    assert (features.item_ids[0, :1848] == input_ids[0:3696:2]).all()
+    assert (features.candidate_ids == input_ids[3696:3896]).all()
+    assert (features.item_ids[0, 1848:] == input_ids[3696:3896]).all()
+    assert (
+        features.actions[0, :1848]
+        == (input_ids[1:3696:2] - _config().input_item_vocab_size).clamp_min(0)
+    ).all()
+
+    graph._fill_slot(slot, input_ids, positions, [0, 3896], [200], (7,))
+    assert slot.geometry_cache[(2048, 200)] is first_geometry
+
+
+def test_slot_rejects_geometry_beyond_capacity() -> None:
+    slot = graph._make_slot(
+        None,
+        16,
+        _config(),
+        dtype=torch.float16,
+        device=torch.device("cpu"),
+        max_model_len=16,
+        candidate_capacity=4,
+    )
+    with pytest.raises(ValueError, match="exceeds its feature capacity"):
+        graph._fill_slot(
+            slot,
+            torch.zeros(16, dtype=torch.long),
+            torch.arange(16),
+            [0, 16],
+            [8],
+            (0,),
+        )
+
+
+def _runner(
+    max_num_seqs: int = 1,
+    *,
+    max_model_len: int = 8,
+    candidate_capacity: int | None = None,
+) -> SimpleNamespace:
     class State:
         def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int):
             return {}
@@ -96,10 +170,18 @@ def _runner(max_num_seqs: int = 1) -> SimpleNamespace:
     mode = SimpleNamespace(has_full_cudagraphs=lambda: True)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_config=_config(), dtype=torch.float16, max_model_len=8, enforce_eager=False
+            hf_config=_config(),
+            dtype=torch.float16,
+            max_model_len=max_model_len,
+            enforce_eager=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        additional_config=(
+            {"hstu_ranking_graph": {"candidate_capacity": candidate_capacity}}
+            if candidate_capacity is not None
+            else {}
+        ),
     )
     return SimpleNamespace(
         vllm_config=vllm_config,
@@ -134,6 +216,54 @@ def test_bridge_is_singleton_only() -> None:
     runner = _runner(max_num_seqs=2)
     graph.install_ranking_graph_bridge(runner)
     assert not getattr(runner, graph._GRAPH_BRIDGE_MARKER, False)
+
+
+def test_bridge_uses_configured_candidate_geometry() -> None:
+    runner = _runner(max_model_len=3897, candidate_capacity=200)
+    graph.install_ranking_graph_bridge(runner)
+    first = runner.model_state.prepare_dummy_inputs(1, 3896)["ranking_batch"]
+    assert isinstance(first, RankingGraphBatch)
+    assert first.features.item_ids.shape == (1, 2048)
+    assert first.features.candidate_ids.shape == (200,)
+    stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
+    assert stats["captured_token_sizes"] == [3896]
+    assert stats["full_replays"] == 0
+
+
+def test_replay_counter_accepts_only_refreshed_slots() -> None:
+    runner = _runner()
+    run_fullgraph = Mock(return_value="graph-output")
+    runner.cudagraph_manager = SimpleNamespace(run_fullgraph=run_fullgraph)
+    graph.install_ranking_graph_bridge(runner)
+    first = runner.model_state.prepare_dummy_inputs(1, 8)["ranking_batch"]
+    assert isinstance(first, RankingGraphBatch)
+    desc = SimpleNamespace(num_tokens=8)
+    with pytest.raises(RuntimeError, match="without a refreshed HSTU ranking slot"):
+        runner.cudagraph_manager.run_fullgraph(desc)
+    run_fullgraph.assert_not_called()
+
+    input_batch = SimpleNamespace(
+        num_reqs_after_padding=1,
+        num_tokens_after_padding=8,
+        query_start_loc_np=np.array([0, 8]),
+        input_ids=torch.arange(8),
+        positions=torch.arange(8),
+    )
+    assert runner.model_state.prepare_inputs(input_batch, None)["ranking_batch"] is first
+    assert runner.cudagraph_manager.run_fullgraph(desc) == "graph-output"
+    stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
+    assert stats["full_replays"] == 1
+    assert stats["full_replay_tokens"] == {"8": 1}
+    assert stats["slot_hits"] == 1
+    assert stats["slot_misses"] == 0
+    assert stats["unrefreshed_full_replays"] == 1
+
+    replacement = SimpleNamespace(run_fullgraph=Mock(return_value="replacement"))
+    runner.cudagraph_manager = replacement
+    graph.install_ranking_graph_bridge(runner)
+    assert runner.model_state.prepare_inputs(input_batch, None)["ranking_batch"] is first
+    assert replacement.run_fullgraph(desc) == "replacement"
+    replacement.run_fullgraph.assert_called_once_with(desc)
 
 
 def test_cuda_backend_reports_cudagraph_support_only_for_singleton_full() -> None:

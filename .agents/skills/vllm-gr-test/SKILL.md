@@ -64,6 +64,8 @@ that reaches the changed path.
 - **L3** follows interactions such as scheduler admission through worker cleanup.
 - **L4** covers broader matrices, accuracy or performance claims. For measured
   comparisons, follow the [benchmark skill](../vllm-gr-benchmark/SKILL.md).
+  For HSTU native graph mode, use the [graph testing guide](../../../docs/benchmarking/hstu_ranking_graph.md)
+  to require correctness parity, real replay counters, and synchronized timings.
 - **L5** targets sustained failures such as memory growth over repeated reloads.
 
 Report the revision, commands, outcomes and remaining risks following

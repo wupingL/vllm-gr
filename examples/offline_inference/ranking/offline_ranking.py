@@ -540,6 +540,7 @@ def benchmark_report(
     max_model_len: int,
     latencies_ms: list[float],
     returned_candidates: list[int],
+    ranking_graph_runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ordered = sorted(latencies_ms)
     total_seconds = sum(latencies_ms) / 1000.0
@@ -559,8 +560,9 @@ def benchmark_report(
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "warmup_runs": args.warmup_runs,
         "runs": args.runs,
-        "timing_scope": "LLM.generate API call until output objects return; "
-        "excludes engine startup, warmup, and result printing",
+        "capture_token_sizes": _graph_capture_token_sizes(args),
+        "timing_scope": "LLM.generate API call until output objects return, bracketed by "
+        "CUDA synchronization on GPU; excludes engine startup, warmup, and result printing",
         "batch_latency_ms": {
             "mean": mean(latencies_ms),
             "p50": _percentile(ordered, 0.50),
@@ -582,7 +584,40 @@ def benchmark_report(
             )
         ],
     }
+    if ranking_graph_runtime is not None:
+        report["ranking_graph_runtime"] = ranking_graph_runtime
     return report
+
+
+def _graph_capture_token_sizes(args: argparse.Namespace) -> list[int]:
+    if not args.enable_graph:
+        return []
+    return [2 * args.history_length + args.candidate_length]
+
+
+def _graph_stats_delta(
+    before: dict[str, Any] | None, after: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if before is None or after is None:
+        return after
+    result = dict(after)
+    for key in ("slot_hits", "slot_misses", "full_replays", "unrefreshed_full_replays"):
+        result[key] = max(0, int(after.get(key, 0)) - int(before.get(key, 0)))
+    before_tokens = before.get("full_replay_tokens") or {}
+    after_tokens = after.get("full_replay_tokens") or {}
+    result["full_replay_tokens"] = {
+        str(tokens): int(count) - int(before_tokens.get(str(tokens), 0))
+        for tokens, count in after_tokens.items()
+        if int(count) > int(before_tokens.get(str(tokens), 0))
+    }
+    return result
+
+
+def _read_ranking_graph_runtime(llm: Any) -> dict[str, Any]:
+    responses = llm.collective_rpc("get_gr_ranking_graph_runtime_stats")
+    if not responses or not isinstance(responses[0], dict):
+        raise RuntimeError("worker did not return ranking graph runtime stats")
+    return responses[0]
 
 
 def engine_kwargs(args: argparse.Namespace, max_model_len: int) -> dict[str, Any]:
@@ -602,6 +637,14 @@ def engine_kwargs(args: argparse.Namespace, max_model_len: int) -> dict[str, Any
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "block_size": 128 if args.device == "npu" else 32,
     }
+    if args.enable_graph:
+        kwargs["compilation_config"] = {
+            "cudagraph_mode": "FULL",
+            "prefill_cudagraph_capture_token_sizes": _graph_capture_token_sizes(args),
+        }
+        kwargs["additional_config"] = {
+            "hstu_ranking_graph": {"candidate_capacity": args.candidate_length},
+        }
     return kwargs
 
 
@@ -641,6 +684,7 @@ def main() -> None:
         )
 
     from vllm import LLM
+    import torch
 
     print(
         f"device={args.device} enable_graph={args.enable_graph} uids={request_uids} "
@@ -652,11 +696,19 @@ def main() -> None:
         outputs = []
         timings = []
         returned_candidates: list[int] = []
+        synchronize = torch.accelerator.synchronize if args.device == "gpu" else None
         for _ in range(args.warmup_runs):
             llm.generate(prompts, sampling_params, use_tqdm=False)
+        if synchronize is not None:
+            synchronize()
+        graph_stats_before = _read_ranking_graph_runtime(llm) if args.enable_graph else None
         for run_index in range(1, args.runs + 1):
+            if synchronize is not None:
+                synchronize()
             started = time.perf_counter()
             outputs = llm.generate(prompts, sampling_params, use_tqdm=False)
+            if synchronize is not None:
+                synchronize()
             latency_ms = (time.perf_counter() - started) * 1000
             expected_outputs = len(prompts)
             if len(outputs) != expected_outputs:
@@ -674,6 +726,11 @@ def main() -> None:
                 f"latency_ms={latency_ms:.3f}",
                 flush=True,
             )
+        graph_stats = (
+            _graph_stats_delta(graph_stats_before, _read_ranking_graph_runtime(llm))
+            if args.enable_graph
+            else None
+        )
     finally:
         del llm
 
@@ -685,6 +742,7 @@ def main() -> None:
         max_model_len=max_model_len,
         latencies_ms=timings,
         returned_candidates=returned_candidates,
+        ranking_graph_runtime=graph_stats,
     )
     print(json.dumps({"ranking_benchmark": report}, ensure_ascii=False, sort_keys=True))
     if args.output_json is not None:

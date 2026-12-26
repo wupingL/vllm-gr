@@ -16,6 +16,11 @@ class CudaGRWorker(Worker):
     gr_freeze_gc_after_warmup = freeze_gc_after_warmup
     reload_trie = reload_trie
 
+    def get_gr_ranking_graph_runtime_stats(self):
+        from vllm_gr.v1.worker.cuda.v2.ranking_graph import get_ranking_graph_runtime_stats
+
+        return get_ranking_graph_runtime_stats(self)
+
     def __init__(self, *args, **kwargs):
         from vllm_gr.platforms import install_gr_platform_on_worker
 

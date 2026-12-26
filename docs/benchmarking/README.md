@@ -14,6 +14,7 @@ installed vLLM-GR version.
 | HTTP throughput and latency | Run the [HTTP client](throughput.md#online-serving) against a CUDA server. | Run the same client against an [Ascend HTTP server](README.md#online-server-mode). |
 | Offline Beam performance | Measure [dataset throughput](throughput.md#cuda-dataset-throughput) with catalog-constrained generation. | Measure [batch latency and requests/s](throughput.md#ascend-batch-latency) with a fixed prompt and batch size. |
 | Change in performance between two commits | Repeat the [Beam performance workload](throughput.md#controlled-beam-latency) on the same device with identical inputs and settings. | Repeat the [Ascend latency example](throughput.md#ascend-batch-latency) on both commits with the same device, model, prompt, Beam settings, and warmup. |
+| HSTU ranking graph mode | Follow the [HSTU ranking native graph testing guide](hstu_ranking_graph.md). | Not supported (`--enable-graph` requires a CUDA GPU and batch size 1). |
 
 **Comparing devices.** The two offline examples measure different workloads.
 For a cross-device comparison, hold the model, inputs, catalog mode, Beam width,
