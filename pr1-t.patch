@@ -1,22 +1,31 @@
 diff --git a/tests/helpers/hstu_attention.py b/tests/helpers/hstu_attention.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..65dc135add2481c64a37be855c6cdd1fc88a3c4b
+index 0000000000000000000000000000000000000000..8f4ceaddc0631a8c8589c53c988c812163477b3f
 --- /dev/null
 +++ b/tests/helpers/hstu_attention.py
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,53 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
 +"""Small factories shared by the HSTU attention contract tests."""
 +
++from collections.abc import Sequence
 +from types import SimpleNamespace
++from typing import Any
 +
 +import torch
 +
 +
-+def make_hstu_impl(impl_cls, *, num_heads=4, num_kv_heads=4, head_size=128, **overrides):
++def make_hstu_impl(
++    impl_cls: type[Any],
++    *,
++    num_heads: int = 4,
++    num_kv_heads: int = 4,
++    head_size: int = 128,
++    **overrides: Any,
++) -> Any:
 +    """Build an HSTU attention impl with the common valid test arguments."""
-+    args = {
++    args: dict[str, Any] = {
 +        "num_heads": num_heads,
 +        "num_kv_heads": num_kv_heads,
 +        "head_size": head_size,
@@ -29,7 +38,13 @@ index 0000000000000000000000000000000000000000..65dc135add2481c64a37be855c6cdd1f
 +    return impl_cls(**args)
 +
 +
-+def make_attached_metadata(lengths, target_counts, *, context_len=1, device="cpu"):
++def make_attached_metadata(
++    lengths: Sequence[int],
++    target_counts: Sequence[int],
++    *,
++    context_len: int = 1,
++    device: str | torch.device = "cpu",
++) -> tuple[Any, SimpleNamespace]:
 +    """Build HSTU metadata and attach it to a simple attention metadata object."""
 +    from vllm_gr.v1.attention.backends import hstu_attn
 +
@@ -44,14 +59,17 @@ index 0000000000000000000000000000000000000000..65dc135add2481c64a37be855c6cdd1f
 +    return state, metadata
 diff --git a/tests/kernels/attention/test_hstu_attention_gpu.py b/tests/kernels/attention/test_hstu_attention_gpu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8a26a87e5
+index 0000000000000000000000000000000000000000..fb80b01f3834fc486c640fdfc26451ca1fff5867
 --- /dev/null
 +++ b/tests/kernels/attention/test_hstu_attention_gpu.py
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,138 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
 +"""Compare packed CUDA HSTU attention with per-request FP32 SiLU attention."""
++
++from types import SimpleNamespace
++from typing import Any
 +
 +import pytest
 +import torch
@@ -68,8 +86,8 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +_CANDIDATE = 3  # first candidate of request A in the folded layout
 +
 +
-+def _reference(q, k, v):
-+    outputs = []
++def _reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
++    outputs: list[torch.Tensor] = []
 +    # Folded lengths 5 and 3 include one user token. A target can see
 +    # all history and itself, but no other targets.
 +    for start, end, count in [(0, 5, 2), (5, 8, 1)]:
@@ -84,7 +102,7 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +    return torch.cat(outputs)
 +
 +
-+def _cuda_impl():
++def _cuda_impl() -> Any:
 +    if not torch.cuda.is_available():
 +        pytest.skip("requires CUDA")
 +    from vllm.platforms.interface import DeviceCapability
@@ -106,14 +124,16 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +    )
 +
 +
-+def _ranking_metadata(device):
++def _ranking_metadata(device: str | torch.device) -> SimpleNamespace:
 +    _, meta = make_attached_metadata([4, 2], [2, 1], device=device)
 +    return meta
 +
 +
-+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-+def test_packed_attention(dtype):
++@pytest.mark.skipif(  # type: ignore[misc]
++    not torch.cuda.is_available(), reason="requires CUDA"
++)
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
++def test_packed_attention(dtype: torch.dtype) -> None:
 +    pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
 +    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
 +        pytest.skip("requires CUDA BF16 support")
@@ -131,8 +151,10 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +    torch.testing.assert_close(out.cpu().float(), expected, atol=tol, rtol=tol)
 +
 +
-+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-+def test_candidate_isolation():
++@pytest.mark.skipif(  # type: ignore[misc]
++    not torch.cuda.is_available(), reason="requires CUDA"
++)
++def test_candidate_isolation() -> None:
 +    """One candidate's K/V must not reach another row.
 +
 +    Sample A folds to rows 0-4 (context, history, two candidates) and sample B
@@ -149,7 +171,7 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +    reference = _reference(query.float(), key.float(), value.float())
 +    meta = _ranking_metadata("cuda")
 +
-+    def run(q, k, v):
++    def run(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
 +        tensors = [x.cuda() for x in (q, k, v)]
 +        out = torch.full_like(tensors[0], float("nan"))
 +        assert impl.forward(None, *tensors, torch.empty(0, device="cuda"), meta, out) is out
@@ -181,10 +203,10 @@ index 0000000000000000000000000000000000000000..795baf4f058c7ad41243c794e95862b8
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6b38636ae
+index 0000000000000000000000000000000000000000..8037674ac34c967b43f90adda1248084feb784c8
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,378 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -194,14 +216,16 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +
 +import pytest
 +import torch
++from vllm.platforms.interface import DeviceCapability
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
++
 +from tests.helpers.hstu_attention import make_attached_metadata, make_hstu_impl
 +from vllm_gr.v1.attention.backends.cuda import hstu_attn as cuda
 +from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
 +
-+from vllm.platforms.interface import DeviceCapability
-+from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
-+
 +pytestmark = pytest.mark.cpu_test
++
++_ProbeCache = set[tuple[int | None, torch.dtype, int]]
 +
 +
 +def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -252,8 +276,8 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +        monkeypatch.setattr(cuda, "_verify_hstu_head_size", lambda *args: None)
 +
 +    @pytest.fixture  # type: ignore[misc]
-+    def probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> set:
-+        cache: set = set()
++    def probe_cache(self, monkeypatch: pytest.MonkeyPatch) -> _ProbeCache:
++        cache: _ProbeCache = set()
 +        monkeypatch.setattr(cuda, "_VERIFIED_HSTU_HEAD_SIZES", cache)
 +        return cache
 +
@@ -354,17 +378,14 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +        divisor = state.scaling_seqlen
 +        output = torch.empty_like(q)
 +        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
-+        if major == 10 and divisor != state.max_seq_len:
-+            with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
-+                impl.forward(*args)
-+            load_hstu.assert_not_called()
-+            return
-+
 +        # Exercise the registered custom op and record the arguments at the FBGEMM boundary.
 +        kernel = load_hstu.return_value
 +        kernel.return_value = torch.ones_like(q)
 +        assert impl.forward(*args) is output
-+        torch.testing.assert_close(output, kernel.return_value)
++        expected = kernel.return_value
++        if major == 10 and divisor != state.max_seq_len:
++            expected = expected * (state.max_seq_len / divisor)
++        torch.testing.assert_close(output, expected)
 +        kernel.assert_called_once()
 +        kwargs = kernel.call_args.kwargs
 +        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 10
@@ -379,7 +400,7 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +        assert kwargs["rab"] is None and kwargs["has_drab"] is False
 +        assert kwargs["seqused_q"] is None and kwargs["seqused_k"] is None
 +
-+    def test_invalid_packed_inputs(self, capability: Mock, load_hstu: Mock) -> None:
++    def test_missing_hstu_metadata(self, capability: Mock, load_hstu: Mock) -> None:
 +        impl = _impl()
 +        q = torch.zeros(20, 2, 64, dtype=torch.float16)
 +        layer = torch.nn.Identity()
@@ -387,12 +408,35 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +        output = torch.empty_like(q)
 +        with pytest.raises(RuntimeError, match="metadata is missing"):
 +            impl.forward(layer, q, q, q, cache, SimpleNamespace(), output)
-+        metadata = _metadata([1, 7], q.device)
-+        with pytest.raises(ValueError, match="packed_tokens 20"):
-+            impl.forward(layer, q, q[:-1], q[:-1], cache, metadata, output)
 +        load_hstu.assert_not_called()
 +
-+    def test_scaling_guard_uses_execution_device(
++    @pytest.mark.parametrize(  # type: ignore[misc]
++        ("q_rows", "k_rows", "v_rows"),
++        [
++            (19, 20, 20),
++            (20, 19, 20),
++            (20, 20, 19),
++        ],
++    )
++    def test_invalid_packed_inputs(
++        self,
++        capability: Mock,
++        load_hstu: Mock,
++        q_rows: int,
++        k_rows: int,
++        v_rows: int,
++    ) -> None:
++        impl = _impl()
++        metadata = _metadata([1, 7], torch.device("cpu"))
++        query = torch.zeros(q_rows, 2, 64, dtype=torch.float16)
++        key = torch.zeros(k_rows, 2, 64, dtype=torch.float16)
++        value = torch.zeros(v_rows, 2, 64, dtype=torch.float16)
++        output = torch.empty_like(query)
++        with pytest.raises(ValueError, match="packed_tokens 20"):
++            impl.forward(torch.nn.Identity(), query, key, value, torch.empty(0), metadata, output)
++        load_hstu.assert_not_called()
++
++    def test_sm100_rescaling_uses_execution_device(
 +        self,
 +        capability: Mock,
 +        load_hstu: Mock,
@@ -403,22 +447,55 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +        capability.return_value = (10, 0)
 +        q = torch.zeros(20, 2, 64, dtype=torch.float16)
 +        metadata = _metadata([1, 7], q.device)
-+        args = (torch.nn.Identity(), q, q, q, torch.empty(0), metadata, torch.empty_like(q))
-+        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
-+            impl.forward(*args)
-+        load_hstu.assert_not_called()
++        state = get_hstu_attention_metadata(metadata)
++        assert state is not None
++        output = torch.empty_like(q)
++        kernel = load_hstu.return_value
++        kernel.return_value = torch.ones_like(q)
++        assert (
++            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
++        )
++        torch.testing.assert_close(
++            output, kernel.return_value * (state.max_seq_len / state.scaling_seqlen)
++        )
++        kernel.assert_called_once()
 +
 +        capability.return_value = (10, 0)
 +        impl = _impl(64)
 +        capability.return_value = (12, 0)
-+        kernel = load_hstu.return_value
-+        kernel.return_value = torch.ones_like(q)
++        kernel.reset_mock()
 +        output = torch.empty_like(q)
-+        assert impl.forward(*args[:-1], output) is output
++        assert (
++            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
++        )
++        torch.testing.assert_close(output, kernel.return_value)
 +        kernel.assert_called_once()
 +
++    def test_sm100_rescaling_for_mixed_candidate_counts(
++        self,
++        capability: Mock,
++        load_hstu: Mock,
++        skip_head_size_probe: None,
++    ) -> None:
++        state, metadata = make_attached_metadata([11, 11], [1, 10], device=torch.device("cpu"))
++        assert state.max_seq_len == 12
++        assert state.scaling_seqlen == 21
++        capability.return_value = (10, 0)
++        impl = _impl(64)
++        q = torch.zeros(state.packed_tokens, 2, 64, dtype=torch.float16)
++        output = torch.empty_like(q)
++        kernel = load_hstu.return_value
++        kernel.return_value = torch.ones_like(q)
++        assert (
++            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
++        )
++        torch.testing.assert_close(output, kernel.return_value * (12 / 21))
++        kernel.assert_called_once()
++        assert kernel.call_args.kwargs["max_seqlen_q"] == 12
++        assert kernel.call_args.kwargs["scaling_seqlen"] == 21
++
 +    def test_head_size_probe_rejects_compiled_out_size(
-+        self, capability: Mock, load_hstu: Mock, probe_cache: set
++        self, capability: Mock, load_hstu: Mock, probe_cache: _ProbeCache
 +    ) -> None:
 +        capability.return_value = (8, 9)
 +        kernel = load_hstu.return_value
@@ -446,7 +523,7 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +    def test_head_size_probe_accepts_nonzero_reference(
 +        self,
 +        load_hstu: Mock,
-+        probe_cache: set,
++        probe_cache: _ProbeCache,
 +        dtype: torch.dtype,
 +        head_size: int,
 +    ) -> None:
@@ -460,7 +537,7 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +        kernel.assert_called_once()
 +        assert bool(kernel.call_args.kwargs["q"].abs().max())
 +
-+    def test_head_size_probe_is_cached(self, load_hstu: Mock, probe_cache: set) -> None:
++    def test_head_size_probe_is_cached(self, load_hstu: Mock, probe_cache: _ProbeCache) -> None:
 +        kernel = load_hstu.return_value
 +        kernel.side_effect = lambda **kwargs: _probe_reference(
 +            kwargs["q"], kwargs["scaling_seqlen"]
@@ -498,10 +575,6 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +    divisor = state.scaling_seqlen
 +    output = torch.empty_like(q)
 +    args = (torch.nn.Identity(), q, k, v, q.new_empty(0), metadata, output)
-+    if torch.cuda.get_device_capability()[0] == 10 and divisor != state.max_seq_len:
-+        with pytest.raises(NotImplementedError, match="SM100.*scaling_seqlen"):
-+            impl.forward(*args)
-+        return
 +    try:
 +        impl.forward(*args)
 +    except RuntimeError as exc:
@@ -514,16 +587,17 @@ index 0000000000000000000000000000000000000000..1c050d0857a376bae0242c48a53887a6
 +    torch.testing.assert_close(output, expected.to(dtype), rtol=0.02, atol=0)
 diff --git a/tests/v1/attention/test_hstu_metadata.py b/tests/v1/attention/test_hstu_metadata.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd6df0b3ce
+index 0000000000000000000000000000000000000000..61b3ef3747e2cf942452216403f5830c7d54e126
 --- /dev/null
 +++ b/tests/v1/attention/test_hstu_metadata.py
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,155 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
 +"""Host contracts for folded HSTU attention and the caller-owned output buffer."""
 +
 +from types import SimpleNamespace as NS
++from typing import Any
 +from unittest.mock import Mock
 +
 +import pytest
@@ -534,15 +608,15 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 +
 +
-+@pytest.fixture
-+def backend():
++@pytest.fixture  # type: ignore[misc]
++def backend() -> Any:
 +    pytest.importorskip("vllm")
 +    from vllm_gr.v1.attention.backends import hstu_attn
 +
 +    return hstu_attn
 +
 +
-+def test_fold_and_publish(backend):
++def test_fold_and_publish(backend: Any) -> None:
 +    state = backend.build_hstu_attention_metadata(
 +        [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
 +    )
@@ -572,7 +646,7 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +    assert backend.find_hstu_attention_metadata(None) is None
 +
 +
-+def test_fold_separates_scaling_seqlen(backend):
++def test_fold_separates_scaling_seqlen(backend: Any) -> None:
 +    state = backend.build_hstu_attention_metadata(
 +        [9, 9], [1, 7], context_len=1, device=torch.device("cpu")
 +    )
@@ -584,7 +658,7 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +    assert state.max_num_targets == 7
 +
 +
-+@pytest.mark.parametrize(
++@pytest.mark.parametrize(  # type: ignore[misc]
 +    ("lengths", "targets", "context_len"),
 +    [
 +        ([], [], 1),
@@ -595,14 +669,14 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +        ([4], [2], -1),
 +    ],
 +)
-+def test_bad_layout(backend, lengths, targets, context_len):
++def test_bad_layout(backend: Any, lengths: list[int], targets: list[int], context_len: int) -> None:
 +    with pytest.raises(ValueError):
 +        backend.build_hstu_attention_metadata(
 +            lengths, targets, context_len=context_len, device=torch.device("cpu")
 +        )
 +
 +
-+def test_attach_fanout_and_query_start_loc(backend):
++def test_attach_fanout_and_query_start_loc(backend: Any) -> None:
 +    state = backend.build_hstu_attention_metadata(
 +        [4, 2], [2, 1], context_len=1, device=torch.device("cpu")
 +    )
@@ -619,11 +693,11 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +        backend.get_query_start_loc([NS()], 1)
 +
 +
-+def _impl(backend, **overrides):
++def _impl(backend: Any, **overrides: Any) -> Any:
 +    return make_hstu_impl(backend.HSTUAttentionImpl, **overrides)
 +
 +
-+@pytest.mark.parametrize(
++@pytest.mark.parametrize(  # type: ignore[misc]
 +    ("options", "error"),
 +    [
 +        ({"attn_type": "encoder"}, NotImplementedError),
@@ -637,12 +711,14 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +        ({"num_kv_heads": 3}, ValueError),
 +    ],
 +)
-+def test_invalid_attention_options(backend, options, error):
++def test_invalid_attention_options(
++    backend: Any, options: dict[str, Any], error: type[Exception]
++) -> None:
 +    with pytest.raises(error):
 +        _impl(backend, **options)
 +
 +
-+def test_output_buffer_and_metadata(backend):
++def test_output_buffer_and_metadata(backend: Any) -> None:
 +    impl = _impl(backend)
 +    impl._forward_hstu_attention = Mock(return_value=torch.ones(8, 4, 128))
 +    q = torch.zeros(8, 4, 128)
@@ -654,8 +730,9 @@ index 0000000000000000000000000000000000000000..947ec061ad736753962cdc1ffd886dcd
 +    )
 +    meta = NS()
 +    backend.attach_hstu_attention_metadata(meta, state)
-+    with pytest.raises(RuntimeError, match="requires attention metadata"):
-+        impl.forward(*args, None, out.fill_(-1))
++    assert impl.forward(*args, None, out.fill_(-1)) is out
++    assert not out.any()
++    impl._forward_hstu_attention.assert_not_called()
 +    with pytest.raises(RuntimeError, match="metadata is missing"):
 +        impl.forward(*args, NS(), out.fill_(-1))
 +    with pytest.raises(ValueError, match="output buffer"):
