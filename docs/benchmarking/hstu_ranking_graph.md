@@ -40,7 +40,10 @@ seed, UIDs, history length, candidate length, and warmup. Compare:
 For graph mode the runtime block must report `slot_misses == 0`,
 `unrefreshed_full_replays == 0`, and `full_replays > 0` with the requested
 prompt size in `full_replay_tokens`. `unrefreshed_full_replays` guards against
-silently replaying stale inputs. Do not treat a captured graph or
+silently replaying stale inputs. The initialization dummy prepares the first
+captured slot for graph warmup; runtime replays must refresh a slot through
+real inputs, and a missing slot raises with the last preparation state instead
+of replaying stale buffers. Do not treat a captured graph or
 `cudagraph_mode=FULL` alone as proof that the benchmark used graph replay.
 
 The captured attention kernel divides by the fixed slot divisor `S`; before

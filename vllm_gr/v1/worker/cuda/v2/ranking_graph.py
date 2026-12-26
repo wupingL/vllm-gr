@@ -316,16 +316,17 @@ def _ensure_replay_counter(runner: Any) -> None:
     @wraps(original_run_fullgraph)
     def run_fullgraph(desc: Any) -> Any:
         stats = _runtime_stats(runner)
-        if stats["_last_prepare"] != "refreshed":
+        last_prepare = stats["_last_prepare"]
+        if last_prepare != "refreshed":
             stats["unrefreshed_full_replays"] += 1
             raise RuntimeError(
-                "FULL CUDA graph replay requested without a refreshed HSTU ranking slot"
+                "FULL CUDA graph replay requested without a refreshed HSTU ranking slot "
+                f"(last prepare state: {last_prepare!r})"
             )
         tokens = int(desc.num_tokens)
         stats["full_replays"] += 1
         by_tokens = stats["full_replay_tokens"]
         by_tokens[tokens] = int(by_tokens.get(tokens, 0)) + 1
-        stats["_last_prepare"] = None
         return original_run_fullgraph(desc)
 
     manager.run_fullgraph = run_fullgraph
@@ -394,6 +395,8 @@ def install_ranking_graph_bridge(runner: Any) -> None:
         if slot is None:
             slot = _create_slot(runner, num_tokens, candidate_capacity)
             slots[num_tokens] = slot
+        # Capture warmup replays straight from this dummy-refreshed batch.
+        stats["_last_prepare"] = "refreshed"
         return {**inputs, "ranking_batch": slot.batch}
 
     original_prepare = model_state.prepare_inputs

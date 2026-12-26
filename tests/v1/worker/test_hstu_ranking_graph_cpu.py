@@ -235,12 +235,12 @@ def test_replay_counter_accepts_only_refreshed_slots() -> None:
     run_fullgraph = Mock(return_value="graph-output")
     runner.cudagraph_manager = SimpleNamespace(run_fullgraph=run_fullgraph)
     graph.install_ranking_graph_bridge(runner)
-    first = runner.model_state.prepare_dummy_inputs(1, 8)["ranking_batch"]
-    assert isinstance(first, RankingGraphBatch)
     desc = SimpleNamespace(num_tokens=8)
-    with pytest.raises(RuntimeError, match="without a refreshed HSTU ranking slot"):
+    with pytest.raises(RuntimeError, match="without a refreshed HSTU ranking slot.*None"):
         runner.cudagraph_manager.run_fullgraph(desc)
     run_fullgraph.assert_not_called()
+    first = runner.model_state.prepare_dummy_inputs(1, 8)["ranking_batch"]
+    assert isinstance(first, RankingGraphBatch)
 
     input_batch = SimpleNamespace(
         num_reqs_after_padding=1,
@@ -258,12 +258,55 @@ def test_replay_counter_accepts_only_refreshed_slots() -> None:
     assert stats["slot_misses"] == 0
     assert stats["unrefreshed_full_replays"] == 1
 
-    replacement = SimpleNamespace(run_fullgraph=Mock(return_value="replacement"))
+    replacement_run = Mock(return_value="replacement")
+    replacement = SimpleNamespace(run_fullgraph=replacement_run)
     runner.cudagraph_manager = replacement
     graph.install_ranking_graph_bridge(runner)
     assert runner.model_state.prepare_inputs(input_batch, None)["ranking_batch"] is first
     assert replacement.run_fullgraph(desc) == "replacement"
-    replacement.run_fullgraph.assert_called_once_with(desc)
+    replacement_run.assert_called_once_with(desc)
+
+
+def test_initial_dummy_prepare_is_valid_for_repeated_warmup_replays() -> None:
+    runner = _runner()
+    run_fullgraph = Mock(return_value="warmup-output")
+    runner.cudagraph_manager = SimpleNamespace(run_fullgraph=run_fullgraph)
+    graph.install_ranking_graph_bridge(runner)
+    first = runner.model_state.prepare_dummy_inputs(1, 8)["ranking_batch"]
+    assert isinstance(first, RankingGraphBatch)
+    desc = SimpleNamespace(num_tokens=8)
+    assert runner.cudagraph_manager.run_fullgraph(desc) == "warmup-output"
+    assert runner.cudagraph_manager.run_fullgraph(desc) == "warmup-output"
+    assert run_fullgraph.call_count == 2
+    stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
+    assert stats["full_replays"] == 2
+    assert stats["full_replay_tokens"] == {"8": 2}
+    assert stats["slot_hits"] == 0
+    assert stats["slot_misses"] == 0
+    assert stats["unrefreshed_full_replays"] == 0
+
+
+def test_missing_slot_revokes_readiness_for_full_replay() -> None:
+    runner = _runner()
+    run_fullgraph = Mock(return_value="should-not-run")
+    runner.cudagraph_manager = SimpleNamespace(run_fullgraph=run_fullgraph)
+    graph.install_ranking_graph_bridge(runner)
+    runner.model_state.prepare_dummy_inputs(1, 8)
+    missing = SimpleNamespace(
+        num_reqs_after_padding=1,
+        num_tokens_after_padding=16,
+        query_start_loc_np=np.array([0, 16]),
+        input_ids=torch.arange(16),
+        positions=torch.arange(16),
+    )
+    prepared = runner.model_state.prepare_inputs(missing, None)
+    assert isinstance(prepared["ranking_batch"], RankingBatch)
+    with pytest.raises(RuntimeError, match="last prepare state: 'missing'"):
+        runner.cudagraph_manager.run_fullgraph(SimpleNamespace(num_tokens=8))
+    run_fullgraph.assert_not_called()
+    stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
+    assert stats["slot_misses"] == 1
+    assert stats["unrefreshed_full_replays"] == 1
 
 
 def test_cuda_backend_reports_cudagraph_support_only_for_singleton_full() -> None:
