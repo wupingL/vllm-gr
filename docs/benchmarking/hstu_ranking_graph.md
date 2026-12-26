@@ -81,7 +81,7 @@ Keep warmup outside the timed runs. Record at minimum:
 
 - revision, GPU/runtime versions, model path, `history_length`, `candidate_length`,
 - `prompt_tokens`, `warmup_runs`, `runs`, `enable_graph`,
-- `batch_latency_ms.p50` and `p95`, `requests_per_second`,
+- `batch_latency_ms.p50`, `p95`, and `min`, and `requests_per_second`,
 - `capture_token_sizes` and all fields of `ranking_graph_runtime`.
 
 A graph run with `full_replays == 0` is an eager measurement and must not be
@@ -94,6 +94,12 @@ example, run graph then eager in round one, eager then graph in round two, then
 graph then eager again. Report every round and a summary across rounds, not one
 lowest sample: around 6 ms, startup state and run order can move a short-history
 comparison by tens of percentage points.
+
+Use `batch_latency_ms.p50` to show the typical latency and scheduling jitter,
+and record `batch_latency_ms.min` (or `p10` when analyzing raw samples) as a
+stable-state reference. Do not use one statistic for both claims: report all
+three rounds with p50 and min, state which statistic supports each conclusion,
+and avoid presenting a single p50 round as a stable speedup.
 
 ## Focused automated checks
 
