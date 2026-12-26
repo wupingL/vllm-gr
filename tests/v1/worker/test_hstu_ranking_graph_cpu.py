@@ -186,6 +186,9 @@ def test_forward_routes_ranking_graph_batch() -> None:
 def test_graph_attention_scales_the_captured_normalization() -> None:
     impl = HSTUAttentionImpl(
         num_heads=1,
+        # CPU arithmetic fixture only: the mocked attention op bypasses the CUDA
+        # backend guard. The current fbgemm_gpu build only ships hdim128, so this
+        # is not production-kernel coverage.
         head_size=4,
         scale=1.0,
         num_kv_heads=1,

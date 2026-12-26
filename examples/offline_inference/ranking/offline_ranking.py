@@ -94,6 +94,13 @@ def parse_args() -> argparse.Namespace:
         help="Enable vLLM async scheduling (off by default)",
     )
     parser.add_argument(
+        "--enable-graph",
+        dest="enable_graph",
+        action="store_true",
+        help="Enable native graph capture for singleton CUDA HSTU ranking "
+        "(eager execution by default)",
+    )
+    parser.add_argument(
         "--warmup-runs",
         type=int,
         default=0,
@@ -537,6 +544,7 @@ def benchmark_report(
         "num_users": args.num_users,
         "seed": args.seed,
         "device": args.device,
+        "enable_graph": args.enable_graph,
         "user_ids": user_ids,
         "batch_size": args.batch_size,
         "history_length": args.history_length,
@@ -576,7 +584,7 @@ def engine_kwargs(args: argparse.Namespace, max_model_len: int) -> dict[str, Any
     kwargs: dict[str, Any] = {
         "model": str(args.model_path),
         "skip_tokenizer_init": True,
-        "enforce_eager": True,
+        "enforce_eager": not args.enable_graph,
         "async_scheduling": args.async_scheduling,
         "enable_chunked_prefill": False,
         "enable_prefix_caching": False,
@@ -630,7 +638,7 @@ def main() -> None:
     from vllm import LLM
 
     print(
-        f"device={args.device} uids={request_uids} "
+        f"device={args.device} enable_graph={args.enable_graph} uids={request_uids} "
         f"prompt_tokens={len(prompt_token_ids)} candidates={args.candidate_length} "
         f"batch_size={args.batch_size}"
     )
