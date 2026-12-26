@@ -40,11 +40,14 @@ seed, UIDs, history length, candidate length, and warmup. Compare:
 For graph mode the runtime block must report `slot_misses == 0`,
 `unrefreshed_full_replays == 0`, and `full_replays > 0` with the requested
 prompt size in `full_replay_tokens`. `unrefreshed_full_replays` guards against
-silently replaying stale inputs. The initialization dummy prepares the first
-captured slot for graph warmup; runtime replays must refresh a slot through
-real inputs, and a missing slot raises with the last preparation state instead
-of replaying stale buffers. Do not treat a captured graph or
-`cudagraph_mode=FULL` alone as proof that the benchmark used graph replay.
+silently replaying stale inputs. The initialization dummy marks the captured
+slot ready for warmup; a non-ranking warmup prepare (`last_prepare_state=absent`)
+does not invalidate it. A ranking prepare with no matching
+slot or missing required metadata is stale: it clears `slot_ready`,
+increments `slot_misses`, and causes replay to raise a guard error with the
+last preparation state instead of using stale buffers. A slot fill that fails
+raises at prepare time. Do not treat a captured graph or `cudagraph_mode=FULL` alone as proof
+that the benchmark used graph replay.
 
 The captured attention kernel divides by the fixed slot divisor `S`; before
 replay, the bridge scales the result by `S / L`, where `L` is the actual folded
@@ -85,6 +88,12 @@ A graph run with `full_replays == 0` is an eager measurement and must not be
 reported as graph performance. Report both short and long histories; a single
 long-history result can hide the launch-overhead benefit, and a single
 short-history result overstates what users see on long prompts.
+
+For each shape, repeat the eager/graph pair in at least three fresh runs. For
+example, run graph then eager in round one, eager then graph in round two, then
+graph then eager again. Report every round and a summary across rounds, not one
+lowest sample: around 6 ms, startup state and run order can move a short-history
+comparison by tens of percentage points.
 
 ## Focused automated checks
 

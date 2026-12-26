@@ -301,7 +301,8 @@ def _runtime_stats(runner: Any) -> dict[str, Any]:
             "full_replays": 0,
             "unrefreshed_full_replays": 0,
             "full_replay_tokens": {},
-            "_last_prepare": None,
+            "_last_prepare": "not_prepared",
+            "_slot_ready": False,
         }
         setattr(runner, _GRAPH_STATS_ATTR, stats)
     return stats
@@ -317,11 +318,12 @@ def _ensure_replay_counter(runner: Any) -> None:
     def run_fullgraph(desc: Any) -> Any:
         stats = _runtime_stats(runner)
         last_prepare = stats["_last_prepare"]
-        if last_prepare != "refreshed":
+        if not stats.get("_slot_ready", False):
             stats["unrefreshed_full_replays"] += 1
             raise RuntimeError(
                 "FULL CUDA graph replay requested without a refreshed HSTU ranking slot "
-                f"(last prepare state: {last_prepare!r})"
+                f"(last prepare state: {last_prepare!r}, "
+                f"slot_ready={bool(stats.get('_slot_ready', False))})"
             )
         tokens = int(desc.num_tokens)
         stats["full_replays"] += 1
@@ -350,6 +352,8 @@ def get_ranking_graph_runtime_stats(worker: Any) -> dict[str, Any]:
         "slot_misses": int(stats["slot_misses"]),
         "full_replays": int(stats["full_replays"]),
         "unrefreshed_full_replays": int(stats["unrefreshed_full_replays"]),
+        "slot_ready": bool(stats.get("_slot_ready", False)),
+        "last_prepare_state": stats.get("_last_prepare"),
         "full_replay_tokens": {
             str(tokens): int(count) for tokens, count in sorted(stats["full_replay_tokens"].items())
         },
@@ -397,6 +401,7 @@ def install_ranking_graph_bridge(runner: Any) -> None:
             slots[num_tokens] = slot
         # Capture warmup replays straight from this dummy-refreshed batch.
         stats["_last_prepare"] = "refreshed"
+        stats["_slot_ready"] = True
         return {**inputs, "ranking_batch": slot.batch}
 
     original_prepare = model_state.prepare_inputs
@@ -406,28 +411,35 @@ def install_ranking_graph_bridge(runner: Any) -> None:
         inputs = original_prepare(input_batch, req_states)
         ranking_batch = inputs.get("ranking_batch")
         if ranking_batch is None:
-            stats["_last_prepare"] = None
+            # Capture warmup may issue a non-ranking prepare after the dummy
+            # prepare; it does not invalidate the already refreshed slot.
+            stats["_last_prepare"] = "absent"
             return inputs
         if isinstance(ranking_batch, RankingGraphBatch):
             stats["_last_prepare"] = "refreshed"
+            stats["_slot_ready"] = True
             return inputs
         num_reqs = int(getattr(input_batch, "num_reqs_after_padding", 0))
         num_tokens = int(getattr(input_batch, "num_tokens_after_padding", 0))
         slot = slots.get(num_tokens) if num_reqs == 1 else None
         if slot is None:
-            stats["_last_prepare"] = "missing"
+            stats["_last_prepare"] = "stale"
+            stats["_slot_ready"] = False
             stats["slot_misses"] += 1
             return inputs
         query_start_loc = getattr(input_batch, "query_start_loc_np", None)
         if query_start_loc is None or len(query_start_loc) < 2:
-            stats["_last_prepare"] = "missing"
+            stats["_last_prepare"] = "stale"
+            stats["_slot_ready"] = False
             stats["slot_misses"] += 1
             return inputs
         if len(ranking_batch.candidate_num) != 1 or len(ranking_batch.uids) != 1:
-            stats["_last_prepare"] = "missing"
+            stats["_last_prepare"] = "stale"
+            stats["_slot_ready"] = False
             stats["slot_misses"] += 1
             return inputs
-        stats["_last_prepare"] = None
+        stats["_last_prepare"] = "stale"
+        stats["_slot_ready"] = False
         _fill_slot(
             slot,
             input_batch.input_ids,
@@ -437,6 +449,7 @@ def install_ranking_graph_bridge(runner: Any) -> None:
             (int(ranking_batch.uids[0]),),
         )
         stats["_last_prepare"] = "refreshed"
+        stats["_slot_ready"] = True
         stats["slot_hits"] += 1
         return {**inputs, "ranking_batch": slot.batch}
 

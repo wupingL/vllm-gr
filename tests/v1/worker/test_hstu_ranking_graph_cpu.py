@@ -236,7 +236,7 @@ def test_replay_counter_accepts_only_refreshed_slots() -> None:
     runner.cudagraph_manager = SimpleNamespace(run_fullgraph=run_fullgraph)
     graph.install_ranking_graph_bridge(runner)
     desc = SimpleNamespace(num_tokens=8)
-    with pytest.raises(RuntimeError, match="without a refreshed HSTU ranking slot.*None"):
+    with pytest.raises(RuntimeError, match="last prepare state: 'not_prepared'"):
         runner.cudagraph_manager.run_fullgraph(desc)
     run_fullgraph.assert_not_called()
     first = runner.model_state.prepare_dummy_inputs(1, 8)["ranking_batch"]
@@ -301,12 +301,43 @@ def test_missing_slot_revokes_readiness_for_full_replay() -> None:
     )
     prepared = runner.model_state.prepare_inputs(missing, None)
     assert isinstance(prepared["ranking_batch"], RankingBatch)
-    with pytest.raises(RuntimeError, match="last prepare state: 'missing'"):
+    with pytest.raises(RuntimeError, match="last prepare state: 'stale'") as exc:
         runner.cudagraph_manager.run_fullgraph(SimpleNamespace(num_tokens=8))
+    assert "slot_ready=False" in str(exc.value)
     run_fullgraph.assert_not_called()
     stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
     assert stats["slot_misses"] == 1
     assert stats["unrefreshed_full_replays"] == 1
+
+
+def test_absent_ranking_prepare_keeps_dummy_slot_ready() -> None:
+    class NoRankingState:
+        def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict:
+            return {}
+
+        def prepare_inputs(self, input_batch: SimpleNamespace, req_states: object) -> dict:
+            return {"positions": input_batch.positions.clone()}
+
+    runner = _runner()
+    runner.model_state = NoRankingState()
+    run_fullgraph = Mock(return_value="warmup-output")
+    runner.cudagraph_manager = SimpleNamespace(run_fullgraph=run_fullgraph)
+    graph.install_ranking_graph_bridge(runner)
+    first = runner.model_state.prepare_dummy_inputs(1, 8)["ranking_batch"]
+    assert isinstance(first, RankingGraphBatch)
+    desc = SimpleNamespace(num_tokens=8)
+    absent = runner.model_state.prepare_inputs(SimpleNamespace(positions=torch.arange(8)), None)
+    assert "ranking_batch" not in absent
+    stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
+    assert stats["last_prepare_state"] == "absent"
+    assert stats["slot_ready"] is True
+    assert runner.cudagraph_manager.run_fullgraph(desc) == "warmup-output"
+    stats = graph.get_ranking_graph_runtime_stats(SimpleNamespace(model_runner=runner))
+    assert stats["slot_hits"] == 0
+    assert stats["slot_misses"] == 0
+    assert stats["full_replays"] == 1
+    assert stats["unrefreshed_full_replays"] == 0
+    assert stats["full_replay_tokens"] == {"8": 1}
 
 
 def test_cuda_backend_reports_cudagraph_support_only_for_singleton_full() -> None:
