@@ -1,0 +1,556 @@
+diff --git a/vllm_gr/platforms/ascend/environment.py b/vllm_gr/platforms/ascend/environment.py
+index 6c014c4b955a84d9b25d522fc3e2230215ae0148..4b0d6b4946aaff1c9d5187cc9634ab46de47472c 100644
+--- a/vllm_gr/platforms/ascend/environment.py
++++ b/vllm_gr/platforms/ascend/environment.py
+@@ -52,9 +52,9 @@ def check_ascend_environment(*, require_npu_platform: bool = False) -> dict[str,
+     if require_npu_platform:
+         from vllm.platforms import current_platform
+ 
+-        from .. import ascend_platform_plugin
++        from .. import npu_platform_plugin
+ 
+-        if ascend_platform_plugin() is None:
++        if npu_platform_plugin() is None:
+             raise RuntimeError(
+                 f"Ascend environment check requires the vLLM NPU platform, got {current_platform}"
+             )
+diff --git a/vllm_gr/platforms/npu/gr_platform.py b/vllm_gr/platforms/npu/gr_platform.py
+index 459e026e0bb5ed4e1f0b4d311110d9a7bdbf6b8d..2c75f3f935efb97ca51d4de8d0f6283332db228c 100644
+--- a/vllm_gr/platforms/npu/gr_platform.py
++++ b/vllm_gr/platforms/npu/gr_platform.py
+@@ -94,6 +94,21 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
+     def check_and_update_gr_config(self, config) -> None:
+         require_v2_model_runner(config)
+         resolve_options(config)
++        self.configure_ranking_model(config)
++
++    def configure_ranking_model(self, config) -> None:
++        """Apply the dense ranking constraints this backend can serve.
++
++        The paged layout is indexed per rank, so ranking is limited to TP=1.
++        Async scheduling stays enabled; the NPU runner defers its output to
++        sample_tokens instead of disabling it here.
++        """
++        from vllm_gr.models.registry import ranking_gr_model
++
++        if not ranking_gr_model(config):
++            return
++        if config.parallel_config.tensor_parallel_size != 1:
++            raise ValueError("Dense ranking on Ascend currently requires TP=1")
+ 
+     def validate_user_kv_startup(self, config) -> None:
+         from .user_kv import validate_ascend_user_kv_startup
+diff --git a/vllm_gr/platforms/npu/input_batch.py b/vllm_gr/platforms/npu/input_batch.py
+index 266f376a07be7b1c0bbb10d711f6fd2b9b94b056..a2cfbc950acd5f751fb1d3996f1d105b4d56fef7 100644
+--- a/vllm_gr/platforms/npu/input_batch.py
++++ b/vllm_gr/platforms/npu/input_batch.py
+@@ -6,7 +6,7 @@ from __future__ import annotations
+ 
+ from array import array
+ from collections.abc import Mapping, Sequence
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, TypeAlias
+ 
+ import numpy as np
+@@ -37,6 +37,8 @@ class EagerInputBatch:
+     block_tables: tuple[tuple[int, ...], ...]
+     slot_mapping: HostVector
+     logits_indices: tuple[int, ...]
++    # Filled by the runner after the schedule is folded in.
++    ranking_batch: object = field(default=None, repr=False, compare=False)
+ 
+ 
+ def _single_group(block_ids: tuple[list[int], ...]) -> tuple[int, ...]:
+diff --git a/vllm_gr/platforms/npu/model_runner.py b/vllm_gr/platforms/npu/model_runner.py
+index b3a277aa6ef0a7e2001294c4f93ad2aa2ca96127..444153211e8e43bd75cf52cc4d16dffe6b7c1949 100644
+--- a/vllm_gr/platforms/npu/model_runner.py
++++ b/vllm_gr/platforms/npu/model_runner.py
+@@ -12,6 +12,10 @@ from typing import TYPE_CHECKING, Any
+ 
+ import numpy as np
+ import torch
++from vllm.v1.outputs import AsyncModelRunnerOutput
++
++from vllm_gr.models.registry import ranking_gr_model
++from vllm_gr.v1.worker import ranking_v2
+ 
+ from .input_batch import (
+     BULK_UPLOAD_MIN_ELEMENTS,
+@@ -37,6 +41,31 @@ if TYPE_CHECKING:
+     from .ops.candidate_topk import CandidateWorkspace
+ 
+ 
++class _AscendAsyncRankingOutput(AsyncModelRunnerOutput):  # type: ignore[misc]
++    """Fence candidate-score D2H before the native output consumer runs."""
++
++    def __init__(self, runner, output, prompt_logprobs):
++        self.model_runner_output = output
++        self.copy_event = torch.npu.Event()
++        stream = torch.npu.current_stream()
++        self.prompt_logprobs = {
++            req_id: values.to_cpu_nonblocking() for req_id, values in prompt_logprobs.items()
++        }
++        for values in prompt_logprobs.values():
++            values.logprob_token_ids.record_stream(stream)
++            values.logprobs.record_stream(stream)
++            values.selected_token_ranks.record_stream(stream)
++        self.copy_event.record(stream)
++
++    def get_kv_connector_output(self):
++        return self.model_runner_output.kv_connector_output
++
++    def get_output(self):
++        self.copy_event.synchronize()
++        self.model_runner_output.prompt_logprobs_dict = self.prompt_logprobs
++        return self.model_runner_output
++
++
+ _NUMPY_INT_DTYPES = {torch.int32: np.int32, torch.int64: np.int64}
+ 
+ 
+@@ -76,6 +105,12 @@ class AscendModelRunner:
+         self._gr_ready = False
+         self._gr_attention_layers: tuple[Any, ...] = ()
+         self._gr_pending_stage_sample: bool | Exception = False
++        self._gr_last_input_batch: Any = None
++        self._ranking_model = ranking_gr_model(vllm_config)
++        self._ranking_async = self._ranking_model and bool(
++            getattr(vllm_config.scheduler_config, "async_scheduling", False)
++        )
++        self._ranking_pending_output: Any = None
+ 
+     @property
+     def model_config(self) -> ModelConfig:
+@@ -83,12 +118,17 @@ class AscendModelRunner:
+ 
+     def _validate_model(self) -> None:
+         config = self.vllm_config.model_config
+-        if (
+-            config.hf_config.model_type not in ("qwen3", "qwen3_moe")
+-            or config.quantization is not None
+-        ):
++        self._qwen_model = config.hf_config.model_type in ("qwen3", "qwen3_moe")
++        ranking_model = config.hf_config.model_type == "hstu"
++        if ranking_model != self._ranking_model:
++            raise NotImplementedError(
++                "Ranking model detection disagrees with the registry: "
++                f"{ranking_model} != {self._ranking_model}"
++            )
++        if not (self._qwen_model or self._ranking_model) or config.quantization is not None:
+             raise NotImplementedError(
+-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
++                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE"
++                " models, plus dense HSTU ranking"
+             )
+         if config.dtype not in (torch.float16, torch.bfloat16):
+             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
+@@ -328,13 +368,18 @@ class AscendModelRunner:
+         cache = self.kv_cache
+         if cache is None:
+             raise RuntimeError("Ascend KV cache has not been initialized")
+-        return prepare_input_batch(
++        states, batch = prepare_input_batch(
+             self.requests,
+             scheduler_output,
+             decode_token_ids,
+             block_size=cache.block_size,
+             num_blocks=cache.num_blocks,
+         )
++        if self._ranking_model:
++            facts = ranking_v2.prepare_ranking_batch_v2(self, batch)
++            batch = replace(batch, ranking_batch=facts)
++            self._gr_last_input_batch = batch
++        return states, batch
+ 
+     def execute_model(self, scheduler_output, intermediate_tensors=None):
+         if not self._weights_valid:
+@@ -342,6 +387,8 @@ class AscendModelRunner:
+         from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+ 
+         if self.beam_execution is None:
++            if self._ranking_model:
++                return self._execute_ranking(scheduler_output)
+             raise NotImplementedError("Ascend GR does not implement ordinary LLM sampling")
+         from vllm_gr.v1.worker.runner import require_gr_runner
+ 
+@@ -367,6 +414,41 @@ class AscendModelRunner:
+         self.beam_execution.cancel_finished(scheduler_output.finished_req_ids)
+         return ModelRunnerOutput(req_ids=[])
+ 
++    def _execute_ranking(self, scheduler_output):
++        """Score one dense ranking frame.
++
++        Ranking schedules ordinary tokens but publishes one score per
++        candidate instead of sampled ids, so the frame is executed here and
++        turned into the scheduler ranking output straight away.
++        """
++        from vllm.v1.outputs import ModelRunnerOutput
++
++        ranking_v2.record_ranking_requests_v2(self, scheduler_output)
++        ranking_v2.forget_ranking_requests_v2(
++            self, getattr(scheduler_output, "finished_req_ids", ())
++        )
++        result = self.execute_step(
++            scheduler_output,
++            decode_token_ids={},
++        )
++        if not result.req_ids or result.logits is None:
++            return ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
++
++        output = ranking_v2.maybe_return_ranking_output_v2(
++            self,
++            result.logits,
++            self._gr_last_input_batch,
++            async_output_factory=_AscendAsyncRankingOutput,
++        )
++        if output is None:
++            output = ModelRunnerOutput(req_ids=list(result.req_ids), sampled_token_ids=[])
++        if not self._ranking_async:
++            return output
++        # Async scheduling splits the step: execute_model returns nothing the
++        # scheduler can use yet and sample_tokens hands it the finished frame.
++        self._ranking_pending_output = output
++        return None
++
+     def execute_gr_stage(self, scheduler_output, *_args, **_kwargs):
+         assert self.beam_execution is not None
+         return self.beam_execution.execute(scheduler_output)
+@@ -387,6 +469,14 @@ class AscendModelRunner:
+         return self.beam_execution.sample()
+ 
+     def sample_tokens(self, grammar_output=None):
++        if self._ranking_async:
++            output = self._ranking_pending_output
++            if output is None:
++                raise RuntimeError("No pending HSTU ranking frame")
++            self._ranking_pending_output = None
++            if isinstance(output, AsyncModelRunnerOutput):
++                return output.get_output()
++            return output
+         pending = self._gr_pending_stage_sample
+         if pending is False:
+             raise RuntimeError("No pending GR sampling stage")
+@@ -445,7 +535,14 @@ class AscendModelRunner:
+         return self._causal_mask
+ 
+     def _forward_hidden(
+-        self, input_ids, position_ids, metadata, *, piecewise=None, use_compiled=False
++        self,
++        input_ids,
++        position_ids,
++        metadata,
++        *,
++        piecewise=None,
++        use_compiled=False,
++        ranking_batch=None,
+     ):
+         from vllm.config import CUDAGraphMode, set_current_vllm_config
+         from vllm.forward_context import set_forward_context
+@@ -478,12 +575,19 @@ class AscendModelRunner:
+                 slot_mapping=slot_mapping,
+             ),
+         ):
+-            return self.get_model()(
+-                input_ids=input_ids,
+-                positions=position_ids,
+-                intermediate_tensors=None,
+-                inputs_embeds=None,
+-            )
++            model_inputs = {
++                "input_ids": input_ids,
++                "positions": position_ids,
++                "intermediate_tensors": None,
++                "inputs_embeds": None,
++            }
++            # HSTU ranking requires the key even when there are no candidate
++            # facts (memory profiling runs a dummy forward and the model
++            # returns zeros); models that do not rank ignore it via **kwargs.
++            if self._ranking_model:
++                model_inputs["ranking_batch"] = ranking_batch
++            model = self.get_model()
++            return model(**model_inputs)
+ 
+     def _upload_ints(self, values: HostVector, dtype: torch.dtype) -> torch.Tensor:
+         np_dtype = _NUMPY_INT_DTYPES.get(dtype)
+@@ -507,6 +611,7 @@ class AscendModelRunner:
+         logits_projection=None,
+         user_kv_prefill_tokens=None,
+         require_full_decode=False,
++        ranking_batch=None,
+     ) -> torch.Tensor:
+         from vllm.config import set_current_vllm_config
+ 
+@@ -553,13 +658,22 @@ class AscendModelRunner:
+                     raise UserKVGraphReplayRejected(
+                         "user_kv requires a live xllm Beam Decode FULL graph"
+                     )
+-                hidden = self._forward_hidden(input_ids, position_ids, metadata)
+-            selected = hidden if indices is None else hidden.index_select(0, indices)
+-            logits = (
+-                self.get_model().compute_logits(selected)
+-                if logits_projection is None
+-                else logits_projection(selected)
+-            )
++                hidden = self._forward_hidden(
++                    input_ids, position_ids, metadata, ranking_batch=ranking_batch
++                )
++            if ranking_batch is not None:
++                # Ranking scores every scheduled token position and the
++                # schedule keeps the candidates at the tail of each
++                # request, so the per-token scores are already the output.
++                # Reducing them to the sampler rows would drop candidates.
++                logits = hidden
++            else:
++                selected = hidden if indices is None else hidden.index_select(0, indices)
++                logits = (
++                    self.get_model().compute_logits(selected)
++                    if logits_projection is None
++                    else logits_projection(selected)
++                )
+         if logits is None:
+             raise RuntimeError("Single-rank Ascend model did not produce logits")
+         return logits
+@@ -642,6 +756,7 @@ class AscendModelRunner:
+             metadata,
+             logits_projection=logits_projection,
+             user_kv_prefill_tokens=user_kv_prefill_tokens,
++            ranking_batch=getattr(batch, "ranking_batch", None),
+         )
+         self.requests = states
+         return EagerStepOutput(req_ids, logits)
+diff --git a/vllm_gr/v1/attention/backends/ascend/hstu_attn.py b/vllm_gr/v1/attention/backends/ascend/hstu_attn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7a855d19c3a5251361f828d4599aa440344250d
+--- /dev/null
++++ b/vllm_gr/v1/attention/backends/ascend/hstu_attn.py
+@@ -0,0 +1,229 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++"""Ascend HSTU backend using ops_rec and a self-contained metadata builder."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++from typing import Any
++
++import torch
++from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
++
++from vllm_gr.v1.attention.backends.hstu_attn import (
++    HSTUAttentionBackend,
++    HSTUAttentionImpl,
++    HSTUAttentionMetadata,
++    HSTUAttentionMetadataBuilderMixin,
++)
++
++HSTU_ATTN_OP = "vllm_gr::hstu_attn_forward"
++
++
++@dataclass
++class HSTURankingAttentionMetadata:
++    """Minimal metadata the HSTU ranking path reads."""
++
++    query_start_loc: Any = None
++    additional_metadata: dict[str, Any] = field(default_factory=dict)
++
++
++def _probe_unavailable_reason() -> str | None:
++    try:
++        import torch_npu  # noqa: F401
++    except ImportError:
++        return "torch-npu is not installed"
++    except OSError as error:
++        return f"torch-npu is unavailable: {error}"
++    try:
++        # Importing ops_rec registers hstu_forward_v2 and the vendor attention
++        # kernels in torch.ops.ops_rec.
++        import ops_rec  # noqa: F401
++    except (ImportError, OSError) as error:
++        return f"ops_rec is unavailable: {error}"
++    try:
++        getattr(torch.ops.ops_rec, "hstu_forward_v2")
++    except Exception:
++        return "torch.ops.ops_rec.hstu_forward_v2 is unavailable"
++    return None
++
++
++# Resolved once: the kernels are registered at import and never withdrawn, so
++# re-probing every forward would only add an import and a getattr to the path.
++_UNAVAILABLE_REASON = _probe_unavailable_reason()
++
++
++def _hstu_forward_v2(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    *,
++    seq_offset: torch.Tensor,
++    num_targets: torch.Tensor,
++    max_seq_len: int,
++    scale: float,
++    alpha: float,
++) -> torch.Tensor:
++    reason = _UNAVAILABLE_REASON
++    if reason is not None:
++        raise RuntimeError(f"Ascend HSTU attention is unavailable: {reason}")
++    seq_offset_q = seq_offset.to(torch.int32)
++    return torch.ops.ops_rec.hstu_forward_v2(
++        q=query.contiguous(),
++        k=key.contiguous(),
++        v=value.contiguous(),
++        max_seqlen_q=max_seq_len,
++        max_seqlen_k=max_seq_len,
++        seq_offset_q=seq_offset_q,
++        seq_offset_k=seq_offset_q,
++        rab=None,
++        num_context=None,
++        num_target=num_targets,
++        scale=scale,
++        target_group_size=1,
++        alpha=alpha,
++        window_size_left=-1,
++        window_size_right=0,
++        metadata=None,
++        sparse_info=None,
++        deterministic=True,
++        bitmap_format=0,
++    )
++
++
++if not hasattr(torch.ops.vllm_gr, "hstu_attn_forward"):
++
++    @torch.library.custom_op(HSTU_ATTN_OP, mutates_args=())
++    def _hstu_attn_forward_op(
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        cu_seqlens_q: torch.Tensor,
++        cu_seqlens_k: torch.Tensor,
++        max_seqlen_q: int,
++        max_seqlen_k: int,
++        alpha: float,
++        num_contexts: torch.Tensor | None,
++        num_targets: torch.Tensor | None,
++    ) -> torch.Tensor:
++        """HSTU attention as a traced black box.
++
++        The kernel is a pybind call into ops_rec. Without this wrapper the
++        compiler sees an opaque Python call and falls back to eager as soon as
++        the token axis is dynamic.
++        """
++        del cu_seqlens_k, max_seqlen_k, num_contexts
++        return _hstu_forward_v2(
++            query,
++            key,
++            value,
++            seq_offset=cu_seqlens_q,
++            num_targets=num_targets,
++            max_seq_len=max_seqlen_q,
++            scale=1.0 / max_seqlen_q,
++            alpha=alpha,
++        ).view(-1, query.shape[1], query.shape[2])
++
++    @_hstu_attn_forward_op.register_fake
++    def _hstu_attn_forward_fake(
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        cu_seqlens_q: torch.Tensor,
++        cu_seqlens_k: torch.Tensor,
++        max_seqlen_q: int,
++        max_seqlen_k: int,
++        alpha: float,
++        num_contexts: torch.Tensor | None,
++        num_targets: torch.Tensor | None,
++    ) -> torch.Tensor:
++        del key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k
++        del alpha, num_contexts, num_targets
++        # Attention preserves the query layout: (total_q, num_heads, head_dim).
++        # Declaring the shape here keeps the compiler from deriving the token
++        # count through the varlen branch.
++        return torch.empty_like(query)
++
++else:
++    _hstu_attn_forward_op = torch.ops.vllm_gr.hstu_attn_forward
++
++
++class AscendHSTUAttentionMetadataBuilder(
++    HSTUAttentionMetadataBuilderMixin, AttentionMetadataBuilder
++):
++    """Builds the metadata container the HSTU path attaches its state to.
++
++    The HSTU model builds and attaches its own attention metadata during the
++    forward pass, so this builder only has to hand back an object exposing
++    query_start_loc and additional_metadata.
++    """
++
++    _cudagraph_support = AttentionCGSupport.NEVER
++
++    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
++        del common_prefix_len, fast_build
++        return HSTURankingAttentionMetadata(query_start_loc=common_attn_metadata.query_start_loc)
++
++
++class AscendHSTUAttentionImpl(HSTUAttentionImpl):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        if self.num_heads < 2 or self.num_heads > 8 or self.num_heads % 2:
++            raise ValueError("Ascend HSTU requires an even local head count in [2, 8]")
++
++    def _forward_hstu_attention(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        state: HSTUAttentionMetadata,
++    ) -> torch.Tensor:
++        if state.max_num_targets > 512:
++            raise ValueError("Ascend HSTU requires candidate_num <= 512")
++        return _hstu_attn_forward_op(
++            query,
++            key,
++            value,
++            state.cu_seqlens_q,
++            state.cu_seqlens_q,
++            state.max_seq_len,
++            state.max_seq_len,
++            self.scale,
++            None,
++            state.num_targets,
++        )
++
++
++class AscendHSTUAttentionBackend(HSTUAttentionBackend):
++    @staticmethod
++    def get_name() -> str:
++        return "CUSTOM"
++
++    @staticmethod
++    def get_impl_cls():
++        return AscendHSTUAttentionImpl
++
++    @staticmethod
++    def get_builder_cls():
++        return AscendHSTUAttentionMetadataBuilder
++
++    @classmethod
++    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None) -> list[int]:
++        del kv_cache_spec
++        return [128]
++
++    @classmethod
++    def get_preferred_block_size(cls, default_block_size: int) -> int:
++        del default_block_size
++        return 128
++
++    @staticmethod
++    def get_kv_cache_shape(
++        num_blocks: int,
++        block_size: int,
++        num_kv_heads: int,
++        head_size: int,
++        cache_dtype_str: str = "",
++    ) -> tuple[int, ...]:
++        del cache_dtype_str
++        return (2, num_blocks, block_size, num_kv_heads, head_size)
