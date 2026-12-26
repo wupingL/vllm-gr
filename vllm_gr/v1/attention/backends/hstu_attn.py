@@ -183,6 +183,11 @@ class HSTUAttentionBackend(AttentionBackend):
         del kv_cache_spec
         return [MultipleOf(16)]
 
+    @classmethod
+    def supports_kv_connector(cls) -> bool:
+        # Dense HSTU attention reads raw q/k/v and never populates the KV cache.
+        return False
+
 
 class HSTUAttentionImpl(AttentionImpl):
     """Shared HSTU validation and output lifecycle."""
@@ -207,6 +212,12 @@ class HSTUAttentionImpl(AttentionImpl):
         **kwargs,
     ) -> None:
         del kwargs
+        from vllm.config import get_current_vllm_config_or_none
+
+        vllm_config = get_current_vllm_config_or_none()
+        kv_transfer_config = vllm_config.kv_transfer_config if vllm_config is not None else None
+        if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
+            raise ValueError("HSTU attention does not support active KV transfer")
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError("HSTU attention is decoder-only")
         if sliding_window is not None or alibi_slopes is not None:
@@ -251,7 +262,8 @@ class HSTUAttentionImpl(AttentionImpl):
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("HSTU attention does not support fused output quantization")
         if attn_metadata is None:
-            raise RuntimeError("HSTU attention requires attention metadata")
+            # vLLM profiling dummy runs execute without attention metadata.
+            return output.fill_(0)
         state = get_hstu_attention_metadata(attn_metadata)
         if state is None:
             state = find_hstu_attention_metadata(attn_metadata)
