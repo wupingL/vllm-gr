@@ -203,10 +203,10 @@ index 0000000..fb80b01
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000..6308e8a
+index 0000000..4aa0ac5
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,871 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -260,19 +260,42 @@ index 0000000..6308e8a
 +_HSTU_BUILT_HEAD_SIZES = _declared_hstu_built_head_sizes()
 +
 +
-+def _probed_hstu_head_sizes(dtype: torch.dtype) -> frozenset[int] | None:
-+    """Probe the installed wheel when no build capability was declared."""
++def _hstu_build_skip_reason(head_size: int, built_head_sizes: frozenset[int] | None) -> str | None:
++    """Return a skip reason when the available build set excludes the size."""
++    if built_head_sizes is None or head_size in built_head_sizes:
++        return None
++    return (
++        f"head_size={head_size} is not compiled into this HSTU build "
++        f"(available: {sorted(built_head_sizes)})"
++    )
++
++
++def _probed_hstu_head_sizes(
++    dtype: torch.dtype, capability: tuple[int, int]
++) -> frozenset[int] | None:
++    """Probe only architecture-supported sizes when no build was declared.
++
++    Return None unless at least one candidate passes.  An all-failed probe is
++    not evidence that every size is missing: let the normalization test run
++    and report the numerical failure instead of turning the whole wheel into
++    skips.
++    """
 +    if not torch.cuda.is_available():
++        return None
++    candidates = cuda._supported_head_sizes(capability)
++    if not candidates:
 +        return None
 +    device = torch.device("cuda", torch.cuda.current_device())
 +    available: set[int] = set()
-+    for head_size in _HSTU_HEAD_SIZES:
++    for head_size in candidates:
 +        try:
-+            cuda._verify_hstu_head_size(device, dtype, head_size)
-+        except (RuntimeError, ValueError):
++            cuda._verify_hstu_head_size(device, dtype, head_size, capability=capability)
++        except RuntimeError as exc:
++            if "its numerical probe failed" not in str(exc):
++                raise
 +            continue
 +        available.add(head_size)
-+    return frozenset(available)
++    return frozenset(available) if available else None
 +
 +
 +def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -933,25 +956,77 @@ index 0000000..6308e8a
 +        monkeypatch.setenv("HSTU_DISABLE_HDIM32", "TRUE")
 +        assert _declared_hstu_built_head_sizes() == frozenset({64, 128, 256})
 +
-+    def test_probed_hstu_head_sizes(self, monkeypatch: pytest.MonkeyPatch) -> None:
++    def test_built_head_size_skip_requires_declaration(self) -> None:
++        assert _hstu_build_skip_reason(32, None) is None
++        assert _hstu_build_skip_reason(128, frozenset({128})) is None
++        assert _hstu_build_skip_reason(32, frozenset({128})) == (
++            "head_size=32 is not compiled into this HSTU build (available: [128])"
++        )
++
++    def test_probed_hstu_head_sizes_uses_capability(self, monkeypatch: pytest.MonkeyPatch) -> None:
 +        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 +        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-+        seen: list[tuple[torch.device, torch.dtype, int]] = []
++        seen: list[int] = []
 +
-+        def verify(device: torch.device, dtype: torch.dtype, head_size: int) -> None:
-+            seen.append((device, dtype, head_size))
-+            if head_size == 32:
-+                raise RuntimeError("not compiled")
++        def verify(
++            device: torch.device,
++            dtype: torch.dtype,
++            head_size: int,
++            capability: tuple[int, int] | None = None,
++        ) -> None:
++            seen.append(head_size)
++            assert device == torch.device("cuda", 0)
++            assert capability == (10, 0)
 +            if head_size == 64:
-+                raise ValueError("probe rejected")
++                raise RuntimeError(
++                    "Installed HSTU extension does not support head_size=64: its numerical probe failed"
++                )
 +
 +        monkeypatch.setattr(cuda, "_verify_hstu_head_size", verify)
-+        assert _probed_hstu_head_sizes(torch.float16) == frozenset({128, 256})
-+        assert [head_size for _, _, head_size in seen] == [32, 64, 128, 256]
-+        assert all(device == torch.device("cuda", 0) for device, _, _ in seen)
++        assert _probed_hstu_head_sizes(torch.float16, (10, 0)) == frozenset({128, 256})
++        assert seen == [64, 128, 256]
 +
-+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-+        assert _probed_hstu_head_sizes(torch.float16) is None
++    def test_probed_hstu_head_sizes_accepts_single_compiled_size(
++        self, monkeypatch: pytest.MonkeyPatch
++    ) -> None:
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++        seen: list[int] = []
++
++        def verify(*args: Any, **kwargs: Any) -> None:
++            head_size = kwargs.get("head_size", args[2])
++            seen.append(head_size)
++            if head_size != 128:
++                raise RuntimeError("its numerical probe failed")
++
++        monkeypatch.setattr(cuda, "_verify_hstu_head_size", verify)
++        assert _probed_hstu_head_sizes(torch.float16, (8, 0)) == frozenset({128})
++        assert seen == [32, 64, 128, 256]
++
++    def test_probed_hstu_head_sizes_does_not_mask_all_failures(
++        self, monkeypatch: pytest.MonkeyPatch
++    ) -> None:
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++
++        def verify(*args: Any, **kwargs: Any) -> None:
++            raise RuntimeError("its numerical probe failed")
++
++        monkeypatch.setattr(cuda, "_verify_hstu_head_size", verify)
++        assert _probed_hstu_head_sizes(torch.float16, (8, 0)) is None
++
++    def test_probed_hstu_head_sizes_propagates_runtime_errors(
++        self, monkeypatch: pytest.MonkeyPatch
++    ) -> None:
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++
++        def verify(*args: Any, **kwargs: Any) -> None:
++            raise RuntimeError("CUDA out of memory")
++
++        monkeypatch.setattr(cuda, "_verify_hstu_head_size", verify)
++        with pytest.raises(RuntimeError, match="out of memory"):
++            _probed_hstu_head_sizes(torch.float16, (8, 0))
 +
 +
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
@@ -972,14 +1047,17 @@ index 0000000..6308e8a
 +        is not None
 +    ):
 +        pytest.skip(f"head_size={head_size} is not supported on this CUDA capability")
++    # Without a build declaration, probe only architecture-supported sizes.
++    # The probe declines to exclude anything when all candidates fail, so a
++    # numerical regression cannot hide behind a skip.
 +    built_head_sizes = _HSTU_BUILT_HEAD_SIZES
 +    if built_head_sizes is None:
-+        built_head_sizes = _probed_hstu_head_sizes(dtype)
-+    if built_head_sizes is not None and head_size not in built_head_sizes:
-+        pytest.skip(
-+            f"head_size={head_size} is not compiled into this HSTU build "
-+            f"(available: {sorted(built_head_sizes)})"
++        built_head_sizes = _probed_hstu_head_sizes(
++            dtype, (compute_capability.major, compute_capability.minor)
 +        )
++    skip_reason = _hstu_build_skip_reason(head_size, built_head_sizes)
++    if skip_reason is not None:
++        pytest.skip(skip_reason)
 +    impl = _impl(head_size=head_size)
 +    q = torch.full((20, 2, head_size), 0.5, dtype=dtype, device="cuda")
 +    k = q.clone()
