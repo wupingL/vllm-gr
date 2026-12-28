@@ -26,10 +26,10 @@ index 8d12af4..eb5eb6c 100644
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
 new file mode 100644
-index 0000000..73e27b0
+index 0000000..08abcf9
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,342 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -160,12 +160,14 @@ index 0000000..73e27b0
 +    allowed = index[:, None] >= index[None, :]
 +    allowed = allowed & (index[None, :] < rows - 1)
 +    allowed.fill_diagonal_(True)
-+    scores = torch.einsum("thd,shd->hts", q.float(), q.float())
-+    reference = torch.einsum(
-+        "hts,shd->thd",
-+        torch.nn.functional.silu(scores) * allowed[None] / state.scaling_seqlen,
-+        q.float(),
-+    )
++    # Keep the reference in FP32 when the caller is inside an autocast context.
++    with torch.autocast(device_type=device.type, enabled=False):
++        scores = torch.einsum("thd,shd->hts", q.float(), q.float())
++        reference = torch.einsum(
++            "hts,shd->thd",
++            torch.nn.functional.silu(scores) * allowed[None] / state.scaling_seqlen,
++            q.float(),
++        )
 +    if not bool(torch.isfinite(out).all()) or not torch.allclose(
 +        out.float(), reference, rtol=2e-2, atol=2e-2
 +    ):
@@ -247,7 +249,11 @@ index 0000000..73e27b0
 +class CudaHSTUAttentionImpl(HSTUAttentionImpl):
 +    def __init__(self, *args, **kwargs) -> None:
 +        super().__init__(*args, **kwargs)
-+        _validate_head_size(_cuda_capability(), self.head_size)
++        # A torch.device context changes the default device without switching
++        # the current CUDA device, so validate against the former.
++        default_device = torch.get_default_device()
++        capability = _cuda_capability(default_device if default_device.type == "cuda" else None)
++        _validate_head_size(capability, self.head_size)
 +        if self.num_heads != self.num_kv_heads:
 +            raise ValueError(
 +                "CUDA HSTU requires equal query and KV head counts, "

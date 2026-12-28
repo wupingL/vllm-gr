@@ -203,10 +203,10 @@ index 0000000..fb80b01
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000..a1321ce
+index 0000000..252f87e
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,710 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -214,7 +214,6 @@ index 0000000..a1321ce
 +from collections.abc import Iterator
 +from contextlib import contextmanager
 +from dataclasses import replace
-+from os import environ
 +from types import SimpleNamespace
 +from typing import Any, cast
 +from unittest.mock import Mock
@@ -235,36 +234,6 @@ index 0000000..a1321ce
 +pytestmark = pytest.mark.cpu_test
 +
 +_ProbeCache = set[tuple[int | None, torch.dtype, int]]
-+
-+_HSTU_HEAD_SIZES = (32, 64, 128, 256)
-+
-+
-+def _declared_hstu_built_head_sizes() -> frozenset[int] | None:
-+    """Read the build's declared compiled head-size specializations.
-+
-+    FBGEMM has no runtime query for which HDIM specializations were built.
-+    The build or CI can pass HSTU_BUILT_HEAD_SIZES, or leave FBGEMM's
-+    HSTU_DISABLE_HDIM* build flags set. None means no non-empty capability was
-+    declared; the normalization test skips with a configuration message rather
-+    than assuming the build includes every architecture-supported size.
-+    """
-+    declared = environ.get("HSTU_BUILT_HEAD_SIZES")
-+    if declared is not None:
-+        parsed = frozenset(int(size) for size in declared.split(",") if size.strip())
-+        if parsed:
-+            return parsed
-+    if any(f"HSTU_DISABLE_HDIM{size}" in environ for size in _HSTU_HEAD_SIZES):
-+        # FBGEMM's setup.py compares exactly against "TRUE".
-+        enabled = frozenset(
-+            size
-+            for size in _HSTU_HEAD_SIZES
-+            if environ.get(f"HSTU_DISABLE_HDIM{size}", "FALSE") != "TRUE"
-+        )
-+        return enabled or None
-+    return None
-+
-+
-+_HSTU_BUILT_HEAD_SIZES = _declared_hstu_built_head_sizes()
 +
 +
 +def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -319,14 +288,6 @@ index 0000000..a1321ce
 +        cache: _ProbeCache = set()
 +        monkeypatch.setattr(cuda, "_VERIFIED_HSTU_HEAD_SIZES", cache)
 +        return cache
-+
-+    @pytest.fixture  # type: ignore[misc]
-+    def probe_kernel(self, load_hstu: Mock) -> Mock:
-+        kernel: Mock = load_hstu.return_value
-+        kernel.side_effect = lambda **kwargs: _probe_reference(
-+            kwargs["q"], kwargs["scaling_seqlen"]
-+        )
-+        return kernel
 +
 +    @pytest.mark.parametrize(  # type: ignore[misc]
 +        "major,minor,sizes",
@@ -396,6 +357,48 @@ index 0000000..a1321ce
 +            attn_type=AttentionType.DECODER,
 +        )
 +        assert invalid_reasons == expected
++
++    @pytest.mark.parametrize(  # type: ignore[misc]
++        ("current_capability", "target_capability", "supported"),
++        [
++            ((10, 0), (9, 0), True),
++            ((9, 0), (10, 0), False),
++        ],
++    )
++    def test_explicit_construction_uses_default_device(
++        self,
++        capability: Mock,
++        current_capability: tuple[int, int],
++        target_capability: tuple[int, int],
++        supported: bool,
++    ) -> None:
++        def get_capability(device: torch.device | None = None) -> tuple[int, int]:
++            if device is None:
++                return current_capability
++            assert device.type == "cuda" and device.index == 1
++            return target_capability
++
++        capability.side_effect = get_capability
++        invalid_reasons = cuda.CudaHSTUAttentionBackend.validate_configuration(
++            head_size=32,
++            dtype=torch.float16,
++            kv_cache_dtype="auto",
++            block_size=32,
++            use_mla=False,
++            has_sink=False,
++            use_sparse=False,
++            use_mm_prefix=False,
++            use_per_head_quant_scales=False,
++            device_capability=DeviceCapability(*target_capability),
++            attn_type=AttentionType.DECODER,
++        )
++        assert (invalid_reasons == []) is supported
++        with torch.device("cuda:1"):
++            if supported:
++                assert _impl(32).head_size == 32
++            else:
++                with pytest.raises(ValueError, match="head_size"):
++                    _impl(32)
 +
 +    def test_cpu_only_construction(
 +        self, monkeypatch: pytest.MonkeyPatch, capability: Mock, load_hstu: Mock
@@ -583,29 +586,21 @@ index 0000000..a1321ce
 +            impl.forward(torch.nn.Identity(), query, key, value, torch.empty(0), metadata, output)
 +        load_hstu.assert_not_called()
 +
-+    @pytest.mark.parametrize(  # type: ignore[misc]
-+        ("lengths", "targets", "expected_bounds"),
-+        [([9, 9], [1, 7], (10, 16)), ([11, 11], [1, 10], (12, 21))],
-+    )
 +    def test_sm100_normalization_uses_execution_device(
 +        self,
 +        capability: Mock,
 +        load_hstu: Mock,
 +        skip_head_size_probe: None,
 +        monkeypatch: pytest.MonkeyPatch,
-+        lengths: list[int],
-+        targets: list[int],
-+        expected_bounds: tuple[int, int],
 +    ) -> None:
-+        expected_max_seq_len, expected_scaling_seqlen = expected_bounds
-+        state, metadata = make_attached_metadata(lengths, targets, device=torch.device("cpu"))
-+        assert state.max_seq_len == expected_max_seq_len
-+        assert state.scaling_seqlen == expected_scaling_seqlen
 +        capability.return_value = (9, 0)
 +        monkeypatch.setattr(cuda, "_cuda_capability", lambda device=None: capability.return_value)
 +        impl = _impl(64)
 +        capability.return_value = (10, 0)
-+        q = torch.zeros(state.packed_tokens, 2, 64, dtype=torch.float16)
++        q = torch.zeros(20, 2, 64, dtype=torch.float16)
++        metadata = _metadata([1, 7], q.device)
++        state = get_hstu_attention_metadata(metadata)
++        assert state is not None
 +        output = torch.empty_like(q)
 +        kernel = load_hstu.return_value
 +        kernel.return_value = torch.ones_like(q)
@@ -614,9 +609,8 @@ index 0000000..a1321ce
 +        )
 +        torch.testing.assert_close(output, kernel.return_value)
 +        kernel.assert_called_once()
-+        assert kernel.call_args.kwargs["max_seqlen_q"] == expected_scaling_seqlen
-+        assert kernel.call_args.kwargs["max_seqlen_k"] == expected_scaling_seqlen
-+        assert kernel.call_args.kwargs["scaling_seqlen"] == expected_scaling_seqlen
++        assert kernel.call_args.kwargs["max_seqlen_q"] == state.scaling_seqlen
++        assert kernel.call_args.kwargs["max_seqlen_k"] == state.scaling_seqlen
 +
 +        capability.return_value = (10, 0)
 +        impl = _impl(64)
@@ -628,7 +622,33 @@ index 0000000..a1321ce
 +        )
 +        torch.testing.assert_close(output, kernel.return_value)
 +        kernel.assert_called_once()
-+        assert kernel.call_args.kwargs["max_seqlen_q"] == expected_max_seq_len
++        assert kernel.call_args.kwargs["max_seqlen_q"] == state.max_seq_len
++
++    def test_sm100_normalization_for_mixed_candidate_counts(
++        self,
++        capability: Mock,
++        load_hstu: Mock,
++        skip_head_size_probe: None,
++        monkeypatch: pytest.MonkeyPatch,
++    ) -> None:
++        state, metadata = make_attached_metadata([11, 11], [1, 10], device=torch.device("cpu"))
++        monkeypatch.setattr(cuda, "_cuda_capability", lambda device=None: capability.return_value)
++        assert state.max_seq_len == 12
++        assert state.scaling_seqlen == 21
++        capability.return_value = (10, 0)
++        impl = _impl(64)
++        q = torch.zeros(state.packed_tokens, 2, 64, dtype=torch.float16)
++        output = torch.empty_like(q)
++        kernel = load_hstu.return_value
++        kernel.return_value = torch.ones_like(q)
++        assert (
++            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
++        )
++        torch.testing.assert_close(output, kernel.return_value)
++        kernel.assert_called_once()
++        assert kernel.call_args.kwargs["max_seqlen_q"] == state.scaling_seqlen
++        assert kernel.call_args.kwargs["max_seqlen_k"] == state.scaling_seqlen
++        assert kernel.call_args.kwargs["scaling_seqlen"] == 21
 +
 +    def test_forward_uses_query_device_capability(
 +        self,
@@ -761,17 +781,36 @@ index 0000000..a1321ce
 +    @pytest.mark.parametrize("head_size", [32, 64, 128, 256])  # type: ignore[misc]
 +    def test_head_size_probe_accepts_nonzero_reference(
 +        self,
-+        probe_kernel: Mock,
++        load_hstu: Mock,
 +        probe_cache: _ProbeCache,
 +        dtype: torch.dtype,
 +        head_size: int,
 +    ) -> None:
-+        kernel = probe_kernel
++        kernel = load_hstu.return_value
++        kernel.side_effect = lambda **kwargs: _probe_reference(
++            kwargs["q"], kwargs["scaling_seqlen"]
++        )
 +        cuda._verify_hstu_head_size(torch.device("cpu"), dtype, head_size)
 +
 +        assert (None, dtype, head_size) in probe_cache
 +        kernel.assert_called_once()
 +        assert bool(kernel.call_args.kwargs["q"].abs().max())
++
++    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
++    def test_head_size_probe_stays_fp32_under_autocast(
++        self,
++        load_hstu: Mock,
++        probe_cache: _ProbeCache,
++        dtype: torch.dtype,
++    ) -> None:
++        expected = _probe_reference(torch.ones(5, 2, 128, dtype=dtype), 5)
++        kernel = load_hstu.return_value
++        kernel.return_value = expected
++        with torch.autocast(device_type="cpu", dtype=dtype):
++            cuda._verify_hstu_head_size(torch.device("cpu"), dtype, 128)
++
++        assert (None, dtype, 128) in probe_cache
++        kernel.assert_called_once()
 +
 +    def test_cuda_capability_returns_none_for_cpu_device(self, capability: Mock) -> None:
 +        capability.return_value = (8, 0)
@@ -781,7 +820,7 @@ index 0000000..a1321ce
 +        capability.assert_called_once_with(None)
 +
 +    def test_head_size_probe_treats_cpu_device_as_unknown_capability(
-+        self, capability: Mock, probe_kernel: Mock, probe_cache: _ProbeCache
++        self, capability: Mock, load_hstu: Mock, probe_cache: _ProbeCache
 +    ) -> None:
 +        def get_capability(device: torch.device | None = None) -> tuple[int, int]:
 +            if device is not None and device.type != "cuda":
@@ -789,7 +828,10 @@ index 0000000..a1321ce
 +            return (8, 0)
 +
 +        capability.side_effect = get_capability
-+        kernel = probe_kernel
++        kernel = load_hstu.return_value
++        kernel.side_effect = lambda **kwargs: _probe_reference(
++            kwargs["q"], kwargs["scaling_seqlen"]
++        )
 +        cuda._verify_hstu_head_size(torch.device("cpu"), torch.float16, 128)
 +
 +        assert (None, torch.float16, 128) in probe_cache
@@ -826,8 +868,11 @@ index 0000000..a1321ce
 +            == probe_kwargs["scaling_seqlen"]
 +        )
 +
-+    def test_head_size_probe_is_cached(self, probe_kernel: Mock, probe_cache: _ProbeCache) -> None:
-+        kernel = probe_kernel
++    def test_head_size_probe_is_cached(self, load_hstu: Mock, probe_cache: _ProbeCache) -> None:
++        kernel = load_hstu.return_value
++        kernel.side_effect = lambda **kwargs: _probe_reference(
++            kwargs["q"], kwargs["scaling_seqlen"]
++        )
 +        device = torch.device("cpu")
 +        cuda._verify_hstu_head_size(device, torch.float16, 128)
 +        cuda._verify_hstu_head_size(device, torch.float16, 128)
@@ -852,18 +897,6 @@ index 0000000..a1321ce
 +        is not None
 +    ):
 +        pytest.skip(f"head_size={head_size} is not supported on this CUDA capability")
-+    built_head_sizes = _HSTU_BUILT_HEAD_SIZES
-+    if built_head_sizes is None:
-+        pytest.skip(
-+            "HSTU build capability is undeclared; set HSTU_BUILT_HEAD_SIZES to the "
-+            "compiled head sizes (or pass the build's HSTU_DISABLE_HDIM* flags)"
-+        )
-+    assert built_head_sizes is not None
-+    if head_size not in built_head_sizes:
-+        pytest.skip(
-+            f"head_size={head_size} is not in the HSTU build capability declaration "
-+            "(HSTU_BUILT_HEAD_SIZES or HSTU_DISABLE_HDIM* build flags)"
-+        )
 +    impl = _impl(head_size=head_size)
 +    q = torch.full((20, 2, head_size), 0.5, dtype=dtype, device="cuda")
 +    k = q.clone()
