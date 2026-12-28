@@ -50,6 +50,8 @@ from vllm_gr.v1.attention.backends.hstu_attn import (
 
 logger = init_logger(__name__)
 
+_ASCEND_MAX_RANKING_CANDIDATES = 512
+
 
 class _ProfileHSTUAttentionMetadata:
     """Placeholder metadata for profiling runs where attention is skipped."""
@@ -105,6 +107,7 @@ class RankingFeatures:
     target_counts: torch.Tensor
     token_index: torch.Tensor
     candidate_index: torch.Tensor
+    has_user_ids: bool = True
 
 
 def _folded_lengths(qsl: list[int], candidate_num: list[int]) -> list[int]:
@@ -115,6 +118,42 @@ def _folded_lengths(qsl: list[int], candidate_num: list[int]) -> list[int]:
             raise ValueError("HSTU history must be [item, action] pairs")
         lengths.append(history_tokens // 2 + count)
     return lengths
+
+
+def _max_profile_targets(raw_tokens: int, candidate_limit: int | None) -> int:
+    """Return the largest legal candidate count for one raw request length."""
+    if candidate_limit is None or raw_tokens <= candidate_limit:
+        return raw_tokens
+    targets = candidate_limit
+    if (raw_tokens - targets) % 2:
+        targets -= 1
+    return targets
+
+
+def _fill_profile_lengths(
+    raw_lengths: list[int],
+    *,
+    start: int,
+    remaining: int,
+    candidate_ceiling: int,
+    max_request_tokens: int,
+) -> None:
+    """Spend the profile token budget on the rows allowed to grow."""
+    # Raw tokens up to the candidate ceiling add both a folded token and a
+    # candidate. Past that ceiling only pairs of history tokens add one folded
+    # token; an odd tail would drop a candidate without adding folded work.
+    for index in range(start, len(raw_lengths)):
+        if remaining <= 0:
+            return
+        add = min(remaining, candidate_ceiling - raw_lengths[index])
+        if add > 0:
+            raw_lengths[index] += add
+            remaining -= add
+    for index in range(start, len(raw_lengths)):
+        pairs = min(remaining // 2, (max_request_tokens - raw_lengths[index]) // 2)
+        if pairs > 0:
+            raw_lengths[index] += 2 * pairs
+            remaining -= 2 * pairs
 
 
 def preprocess_ranking_batch(
@@ -130,8 +169,10 @@ def preprocess_ranking_batch(
 ) -> RankingFeatures:
     """Lay one ranking batch out as padded feature tensors.
 
-    Callers must keep item ids inside the item table and user ids inside the
-    user table; out-of-range ids are not wrapped here.
+    Callers must keep item ids inside the item table; out-of-range item ids
+    are not wrapped here. Supplied user ids must contain one in-range id per
+    request. When user ids are missing, index 0 is queried safely and the
+    feature encoder zeroes that lookup so the user feature is absent.
     """
 
     context_len = config.contextual_seq_len
@@ -149,7 +190,18 @@ def preprocess_ranking_batch(
     timestamps = input_ids.new_zeros((batch_size, model_width), dtype=torch.long)
     timestamps[:, :context_len] = context_timestamps.to(device=device)
     category_vocab = config.embedding_config("category").vocab_size
-    batch_user_ids: list[int] = []
+    user_vocab_size = config.embedding_config("user").vocab_size
+    has_user_ids = user_ids is not None
+    if user_ids is None:
+        batch_user_ids = [0] * batch_size
+    else:
+        if len(user_ids) != batch_size:
+            raise ValueError(f"HSTU received {len(user_ids)} user ids for {batch_size} requests")
+        batch_user_ids = []
+        for user_id in user_ids:
+            if type(user_id) is not int or not 0 <= user_id < user_vocab_size:
+                raise ValueError(f"HSTU user id {user_id!r} is outside [0, {user_vocab_size})")
+            batch_user_ids.append(user_id)
     token_index: list[int] = []
     candidate_index: list[int] = []
     packed_start = 0
@@ -160,11 +212,6 @@ def preprocess_ranking_batch(
         history_items = history[0::2]
         history_actions = history[1::2]
         candidates = input_ids[end - count : end]
-        if user_ids is None:
-            user_id = int(history_items[0]) if history_items.numel() else 0
-        else:
-            user_id = int(user_ids[index])
-        batch_user_ids.append(user_id)
 
         length = lengths[index]
         history_count = history_items.numel()
@@ -210,6 +257,7 @@ def preprocess_ranking_batch(
         target_counts=torch.tensor(candidate_num, dtype=torch.int32, device=device),
         token_index=torch.tensor(token_index, dtype=torch.long, device=device),
         candidate_index=torch.tensor(candidate_index, dtype=torch.long, device=device),
+        has_user_ids=has_user_ids,
     )
 
 
@@ -357,11 +405,14 @@ class HSTUFeatureEncoder(torch.nn.Module):
 
     def forward(self, features: RankingFeatures) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the packed token sequence and its packed timestamps."""
+        user_embeddings = self._embedding_collection.embed_users(features.user_ids)
+        if not features.has_user_ids:
+            user_embeddings = torch.zeros_like(user_embeddings)
         hidden_states = self._input_preprocessor(
             self._embedding_collection.embed_items(features.item_ids),
             self._embedding_collection.embed_categories(features.category_ids),
             features.actions,
-            self._embedding_collection.embed_users(features.user_ids),
+            user_embeddings,
             features.lengths,
             features.target_counts,
         )
@@ -530,41 +581,117 @@ class HSTUForCausalLM(torch.nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        """Run a worst-case padded ranking batch while vLLM profiles memory."""
+        """Run the worst-case padded ranking batches while vLLM profiles memory."""
         num_tokens = input_ids.shape[0]
         if num_tokens == 0:
             return input_ids.new_zeros((0, 1), dtype=self.model_config.dtype)
-        qsl, num_targets = self._profile_ranking_geometry(num_tokens)
-        profile_input_ids = input_ids.new_zeros(qsl[-1])
-        profile_positions = positions.new_zeros(qsl[-1])
+        result = None
         with override_forward_context(
             create_forward_context(_ProfileHSTUAttentionMetadata(), self.vllm_config)
         ):
-            return self._run_ranking(
-                profile_input_ids,
-                profile_positions,
-                qsl,
-                num_targets,
-                (0,) * len(num_targets),
-                output_tokens=num_tokens,
-            )
+            for qsl, num_targets in self._profile_ranking_geometries(num_tokens):
+                profile_input_ids = input_ids.new_zeros(qsl[-1])
+                profile_positions = positions.new_zeros(qsl[-1])
+                result = self._run_ranking(
+                    profile_input_ids,
+                    profile_positions,
+                    qsl,
+                    num_targets,
+                    (0,) * len(num_targets),
+                    output_tokens=num_tokens,
+                )
+        assert result is not None
+        return result
 
-    def _profile_ranking_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
-        scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
-        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
-        num_reqs = max(1, min(int(max_num_seqs), num_tokens))
-        long_tokens = num_tokens - (num_reqs - 1)
+    def _profile_ranking_geometries(self, num_tokens: int) -> list[tuple[list[int], list[int]]]:
+        """Return the padding- and packed-token-heavy worst-case layouts."""
+        geometries = [self._profile_ranking_geometry(num_tokens)]
+        batch_geometry = self._profile_batch_geometry(num_tokens)
+        if batch_geometry != geometries[0]:
+            geometries.append(batch_geometry)
+        return geometries
+
+    def _profile_candidate_limit(self) -> int | None:
+        """Return the per-request candidate ceiling enforced by the backend."""
+        # Ascend HSTU attention rejects candidate_num above 512, so the profile
+        # must stay inside that guard or profiling itself is rejected.
+        if current_platform.device_type == "npu":
+            return _ASCEND_MAX_RANKING_CANDIDATES
+        return None
+
+    def _profile_max_request_tokens(self, num_tokens: int) -> int:
         max_model_len = getattr(self.model_config, "max_model_len", None)
         if max_model_len:
-            long_tokens = min(long_tokens, int(max_model_len))
-        if long_tokens % 2 == 0:
-            long_tokens -= 1
-        long_tokens = max(long_tokens, 1)
-        raw_lengths = [long_tokens, *([1] * (num_reqs - 1))]
+            return max(1, min(int(max_model_len), num_tokens))
+        return num_tokens
+
+    @staticmethod
+    def _profile_layout(
+        raw_lengths: list[int], candidate_limit: int | None
+    ) -> tuple[list[int], list[int]]:
         qsl = [0]
         for raw_length in raw_lengths:
             qsl.append(qsl[-1] + raw_length)
-        return qsl, [1] * num_reqs
+        num_targets = [
+            _max_profile_targets(raw_length, candidate_limit) for raw_length in raw_lengths
+        ]
+        return qsl, num_targets
+
+    def _profile_ranking_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
+        """Build a legal layout that maximizes padded activation work."""
+        scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
+        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
+        max_num_seqs = max(1, min(int(max_num_seqs), num_tokens))
+        max_request_tokens = self._profile_max_request_tokens(num_tokens)
+        candidate_limit = self._profile_candidate_limit()
+        context_len = int(getattr(self.config, "contextual_seq_len", 0) or 0)
+        best_num_reqs = 1
+        best_score = -1
+        for num_reqs in range(1, max_num_seqs + 1):
+            long_tokens = min(max_request_tokens, num_tokens - num_reqs + 1)
+            folded_width = (long_tokens + _max_profile_targets(long_tokens, candidate_limit)) // 2
+            score = num_reqs * (folded_width + context_len)
+            if score >= best_score:
+                best_score = score
+                best_num_reqs = num_reqs
+
+        raw_lengths = [1] * best_num_reqs
+        raw_lengths[0] = min(max_request_tokens, num_tokens - best_num_reqs + 1)
+        remaining = num_tokens - sum(raw_lengths)
+        other_limit = min(max_request_tokens, raw_lengths[0])
+        candidate_ceiling = (
+            other_limit if candidate_limit is None else min(other_limit, candidate_limit)
+        )
+        _fill_profile_lengths(
+            raw_lengths,
+            start=1,
+            remaining=remaining,
+            candidate_ceiling=candidate_ceiling,
+            max_request_tokens=other_limit,
+        )
+        return self._profile_layout(raw_lengths, candidate_limit)
+
+    def _profile_batch_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
+        """Build a legal layout that maximizes packed tokens and candidates."""
+        scheduler_config = getattr(self.vllm_config, "scheduler_config", None)
+        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
+        num_reqs = max(1, min(int(max_num_seqs), num_tokens))
+        max_request_tokens = self._profile_max_request_tokens(num_tokens)
+        candidate_limit = self._profile_candidate_limit()
+        candidate_ceiling = (
+            max_request_tokens
+            if candidate_limit is None
+            else min(max_request_tokens, candidate_limit)
+        )
+        raw_lengths = [1] * num_reqs
+        _fill_profile_lengths(
+            raw_lengths,
+            start=0,
+            remaining=num_tokens - num_reqs,
+            candidate_ceiling=candidate_ceiling,
+            max_request_tokens=max_request_tokens,
+        )
+        return self._profile_layout(raw_lengths, candidate_limit)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
         return hidden_states
