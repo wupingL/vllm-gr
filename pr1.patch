@@ -1,5 +1,5 @@
 diff --git a/vllm_gr/v1/attention/backends/__init__.py b/vllm_gr/v1/attention/backends/__init__.py
-index 8d12af4d36ae3c748f20991202d2121077e38ecc..eb5eb6c24375e0d4f8e498669101688a1d694153 100644
+index 8d12af4..eb5eb6c 100644
 --- a/vllm_gr/v1/attention/backends/__init__.py
 +++ b/vllm_gr/v1/attention/backends/__init__.py
 @@ -9,9 +9,11 @@ from typing import TYPE_CHECKING, Any
@@ -26,10 +26,10 @@ index 8d12af4d36ae3c748f20991202d2121077e38ecc..eb5eb6c24375e0d4f8e498669101688a
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053baa669f0d
+index 0000000..3f6f87f
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,332 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -38,6 +38,7 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +from __future__ import annotations
 +
 +import torch
++from vllm.config.cache import CacheDType
 +from vllm.platforms.interface import DeviceCapability
 +from vllm.v1.attention.backend import AttentionCGSupport
 +from vllm.v1.attention.backends.flash_attn import (
@@ -98,6 +99,13 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +        raise ValueError(f"CUDA HSTU requires head_size in {supported_head_sizes}, got {head_size}")
 +
 +
++def _hstu_max_seqlen(capability: tuple[int, int] | None, state: HSTUAttentionMetadata) -> int:
++    """Return the sequence-length bound that also selects SM100's divisor."""
++    if capability is not None and capability[0] == _SM100_MAJOR:
++        return state.scaling_seqlen
++    return state.max_seq_len
++
++
 +def _get_hstu_attn():
 +    from hstu import hstu_attn_varlen_func
 +
@@ -107,7 +115,12 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +_VERIFIED_HSTU_HEAD_SIZES: set[tuple[int | None, torch.dtype, int]] = set()
 +
 +
-+def _verify_hstu_head_size(device: torch.device, dtype: torch.dtype, head_size: int) -> None:
++def _verify_hstu_head_size(
++    device: torch.device,
++    dtype: torch.dtype,
++    head_size: int,
++    capability: tuple[int, int] | None = None,
++) -> None:
 +    """Probe the installed HSTU build for this dtype and head size.
 +
 +    FBGEMM selects its head-size specialization at build time. A build that
@@ -119,17 +132,20 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +    if key in _VERIFIED_HSTU_HEAD_SIZES:
 +        return
 +
++    if capability is None:
++        capability = _cuda_capability(device)
 +    state = build_hstu_attention_metadata([4], [1], context_len=1, device=device)
 +    rows = state.packed_tokens
 +    q = torch.ones((rows, 2, head_size), dtype=dtype, device=device)
++    max_seqlen = _hstu_max_seqlen(capability, state)
 +    out = hstu_attn_forward(
 +        q,
 +        q,
 +        q,
 +        state.cu_seqlens_q,
 +        state.cu_seqlens_q,
-+        state.max_seq_len,
-+        state.max_seq_len,
++        max_seqlen,
++        max_seqlen,
 +        state.scaling_seqlen,
 +        1.0,
 +        None,
@@ -248,29 +264,24 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +        with context:
 +            capability = _cuda_capability(device)
 +            _validate_head_size(capability, self.head_size)
-+            _verify_hstu_head_size(device, query.dtype, self.head_size)
-+            result = hstu_attn_forward(
++            _verify_hstu_head_size(device, query.dtype, self.head_size, capability=capability)
++            # FBGEMM's SM100 kernel divides by max_seqlen_q before casting the
++            # accumulator to the output dtype. Supply scaling_seqlen as the
++            # upper bound so the divisor is applied before a low-precision cast.
++            max_seqlen = _hstu_max_seqlen(capability, state)
++            return hstu_attn_forward(
 +                query,
 +                key,
 +                value,
 +                state.cu_seqlens_q,
 +                state.cu_seqlens_q,
-+                state.max_seq_len,
-+                state.max_seq_len,
++                max_seqlen,
++                max_seqlen,
 +                state.scaling_seqlen,
 +                self.scale,
 +                None,
 +                state.num_targets,
 +            )
-+            if (
-+                capability is not None
-+                and capability[0] == _SM100_MAJOR
-+                and state.scaling_seqlen != state.max_seq_len
-+            ):
-+                # FBGEMM's SM100 kernel ignores scaling_seqlen and divides by
-+                # max_seqlen_q. Re-apply the divisor expected by the other paths.
-+                result = result * (state.max_seq_len / state.scaling_seqlen)
-+            return result
 +
 +
 +class CudaHSTUAttentionBackend(HSTUAttentionBackend):
@@ -282,7 +293,34 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +
 +    @classmethod
 +    def supports_head_size(cls, head_size: int) -> bool:
-+        return head_size in _supported_head_sizes(_cuda_capability())
++        return head_size in _CUDA_HSTU_SUPPORTED_HEAD_SIZES
++
++    @classmethod
++    def supports_combination(
++        cls,
++        head_size: int,
++        dtype: torch.dtype,
++        kv_cache_dtype: CacheDType | None,
++        block_size: int | None,
++        use_mla: bool,
++        has_sink: bool,
++        use_sparse: bool,
++        use_mm_prefix: bool,
++        device_capability: DeviceCapability | None,
++    ) -> str | None:
++        del dtype, kv_cache_dtype, block_size, use_mla, has_sink, use_sparse, use_mm_prefix
++        if (
++            device_capability is not None
++            and cls.supports_compute_capability(device_capability)
++            and cls.supports_head_size(head_size)
++            and head_size
++            not in _supported_head_sizes((device_capability.major, device_capability.minor))
++        ):
++            return (
++                f"head_size {head_size} is not supported on "
++                f"compute capability {device_capability.major}.{device_capability.minor}"
++            )
++        return None
 +
 +    @staticmethod
 +    def get_name() -> str:
@@ -326,7 +364,7 @@ index 0000000000000000000000000000000000000000..4d19c1d751f3f63ccb2f2595f512053b
 +        return (2, num_blocks, block_size, num_kv_heads, head_size)
 diff --git a/vllm_gr/v1/attention/backends/hstu_attn.py b/vllm_gr/v1/attention/backends/hstu_attn.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..fa17f4eff1d97bdf52722dd61f4368386d914e1f
+index 0000000..fa17f4e
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/hstu_attn.py
 @@ -0,0 +1,287 @@
