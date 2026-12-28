@@ -203,10 +203,10 @@ index 0000000..fb80b01
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000..252f87e
+index 0000000..6308e8a
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,793 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -214,6 +214,7 @@ index 0000000..252f87e
 +from collections.abc import Iterator
 +from contextlib import contextmanager
 +from dataclasses import replace
++from os import environ
 +from types import SimpleNamespace
 +from typing import Any, cast
 +from unittest.mock import Mock
@@ -234,6 +235,44 @@ index 0000000..252f87e
 +pytestmark = pytest.mark.cpu_test
 +
 +_ProbeCache = set[tuple[int | None, torch.dtype, int]]
++
++_HSTU_HEAD_SIZES = (32, 64, 128, 256)
++
++
++def _declared_hstu_built_head_sizes() -> frozenset[int] | None:
++    """Read the head-size specializations declared by the installed HSTU build."""
++    declared = environ.get("HSTU_BUILT_HEAD_SIZES")
++    if declared is not None:
++        parsed = frozenset(int(size) for size in declared.split(",") if size.strip())
++        if parsed:
++            return parsed
++    if any(f"HSTU_DISABLE_HDIM{size}" in environ for size in _HSTU_HEAD_SIZES):
++        # FBGEMM setup.py compares exactly against "TRUE".
++        enabled = frozenset(
++            size
++            for size in _HSTU_HEAD_SIZES
++            if environ.get(f"HSTU_DISABLE_HDIM{size}", "FALSE") != "TRUE"
++        )
++        return enabled or None
++    return None
++
++
++_HSTU_BUILT_HEAD_SIZES = _declared_hstu_built_head_sizes()
++
++
++def _probed_hstu_head_sizes(dtype: torch.dtype) -> frozenset[int] | None:
++    """Probe the installed wheel when no build capability was declared."""
++    if not torch.cuda.is_available():
++        return None
++    device = torch.device("cuda", torch.cuda.current_device())
++    available: set[int] = set()
++    for head_size in _HSTU_HEAD_SIZES:
++        try:
++            cuda._verify_hstu_head_size(device, dtype, head_size)
++        except (RuntimeError, ValueError):
++            continue
++        available.add(head_size)
++    return frozenset(available)
 +
 +
 +def _impl(head_size: int = 64, num_heads: int = 2) -> cuda.CudaHSTUAttentionImpl:
@@ -878,6 +917,42 @@ index 0000000..252f87e
 +        cuda._verify_hstu_head_size(device, torch.float16, 128)
 +        kernel.assert_called_once()
 +
++    def test_declared_hstu_built_head_sizes(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        for size in _HSTU_HEAD_SIZES:
++            monkeypatch.delenv(f"HSTU_DISABLE_HDIM{size}", raising=False)
++        monkeypatch.delenv("HSTU_BUILT_HEAD_SIZES", raising=False)
++        assert _declared_hstu_built_head_sizes() is None
++
++        monkeypatch.setenv("HSTU_BUILT_HEAD_SIZES", "128, 256")
++        assert _declared_hstu_built_head_sizes() == frozenset({128, 256})
++        monkeypatch.setenv("HSTU_DISABLE_HDIM128", "TRUE")
++        assert _declared_hstu_built_head_sizes() == frozenset({128, 256})
++
++        monkeypatch.delenv("HSTU_DISABLE_HDIM128", raising=False)
++        monkeypatch.setenv("HSTU_BUILT_HEAD_SIZES", "")
++        monkeypatch.setenv("HSTU_DISABLE_HDIM32", "TRUE")
++        assert _declared_hstu_built_head_sizes() == frozenset({64, 128, 256})
++
++    def test_probed_hstu_head_sizes(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++        seen: list[tuple[torch.device, torch.dtype, int]] = []
++
++        def verify(device: torch.device, dtype: torch.dtype, head_size: int) -> None:
++            seen.append((device, dtype, head_size))
++            if head_size == 32:
++                raise RuntimeError("not compiled")
++            if head_size == 64:
++                raise ValueError("probe rejected")
++
++        monkeypatch.setattr(cuda, "_verify_hstu_head_size", verify)
++        assert _probed_hstu_head_sizes(torch.float16) == frozenset({128, 256})
++        assert [head_size for _, _, head_size in seen] == [32, 64, 128, 256]
++        assert all(device == torch.device("cuda", 0) for device, _, _ in seen)
++
++        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
++        assert _probed_hstu_head_sizes(torch.float16) is None
++
 +
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 +@pytest.mark.l2  # type: ignore[misc]
@@ -897,6 +972,14 @@ index 0000000..252f87e
 +        is not None
 +    ):
 +        pytest.skip(f"head_size={head_size} is not supported on this CUDA capability")
++    built_head_sizes = _HSTU_BUILT_HEAD_SIZES
++    if built_head_sizes is None:
++        built_head_sizes = _probed_hstu_head_sizes(dtype)
++    if built_head_sizes is not None and head_size not in built_head_sizes:
++        pytest.skip(
++            f"head_size={head_size} is not compiled into this HSTU build "
++            f"(available: {sorted(built_head_sizes)})"
++        )
 +    impl = _impl(head_size=head_size)
 +    q = torch.full((20, 2, head_size), 0.5, dtype=dtype, device="cuda")
 +    k = q.clone()
