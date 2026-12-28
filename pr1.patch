@@ -26,10 +26,10 @@ index 8d12af4..eb5eb6c 100644
      raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 diff --git a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
 new file mode 100644
-index 0000000..3f6f87f
+index 0000000..73e27b0
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,336 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -66,6 +66,10 @@ index 0000000..3f6f87f
 +
 +def _cuda_capability(device: torch.device | None = None) -> tuple[int, int] | None:
 +    if not torch.cuda.is_available():
++        return None
++    if device is not None and device.type != "cuda":
++        # A CPU probe has no CUDA capability; keep it unknown rather than
++        # passing the device to torch.cuda.get_device_capability().
 +        return None
 +    major, minor = torch.cuda.get_device_capability(device)
 +    return int(major), int(minor)
@@ -364,10 +368,10 @@ index 0000000..3f6f87f
 +        return (2, num_blocks, block_size, num_kv_heads, head_size)
 diff --git a/vllm_gr/v1/attention/backends/hstu_attn.py b/vllm_gr/v1/attention/backends/hstu_attn.py
 new file mode 100644
-index 0000000..fa17f4e
+index 0000000..c77db69
 --- /dev/null
 +++ b/vllm_gr/v1/attention/backends/hstu_attn.py
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,299 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -642,6 +646,18 @@ index 0000000..fa17f4e
 +                f"HSTU packed q/k/v rows {packed_rows} must all equal metadata "
 +                f"packed_tokens {state.packed_tokens}"
 +            )
++        if query.device != key.device or query.device != value.device:
++            raise ValueError(
++                "HSTU attention query, key, and value must be on the same device; "
++                f"got {query.device}, {key.device}, {value.device}"
++            )
++        for name in ("query_start_loc", "cu_seqlens_q", "num_targets"):
++            tensor = getattr(state, name)
++            if tensor.device != query.device:
++                raise ValueError(
++                    f"HSTU attention metadata {name} must be on the query device "
++                    f"{query.device}, got {tensor.device}"
++                )
 +
 +        result = self._forward_hstu_attention(query, key, value, state)
 +        output[: result.shape[0]].copy_(result.view_as(output[: result.shape[0]]))
