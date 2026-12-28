@@ -175,6 +175,8 @@ def preprocess_ranking_batch(
     feature encoder zeroes that lookup so the user feature is absent.
     """
 
+    if not candidate_num or any(type(count) is not int or count <= 0 for count in candidate_num):
+        raise ValueError("HSTU candidate_num must contain positive integers")
     context_len = config.contextual_seq_len
     batch_size = len(candidate_num)
     lengths = _folded_lengths(qsl, candidate_num)
@@ -507,19 +509,32 @@ class HSTUForCausalLM(torch.nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self._embedding_collection.embed_input_ids(input_ids)
 
+    @staticmethod
+    def _is_profiling_forward_context(forward_context: Any) -> bool:
+        """Return whether a vLLM dummy run has no real request to score."""
+        if getattr(forward_context, "attn_metadata", None) is None:
+            return True
+        is_padding = getattr(forward_context, "is_padding", None)
+        return is_padding is not None and bool(is_padding.all())
+
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         **kwargs: Any,
     ) -> torch.Tensor:
+        forward_context = get_forward_context()
         ranking_batch: Any = kwargs.get("ranking_batch")
         if ranking_batch is None:
+            if not self._is_profiling_forward_context(forward_context):
+                raise ValueError(
+                    "HSTU ranking requires ranking_batch outside profiling and dummy runs"
+                )
             return self._profile_ranking_forward(input_ids, positions)
 
         num_targets = list(ranking_batch.candidate_num)
         qsl = get_query_start_loc(
-            get_forward_context().attn_metadata,
+            forward_context.attn_metadata,
             len(num_targets),
         ).tolist()
         return self._run_ranking(
