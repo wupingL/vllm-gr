@@ -1,5 +1,134 @@
+diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
+index 3941000..4ddd723 100644
+--- a/docs/design/patch_inventory.yaml
++++ b/docs/design/patch_inventory.yaml
+@@ -8,7 +8,7 @@ pre_upgrade_baseline:
+ current_runtime:
+   cuda:
+     vllm: 0.36.0rc0
+-  # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
++  # ROCm reuses the CUDA Worker without installing the CUDA plugin's global ranking hooks.
+   rocm:
+     vllm: 0.36.0rc0
+   npu:
+@@ -79,7 +79,9 @@ patches:
+   owner: vllm_gr/engine/arg_utils.py
+   installer: vllm_gr.engine.arg_utils.patch_create_engine_config
+   activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
+-    Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
++    Dense ranking rejects Beam-only admission and enabled User KV before disabling
++    the packaged Beam profile and selecting the matching synchronous or asynchronous
++    ranking scheduler. Beam finalization publishes the selected platform's limits. Remote admission reads that snapshot;
+     local admission before publication asks the selected platform and never infers capabilities from device names.
+     For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
+   validator_or_test:
+@@ -143,7 +145,7 @@ patches:
+     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
+   activation: the shared EngineCore plan detects incomplete request
+     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
+-    When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
++    When plugin loading occurs inside the first native constructor, KV initialization selects the Beam or ranking scheduler
+     before the native scheduler lookup. Native EngineCore owns executor cleanup on initialization failure.
+     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
+     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
+@@ -299,6 +301,28 @@ patches:
+   risk: high
+   contract: ascend-jit-before-backend-init
+   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
++- id: GR-PATCH-027
++  scope: backend
++  backend_id: cuda
++  owner: vllm_gr/v1/worker/cuda/v2/ranking.py
++  shared_helpers: vllm_gr/v1/worker/ranking_v2.py, vllm_gr/v1/worker/ranking_common.py
++  installer: vllm_gr.platforms.cuda.platform.CudaGRPlatform.install_ranking_attention_hooks
++  activation: The general plugin and the EngineCore child patch plan each check the CUDA
++    environment before installing idempotent wrappers.
++    Only dense ranking models use the request registry, model input bridge and score output
++    or bypass the native sampler during memory profiling.
++  validator_or_test:
++  - tests/platforms/test_runtime_wiring.py::test_environment_failure_prevents_runtime_patch_installation
++  - tests/platforms/test_runtime_wiring.py::test_plugin_routes_validation_and_patches_through_selected_integration
++  process_roles:
++  - main
++  - engine_core
++  - worker
++  target: vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model, add_requests,
++    sample_tokens and _dummy_sampler_run, and the ranking model state's prepare_inputs
++  risk: high
++  contract: cuda-v2-dense-ranking
++  removal_condition: vLLM supports per-model request inputs and score-only output with sampler-free profiling.
+ retired_patches:
+ - id: GR-PATCH-003
+   historical_target: vllm.logprobs.FlatLogprobs.append_fast
+diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
+index 84f741c..9c2b97b 100644
+--- a/docs/design/runtime_patch_inventory.md
++++ b/docs/design/runtime_patch_inventory.md
+@@ -37,9 +37,9 @@ hook. Its installer can run later, for example when a Worker initializes its
+ device or when native configuration becomes available. The patch modules
+ verify native bindings so repeated initialization can reuse existing wrappers.
+ 
+-The ROCm platform owns no hooks of its own. It selects the CUDA Worker, so the
+-CUDA-owned hooks also run on ROCm, and the machine inventory records its runtime
+-pin under `rocm` in `current_runtime`.
++The ROCm platform owns no hooks of its own. It selects the CUDA Worker but
++does not install the CUDA plugin's global ranking hooks. The machine inventory
++records its runtime pin under `rocm` in `current_runtime`.
+ 
+ ## Maintaining a patch
+ 
+@@ -130,6 +130,11 @@ GR serve and `GRLLM` pass a validated snapshot through native
+ `EngineArgs.additional_config`. The `create_engine_config` hook finalizes
+ platform settings, selects the native `worker_cls` unless explicitly specified,
+ and publishes compact Beam admission limits before Worker startup.
++For dense HSTU ranking, it rejects Beam-only admission and enabled User KV
++before disabling the packaged Beam profile and omitting Beam limits.
++EngineArgs disables chunked prefill and prefix caching. Direct EngineCore
++callers must disable both. Scheduler selection checks that the token budget
++covers `max_model_len` and preserves the native scheduling mode.
+ 
+ ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
+ 
+@@ -177,7 +182,7 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
+ 
+ A direct EngineCore can first load GR inside the native constructor. The
+ new constructor wrapper only handles subsequent calls. In that first call,
+-`EngineCore._initialize_kv_caches` selects the Beam scheduler before native
++`EngineCore._initialize_kv_caches` selects the Beam or ranking scheduler before native
+ scheduler lookup. The wrapper skips selection if the constructor already
+ performed it. If selection fails during KV initialization, native EngineCore
+ shuts down the executor and propagates the original error.
+@@ -334,6 +339,28 @@ hook once vLLM offers an equivalent backend option before initialization.
+ 
+ Risk: `high`; process roles: `worker`
+ 
++### GR-PATCH-027 - CUDA V2 dense ranking
++
++Scope: `backend`; backend ID: `cuda`
++
++Owner: `vllm_gr/v1/worker/cuda/v2/ranking.py`
++
++Installer: `vllm_gr.platforms.cuda.platform.CudaGRPlatform.install_ranking_attention_hooks`
++
++The general plugin and the EngineCore child patch plan each check CUDA
++compatibility before installing the ranking hooks. Repeated installation
++reuses the wrappers on four native `GPUModelRunner` methods.
++For HSTU, `add_requests` records
++ranking parameters and `execute_model` removes finished requests and wraps
++the model state's `prepare_inputs` to supply the ranking batch. `sample_tokens`
++returns candidate scores through prompt logprobs. Memory profiling calls
++`_dummy_sampler_run` directly, so that hook skips vocabulary sampling while
++retaining the model forward pass. Other models keep native behavior.
++Remove these hooks when vLLM supports per-model request inputs and score-only
++output with sampler-free profiling.
++
++Risk: `high`; process roles: `main`, `engine_core`, `worker`
++
+ ## Retired patches
+ 
+ Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.
 diff --git a/vllm_gr/config/scheduler.py b/vllm_gr/config/scheduler.py
-index 603447e6f31e9ea87ecffb1edec9ecf5b9c61777..25fee1560f02a1aaa17d09b02d9eb229df242440 100644
+index 603447e..9cd57b9 100644
 --- a/vllm_gr/config/scheduler.py
 +++ b/vllm_gr/config/scheduler.py
 @@ -1,6 +1,6 @@
@@ -10,7 +139,7 @@ index 603447e6f31e9ea87ecffb1edec9ecf5b9c61777..25fee1560f02a1aaa17d09b02d9eb229
  
  from __future__ import annotations
  
-@@ -14,12 +14,18 @@ if TYPE_CHECKING:
+@@ -14,11 +14,24 @@ if TYPE_CHECKING:
      from vllm.config import VllmConfig
  
  GR_ASYNC_SCHEDULER = "vllm_gr.v1.core.sched.gr_scheduler.GRAsyncScheduler"
@@ -22,15 +151,21 @@ index 603447e6f31e9ea87ecffb1edec9ecf5b9c61777..25fee1560f02a1aaa17d09b02d9eb229
 -    """Preserve native defaults outside Beam and reject unsupported Beam policies."""
 +    """Select the Beam or dense-ranking scheduler for this engine; keep native otherwise."""
      gr = GRConfig.from_vllm_config(config)
++    if _is_ranking_model(config):
++        validate_ranking_gr_config(gr)
++        _validate_ranking_prefill(config)
++        _select_ranking_scheduler(config)
++        # Direct EngineCore callers can bypass EngineArgs. Keep worker startup
++        # and readiness checks on the same path as the ranking scheduler.
++        if gr.beam_max_width is not None or gr.attention_backend is not None:
++            config.additional_config = dict(config.additional_config)
++            config.additional_config.pop("vllm_gr_limits", None)
++            GRConfig().write_to_vllm_config(config)
++        return
      if gr.beam_max_width is None:
-+        # Not Beam: only dense ranking models need a GR scheduler. Ordinary LLM
-+        # engines keep vLLM's native scheduler untouched.
-+        if _is_ranking_model(config):
-+            _select_ranking_scheduler(config)
          return
      validate_gr_execution_config(config)
- 
-@@ -48,6 +54,45 @@ def select_gr_scheduler(config: VllmConfig) -> None:
+@@ -48,6 +61,74 @@ def select_gr_scheduler(config: VllmConfig) -> None:
          config.scheduler_config = beam_scheduler
  
  
@@ -38,6 +173,35 @@ index 603447e6f31e9ea87ecffb1edec9ecf5b9c61777..25fee1560f02a1aaa17d09b02d9eb229
 +    from vllm_gr.models.registry import ranking_gr_model
 +
 +    return ranking_gr_model(config)
++
++
++def validate_ranking_gr_config(gr: GRConfig) -> None:
++    """Reject incompatible settings before discarding the packaged Beam profile."""
++    if gr.deployment.beam_only:
++        raise ValueError("Dense ranking is incompatible with gr.beam_only=True")
++    if gr.user_kv.enabled:
++        raise ValueError("Dense ranking does not support gr.user_kv.enabled=True")
++
++
++def _validate_ranking_prefill(config: VllmConfig) -> None:
++    """Ranking scores the full prompt in one step, including its candidate suffix."""
++    if config.scheduler_config.enable_chunked_prefill is not False:
++        raise ValueError("Dense ranking requires enable_chunked_prefill=False")
++    if config.cache_config.enable_prefix_caching is not False:
++        raise ValueError("Dense ranking requires enable_prefix_caching=False")
++    for owner in (config, config.scheduler_config):
++        resolver = getattr(owner, "resolve_unchunked_prefill", None)
++        if callable(resolver):
++            resolver()
++            break
++    scheduler = config.scheduler_config
++    model_len = config.model_config.max_model_len
++    if scheduler.max_num_batched_tokens < model_len:
++        raise ValueError(
++            "Dense ranking disables chunked prefill, so max_num_batched_tokens "
++            f"({scheduler.max_num_batched_tokens}) must be at least "
++            f"max_model_len ({model_len})"
++        )
 +
 +
 +def _select_ranking_scheduler(config: VllmConfig) -> None:
@@ -77,10 +241,10 @@ index 603447e6f31e9ea87ecffb1edec9ecf5b9c61777..25fee1560f02a1aaa17d09b02d9eb229
      from vllm.utils.import_utils import resolve_obj_by_qualname
  
 diff --git a/vllm_gr/engine/arg_utils.py b/vllm_gr/engine/arg_utils.py
-index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908cc11b996d 100644
+index 23c3c4f..c93da78 100644
 --- a/vllm_gr/engine/arg_utils.py
 +++ b/vllm_gr/engine/arg_utils.py
-@@ -19,13 +19,8 @@ from vllm_gr.config import (
+@@ -19,13 +19,9 @@ from vllm_gr.config import (
      load_gr_config,
      write_canonical_gr_config,
  )
@@ -93,10 +257,11 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908c
 -)
 +from vllm_gr.config.models import resolve_constraint_backend
 +from vllm_gr.config.parser import GR_CONFIG_KEY, validate_additional_keys
++from vllm_gr.config.scheduler import select_gr_scheduler, validate_ranking_gr_config
  from vllm_gr.platforms import get_current_gr_platform
  from vllm_gr.platforms.interface import GRPlatform
  
-@@ -61,6 +56,64 @@ def _beam_worker_decision_default(
+@@ -61,6 +57,51 @@ def _beam_worker_decision_default(
      return worker_decision
  
  
@@ -121,7 +286,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908c
 +    return ranking_model_requested_from_config(model_config)
 +
 +
-+def _apply_ranking_model_defaults(config) -> None:
++def _apply_ranking_model_defaults(config) -> bool:
 +    """Dense ranking returns one score per candidate, not text.
 +
 +    The whole prompt must reach the model in one pass, so chunked prefill
@@ -131,37 +296,24 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908c
 +    from vllm_gr.models.registry import ranking_gr_model
 +
 +    if ranking_gr_model(config):
++        platform = get_current_gr_platform(required=False)
++        if platform.requires_beam_only:
++            raise ValueError("Dense ranking is unsupported on a Beam-only platform")
 +        config.scheduler_config.enable_chunked_prefill = False
 +        config.cache_config.enable_prefix_caching = False
 +        config.model_config.runner_type = "generate"
-+        # Dense ranking carries one score per candidate, so the model emits a
-+        # single logit per position. vLLM caps logprob requests by this value,
-+        # and the 0.34 warmup asks for the maximum, so it must stay at 1.
++        # Each candidate has one score. The CUDA profiling hook separately
++        # skips the native sampler's fixed-width warmup.
 +        config.model_config.max_logprobs = 1
-+        get_current_gr_platform(required=False).configure_ranking_model(config)
-+        _validate_ranking_prefill_budget(config)
-+
-+
-+def _validate_ranking_prefill_budget(config) -> None:
-+    for owner in (config, getattr(config, "scheduler_config", None)):
-+        resolver = getattr(owner, "resolve_unchunked_prefill", None)
-+        if callable(resolver):
-+            resolver()
-+            return
-+    scheduler = config.scheduler_config
-+    model_len = config.model_config.max_model_len
-+    if scheduler.max_num_batched_tokens < model_len:
-+        raise ValueError(
-+            "Dense ranking disables chunked prefill, so max_num_batched_tokens "
-+            f"({scheduler.max_num_batched_tokens}) must be at least "
-+            f"max_model_len ({model_len})"
-+        )
++        platform.configure_ranking_model(config)
++        return True
++    return False
 +
 +
  def _backend_name(value: object) -> str:
      return str(getattr(value, "name", value))
  
-@@ -95,12 +148,26 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -95,12 +136,23 @@ def create_engine_config(self, usage_context=None, headless=False):
      if requested_backend is None:
          requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
      requested_custom = _backend_name(requested_backend).upper() == "CUSTOM"
@@ -180,16 +332,46 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908c
 +            config = origin_create_engine_config(native_args, usage_context, headless)
 +        else:
 +            config = origin_create_engine_config(self, usage_context, headless)
-+        _apply_ranking_model_defaults(config)
-+        if ranking_requested:
-+            from vllm_gr.config.scheduler import select_gr_scheduler
-+
++        if _apply_ranking_model_defaults(config):
 +            select_gr_scheduler(config)
 +        return config
      # Upstream can add kernel selectors to its dictionary during construction.
      # Give each creation its own copy, including when creation raises.
      validate_additional_keys(additional)
-@@ -137,10 +204,11 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -112,14 +164,29 @@ def create_engine_config(self, usage_context=None, headless=False):
+         )
+     else:
+         effective_gr_config = load_gr_config()
++    if ranking_requested:
++        validate_ranking_gr_config(effective_gr_config)
+     service = get_current_gr_platform()
++    # GR serve can also supply CUSTOM through the native attention arguments.
++    # Clear that Beam default on the engine's private copy before vLLM sees it.
++    if ranking_requested and requested_custom:
++        native_args.attention_backend = None
++        attention = getattr(native_args, "attention_config", None)
++        if _backend_name(getattr(attention, "backend", None)).upper() == "CUSTOM":
++            native_args.attention_config = copy(attention)
++            native_args.attention_config.backend = None
+     # Publish the worker's actual capability to the shared admission path.
+-    if service.requires_beam_only and not effective_gr_config.deployment.beam_only:
++    if (
++        not ranking_requested
++        and service.requires_beam_only
++        and not effective_gr_config.deployment.beam_only
++    ):
+         effective_gr_config = replace(
+             effective_gr_config, deployment=replace(effective_gr_config.deployment, beam_only=True)
+         )
+-    beam_configured = effective_gr_config.beam_max_width is not None
+-    gr_custom = (
++    # The packaged GR profile supplies Beam widths even for dense ranking.
++    beam_configured = not ranking_requested and effective_gr_config.beam_max_width is not None
++    gr_custom = not ranking_requested and (
+         effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM
+         or requested_custom
+         or (beam_configured and service.requires_custom_beam_attention)
+@@ -137,10 +204,20 @@ def create_engine_config(self, usage_context=None, headless=False):
          effective_gr_config = replace(
              effective_gr_config, attention_backend=GRAttentionBackend.CUSTOM
          )
@@ -198,12 +380,36 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..dd59212d4d8ef5e95e49dcd281ed908c
      if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
          native_args.worker_cls = service.get_gr_worker_cls()
      config = origin_create_engine_config(native_args, usage_context, headless)
-+    _apply_ranking_model_defaults(config)
++    ranking = _apply_ranking_model_defaults(config)
++    if ranking and not ranking_requested:
++        # Only the resolved HF configuration identified the ranking model.
++        validate_ranking_gr_config(effective_gr_config)
++    config.additional_config.pop("vllm_gr_limits", None)
++    if ranking:
++        write_canonical_gr_config(config, GRConfig())
++        select_gr_scheduler(config)
++        return config
++
      worker_decision = _beam_worker_decision_default(
          service,
          beam_width_configured=beam_configured,
+@@ -156,14 +233,11 @@ def create_engine_config(self, usage_context=None, headless=False):
+     # restored at engine construction. The GR Worker writes the CUSTOM choice
+     # into ``attention_config.backend`` (part of vLLM's selector cache key)
+     # right before building its runner.
+-    config.additional_config.pop("vllm_gr_limits", None)
+     if effective_gr_config.user_kv.enabled:
+         from vllm_gr.config.execution import validate_user_kv_startup
+ 
+         validate_user_kv_startup(config, service)
+     service.check_and_update_gr_config(config)
+-    from vllm_gr.config.scheduler import select_gr_scheduler
+-
+     select_gr_scheduler(config)
+ 
+     from dataclasses import asdict
 diff --git a/vllm_gr/patch.py b/vllm_gr/patch.py
-index b1887f85a7ae42799ac3e9b45a4c33579f6af569..5ae5d75e4826b5b608edd8de3ec4bddd005f4794 100644
+index b1887f8..0ee096e 100644
 --- a/vllm_gr/patch.py
 +++ b/vllm_gr/patch.py
 @@ -229,7 +229,24 @@ def initialize_required_beam_patches() -> BeamPatchReport:
@@ -219,8 +425,7 @@ index b1887f85a7ae42799ac3e9b45a4c33579f6af569..5ae5d75e4826b5b608edd8de3ec4bddd
 +def _install_ranking_v2_hooks() -> None:
 +    """Install ranking V2 hooks inside the EngineCore process.
 +
-+    The general plugin runs in the frontend only, so the EngineCore process
-+    installs them through the selected GR platform on its native V2 runner.
++    The child patch plan can run before the general plugin checks this process.
 +    """
 +    try:
 +        from vllm_gr.platforms import get_current_gr_platform
@@ -228,15 +433,16 @@ index b1887f85a7ae42799ac3e9b45a4c33579f6af569..5ae5d75e4826b5b608edd8de3ec4bddd
 +        integration = get_current_gr_platform()
 +    except Exception:
 +        return
++    integration.check_environment()
 +    integration.install_ranking_attention_hooks()
  
  
  def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
 diff --git a/vllm_gr/platforms/cuda/platform.py b/vllm_gr/platforms/cuda/platform.py
-index c485ef151581821c93ea51a12af47e94a036d61d..aae198543dfed98f1cda702abceab09666479e58 100644
+index c485ef1..d6afb04 100644
 --- a/vllm_gr/platforms/cuda/platform.py
 +++ b/vllm_gr/platforms/cuda/platform.py
-@@ -34,6 +34,19 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
+@@ -34,6 +34,22 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
      def check_and_update_gr_config(self, config: VllmConfig) -> None:
          cuda_family.check_and_update_gr_config(config, "CUDA")
  
@@ -252,12 +458,15 @@ index c485ef151581821c93ea51a12af47e94a036d61d..aae198543dfed98f1cda702abceab096
 +        GPUModelRunner.sample_tokens = ranking.make_patched_sample_tokens(
 +            GPUModelRunner.sample_tokens
 +        )
++        GPUModelRunner._dummy_sampler_run = ranking.make_patched_dummy_sampler_run(
++            GPUModelRunner._dummy_sampler_run
++        )
 +
      def check_environment(self) -> dict[str, str]:
          from ..compat import check_vllm_runtime
  
 diff --git a/vllm_gr/platforms/interface.py b/vllm_gr/platforms/interface.py
-index 13451de315a7703c5ab69a03aed835da66b768ff..53519f9909abba3d9993baa5548c7df4234dc6d5 100644
+index 13451de..53519f9 100644
 --- a/vllm_gr/platforms/interface.py
 +++ b/vllm_gr/platforms/interface.py
 @@ -104,6 +104,12 @@ class GRPlatform(Platform):
@@ -274,7 +483,7 @@ index 13451de315a7703c5ab69a03aed835da66b768ff..53519f9909abba3d9993baa5548c7df4
          from vllm_gr.v1.beam.admission import BeamLimits
  
 diff --git a/vllm_gr/plugin.py b/vllm_gr/plugin.py
-index afb4f7662c071f73cb8a661c42c75c758c08a2d7..55cfde71001491a076bd569bb0d35f91a795283f 100644
+index 86093ef..d3f3e0b 100644
 --- a/vllm_gr/plugin.py
 +++ b/vllm_gr/plugin.py
 @@ -8,7 +8,8 @@ vLLM calls ``load_general_plugins()`` in every process (main, EngineCore subproc
@@ -287,29 +496,38 @@ index afb4f7662c071f73cb8a661c42c75c758c08a2d7..55cfde71001491a076bd569bb0d35f91
  Beam attention routing itself lives on the native platform seam
  (:meth:`GRPlatform.get_attn_backend_cls`), which the GR Worker installs for
  its process via :func:`vllm_gr.platforms.install_gr_platform_on_worker`.
-@@ -27,6 +28,7 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
-     startup paths in the main process. Each process checks its native platform before installing runtime patches.
-     """
-     from vllm_gr.engine.startup import configure_model_runner_default
-+    from vllm_gr.models.registry import register_ranking_gr_models
-     from vllm_gr.platforms import get_current_gr_platform
-     from vllm_gr.platforms.errors import UnsupportedBackendError
- 
-@@ -37,6 +39,8 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
+@@ -38,8 +39,9 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
              raise
          return {"patch_count": 0, "patches": {}}
      configure_model_runner_default()
+-    register_ranking_gr_models()
+     integration.check_environment()
 +    register_ranking_gr_models()
 +    integration.install_ranking_attention_hooks()
-     integration.check_environment()
  
      from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
+ 
+diff --git a/vllm_gr/v1/core/sched/gr_scheduler.py b/vllm_gr/v1/core/sched/gr_scheduler.py
+index 35b96ca..0ac5917 100644
+--- a/vllm_gr/v1/core/sched/gr_scheduler.py
++++ b/vllm_gr/v1/core/sched/gr_scheduler.py
+@@ -297,6 +297,10 @@ class GRSchedulerMixin(_SchedulerBase):
+     def __init__(self, *args: Any, **kwargs: Any) -> None:
+         config = args[0] if args else kwargs.get("vllm_config")
+         if config is not None:
++            from vllm_gr.models.registry import ranking_gr_model
++
++            if ranking_gr_model(config):
++                raise ValueError("Dense ranking cannot use the GR Beam scheduler")
+             validate_gr_execution_config(config)
+         super().__init__(*args, **kwargs)
+ 
 diff --git a/vllm_gr/v1/core/sched/ranking_scheduler.py b/vllm_gr/v1/core/sched/ranking_scheduler.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..91ecd7f264d37e4d467b40287c83660f74a7dcd5
+index 0000000..d0344f8
 --- /dev/null
 +++ b/vllm_gr/v1/core/sched/ranking_scheduler.py
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,165 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -322,6 +540,8 @@ index 0000000000000000000000000000000000000000..91ecd7f264d37e4d467b40287c83660f
 +
 +from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 +from vllm.v1.core.sched.scheduler import Scheduler
++
++from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
 +
 +
 +def update_ranking_from_output(
@@ -404,14 +624,46 @@ index 0000000000000000000000000000000000000000..91ecd7f264d37e4d467b40287c83660f
 +def _validate_ranking_request(request, vllm_config) -> None:
 +    from vllm_gr.v1.worker import ranking_common
 +
++    if getattr(request, "resumable", False):
++        raise GRAdmissionError("Dense ranking does not support resumable streaming requests")
++
 +    sampling_params = getattr(request, "sampling_params", None)
-+    params = ranking_common.ranking_request_params(sampling_params)
-+    ranking_common.validate_ranking_sampling_params(sampling_params)
-+    ranking_common.ranking_candidate_num(params)
-+    ranking_common.ranking_uids(
-+        params,
-+        user_vocab_size=ranking_common.ranking_user_vocab_size(vllm_config),
-+    )
++    try:
++        params = ranking_common.ranking_request_params(sampling_params)
++        ranking_common.validate_ranking_sampling_params(sampling_params)
++        count = ranking_common.ranking_candidate_num(params)
++        ranking_common.ranking_uids(
++            params,
++            user_vocab_size=ranking_common.ranking_user_vocab_size(vllm_config),
++        )
++        item_vocab_size = vllm_config.model_config.hf_config.embedding_config("item").vocab_size
++    except ValueError as error:
++        raise GRAdmissionError(str(error)) from error
++
++    prompt_ids = getattr(request, "prompt_token_ids", None)
++    if prompt_ids is None:
++        raise GRAdmissionError("Dense ranking requires prompt token IDs")
++    prompt_length = getattr(request, "num_prompt_tokens", len(prompt_ids))
++    if len(prompt_ids) != prompt_length:
++        raise GRAdmissionError("Ranking prompt token IDs must cover the entire prompt")
++    if count > prompt_length:
++        raise GRAdmissionError(
++            f"Ranking candidate_num={count} exceeds prompt token count={prompt_length}"
++        )
++    history_length = prompt_length - count
++    if history_length % 2:
++        raise GRAdmissionError("HSTU history must contain an even number of item and action tokens")
++    for index in range(0, history_length, 2):
++        item_id = prompt_ids[index]
++        if not 0 <= item_id < item_vocab_size:
++            raise GRAdmissionError(
++                f"History item ID {item_id} is outside the HSTU item table [0, {item_vocab_size})"
++            )
++    for item_id in prompt_ids[-count:]:
++        if not 0 <= item_id < item_vocab_size:
++            raise GRAdmissionError(
++                f"Candidate ID {item_id} is outside the HSTU item table [0, {item_vocab_size})"
++            )
 +
 +
 +def _is_ranking_scheduler(scheduler: Any) -> bool:
@@ -442,7 +694,7 @@ index 0000000000000000000000000000000000000000..91ecd7f264d37e4d467b40287c83660f
 +class AsyncRankingScheduler(RankingSchedulerMixin, AsyncScheduler):
 +    """Native asynchronous scheduler with dense ranking completion."""
 diff --git a/vllm_gr/v1/worker/cuda/v2/model_runner.py b/vllm_gr/v1/worker/cuda/v2/model_runner.py
-index 50106d3e00063ba213eab96b0bcc241561042858..7600b1cfb6d8379ca9d0e2b5e3be2383318eb578 100644
+index 50106d3..7600b1c 100644
 --- a/vllm_gr/v1/worker/cuda/v2/model_runner.py
 +++ b/vllm_gr/v1/worker/cuda/v2/model_runner.py
 @@ -18,6 +18,7 @@ from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
@@ -473,10 +725,10 @@ index 50106d3e00063ba213eab96b0bcc241561042858..7600b1cfb6d8379ca9d0e2b5e3be2383
      profile_cudagraph_memory = gr.make_patched_profile_cudagraph_memory_v2(
 diff --git a/vllm_gr/v1/worker/cuda/v2/ranking.py b/vllm_gr/v1/worker/cuda/v2/ranking.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8ad5d9bc71ba246e8cdfcf4f2257ac4da286c742
+index 0000000..769f1ac
 --- /dev/null
 +++ b/vllm_gr/v1/worker/cuda/v2/ranking.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,112 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -497,6 +749,7 @@ index 0000000000000000000000000000000000000000..8ad5d9bc71ba246e8cdfcf4f2257ac4d
 +_CUDA_RANKING_EXECUTE_MARKER = "_vllm_gr_cuda_ranking_execute_v2"
 +_CUDA_RANKING_ADD_MARKER = "_vllm_gr_cuda_ranking_add_v2"
 +_CUDA_RANKING_SAMPLE_MARKER = "_vllm_gr_cuda_ranking_sample_v2"
++_CUDA_RANKING_DUMMY_SAMPLER_MARKER = "_vllm_gr_cuda_ranking_dummy_sampler_v2"
 +
 +
 +class _CudaAsyncRankingOutput(AsyncModelRunnerOutput):
@@ -572,8 +825,24 @@ index 0000000000000000000000000000000000000000..8ad5d9bc71ba246e8cdfcf4f2257ac4d
 +
 +    setattr(patched_sample_tokens, _CUDA_RANKING_SAMPLE_MARKER, True)
 +    return patched_sample_tokens
++
++
++def make_patched_dummy_sampler_run(original: Callable[..., Any]):
++    if getattr(original, _CUDA_RANKING_DUMMY_SAMPLER_MARKER, False):
++        return original
++
++    @wraps(original)
++    def patched_dummy_sampler_run(self: Any, hidden_states: torch.Tensor) -> None:
++        # profile_run bypasses sample_tokens. Its vocabulary warmup requests
++        # five logprobs from a model that produces one score per candidate.
++        if ranking_gr_model(getattr(self, "vllm_config", None)):
++            return None
++        return original(self, hidden_states)
++
++    setattr(patched_dummy_sampler_run, _CUDA_RANKING_DUMMY_SAMPLER_MARKER, True)
++    return patched_dummy_sampler_run
 diff --git a/vllm_gr/v1/worker/cuda/worker.py b/vllm_gr/v1/worker/cuda/worker.py
-index ee28696bcde629d21bca73a06af3d432ee124cf8..7091d85b4c08eb1aabad8c3940a71001ece313a6 100644
+index ee28696..7091d85 100644
 --- a/vllm_gr/v1/worker/cuda/worker.py
 +++ b/vllm_gr/v1/worker/cuda/worker.py
 @@ -25,8 +25,6 @@ class CudaGRWorker(Worker):
@@ -587,7 +856,7 @@ index ee28696bcde629d21bca73a06af3d432ee124cf8..7091d85b4c08eb1aabad8c3940a71001
  
 diff --git a/vllm_gr/v1/worker/ranking_common.py b/vllm_gr/v1/worker/ranking_common.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a950e2b84e8434c3100e9cd73711229b8aa33cf3
+index 0000000..9242969
 --- /dev/null
 +++ b/vllm_gr/v1/worker/ranking_common.py
 @@ -0,0 +1,117 @@
@@ -632,16 +901,14 @@ index 0000000000000000000000000000000000000000..a950e2b84e8434c3100e9cd73711229b
 +    value = params.get("uid")
 +    if not isinstance(value, list) or not value:
 +        raise ValueError("Ranking uid must be a non-empty list")
-+    uids = []
-+    for uid in value:
-+        if type(uid) is not int:
-+            raise ValueError("Ranking uid entries must be integers")
-+        if user_vocab_size is not None and not 0 <= uid < user_vocab_size:
-+            raise ValueError(
-+                f"Ranking uid {uid} is outside the HSTU user table [0, {user_vocab_size})"
-+            )
-+        uids.append(uid)
-+    return tuple(uids)
++    if len(value) > 1:
++        raise ValueError("Dense ranking supports at most 1 UID per request")
++    uid = value[0]
++    if type(uid) is not int:
++        raise ValueError("Ranking uid entries must be integers")
++    if user_vocab_size is not None and not 0 <= uid < user_vocab_size:
++        raise ValueError(f"Ranking uid {uid} is outside the HSTU user table [0, {user_vocab_size})")
++    return (uid,)
 +
 +
 +def ranking_request_params(sampling_params):
@@ -671,17 +938,19 @@ index 0000000000000000000000000000000000000000..a950e2b84e8434c3100e9cd73711229b
 +    candidate_ids: torch.Tensor,
 +    candidate_scores: torch.Tensor,
 +):
-+    """Package already sliced candidate ids and scores for the scheduler."""
++    """Fill both the selected and top-1 columns required by prompt_logprobs=1."""
 +    if candidate_ids.shape[0] != candidate_scores.shape[0]:
 +        raise ValueError("Candidate ids and scores must have the same row count")
-+    ranking_values = candidate_scores.to(torch.float32)
++    # The frontend decodes two tokens per row, then keys the row by token ID.
++    # Duplicating the candidate preserves one entry with its original score.
++    rows = candidate_ids.shape[0]
 +    return LogprobsTensors(
-+        logprob_token_ids=candidate_ids,
-+        logprobs=ranking_values,
++        logprob_token_ids=candidate_ids.to(torch.int32).reshape(rows, 1).repeat(1, 2),
++        logprobs=candidate_scores.to(torch.float32).reshape(rows, 1).repeat(1, 2),
 +        selected_token_ranks=torch.zeros(
-+            ranking_values.shape[0],
++            rows,
 +            dtype=torch.int32,
-+            device=ranking_values.device,
++            device=candidate_scores.device,
 +        ),
 +    )
 +
@@ -710,10 +979,10 @@ index 0000000000000000000000000000000000000000..a950e2b84e8434c3100e9cd73711229b
 +    )
 diff --git a/vllm_gr/v1/worker/ranking_v2.py b/vllm_gr/v1/worker/ranking_v2.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6077d16f796c846e48bdca5facb81505b8b398f6
+index 0000000..c3d66e9
 --- /dev/null
 +++ b/vllm_gr/v1/worker/ranking_v2.py
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,201 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -732,7 +1001,6 @@ index 0000000000000000000000000000000000000000..6077d16f796c846e48bdca5facb81505
 +
 +_V2_RANKING_REGISTRY_ATTR = "_gr_v2_ranking_params"
 +_MODEL_STATE_INPUTS_MARKER = "_vllm_gr_ranking_model_inputs_v2"
-+_MAX_RANKING_UIDS = 1
 +
 +
 +def _registry(runner: Any) -> dict[str, dict]:
@@ -791,11 +1059,6 @@ index 0000000000000000000000000000000000000000..6077d16f796c846e48bdca5facb81505
 +    for index, params in enumerate(selected):
 +        count = ranking_common.ranking_candidate_num(params)
 +        request_uids = ranking_common.ranking_uids(params, user_vocab_size=user_vocab_size)
-+        if len(request_uids) > _MAX_RANKING_UIDS:
-+            raise ValueError(
-+                f"{type(runner).__name__} ranking supports at most "
-+                f"{_MAX_RANKING_UIDS} UID per request"
-+            )
 +        token_start = int(query_start_loc[index])
 +        token_end = int(query_start_loc[index + 1])
 +        if count > token_end - token_start:
