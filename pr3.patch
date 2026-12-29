@@ -1,5 +1,5 @@
 diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
-index 3941000..4ddd723 100644
+index 3941000f..4ddd7230 100644
 --- a/docs/design/patch_inventory.yaml
 +++ b/docs/design/patch_inventory.yaml
 @@ -8,7 +8,7 @@ pre_upgrade_baseline:
@@ -61,7 +61,7 @@ index 3941000..4ddd723 100644
  - id: GR-PATCH-003
    historical_target: vllm.logprobs.FlatLogprobs.append_fast
 diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
-index 84f741c..9c2b97b 100644
+index 84f741c2..9c2b97bd 100644
 --- a/docs/design/runtime_patch_inventory.md
 +++ b/docs/design/runtime_patch_inventory.md
 @@ -37,9 +37,9 @@ hook. Its installer can run later, for example when a Worker initializes its
@@ -128,7 +128,7 @@ index 84f741c..9c2b97b 100644
  
  Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.
 diff --git a/vllm_gr/config/scheduler.py b/vllm_gr/config/scheduler.py
-index 603447e..9cd57b9 100644
+index 603447e6..9cd57b90 100644
 --- a/vllm_gr/config/scheduler.py
 +++ b/vllm_gr/config/scheduler.py
 @@ -1,6 +1,6 @@
@@ -241,7 +241,7 @@ index 603447e..9cd57b9 100644
      from vllm.utils.import_utils import resolve_obj_by_qualname
  
 diff --git a/vllm_gr/engine/arg_utils.py b/vllm_gr/engine/arg_utils.py
-index 23c3c4f..c93da78 100644
+index 23c3c4fc..c93da782 100644
 --- a/vllm_gr/engine/arg_utils.py
 +++ b/vllm_gr/engine/arg_utils.py
 @@ -19,13 +19,9 @@ from vllm_gr.config import (
@@ -409,7 +409,7 @@ index 23c3c4f..c93da78 100644
  
      from dataclasses import asdict
 diff --git a/vllm_gr/patch.py b/vllm_gr/patch.py
-index b1887f8..0ee096e 100644
+index b1887f85..0ee096ee 100644
 --- a/vllm_gr/patch.py
 +++ b/vllm_gr/patch.py
 @@ -229,7 +229,24 @@ def initialize_required_beam_patches() -> BeamPatchReport:
@@ -439,7 +439,7 @@ index b1887f8..0ee096e 100644
  
  def _apply_gr_beam_patches(integration: "GRPlatform") -> int:
 diff --git a/vllm_gr/platforms/cuda/platform.py b/vllm_gr/platforms/cuda/platform.py
-index c485ef1..d6afb04 100644
+index c485ef15..d6afb043 100644
 --- a/vllm_gr/platforms/cuda/platform.py
 +++ b/vllm_gr/platforms/cuda/platform.py
 @@ -34,6 +34,22 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
@@ -466,7 +466,7 @@ index c485ef1..d6afb04 100644
          from ..compat import check_vllm_runtime
  
 diff --git a/vllm_gr/platforms/interface.py b/vllm_gr/platforms/interface.py
-index 13451de..53519f9 100644
+index 13451de3..53519f99 100644
 --- a/vllm_gr/platforms/interface.py
 +++ b/vllm_gr/platforms/interface.py
 @@ -104,6 +104,12 @@ class GRPlatform(Platform):
@@ -483,7 +483,7 @@ index 13451de..53519f9 100644
          from vllm_gr.v1.beam.admission import BeamLimits
  
 diff --git a/vllm_gr/plugin.py b/vllm_gr/plugin.py
-index 86093ef..d3f3e0b 100644
+index 86093ef7..d3f3e0ba 100644
 --- a/vllm_gr/plugin.py
 +++ b/vllm_gr/plugin.py
 @@ -8,7 +8,8 @@ vLLM calls ``load_general_plugins()`` in every process (main, EngineCore subproc
@@ -508,7 +508,7 @@ index 86093ef..d3f3e0b 100644
      from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
  
 diff --git a/vllm_gr/v1/core/sched/gr_scheduler.py b/vllm_gr/v1/core/sched/gr_scheduler.py
-index 35b96ca..0ac5917 100644
+index 35b96cae..0ac5917e 100644
 --- a/vllm_gr/v1/core/sched/gr_scheduler.py
 +++ b/vllm_gr/v1/core/sched/gr_scheduler.py
 @@ -297,6 +297,10 @@ class GRSchedulerMixin(_SchedulerBase):
@@ -524,10 +524,10 @@ index 35b96ca..0ac5917 100644
  
 diff --git a/vllm_gr/v1/core/sched/ranking_scheduler.py b/vllm_gr/v1/core/sched/ranking_scheduler.py
 new file mode 100644
-index 0000000..d0344f8
+index 00000000..f3899275
 --- /dev/null
 +++ b/vllm_gr/v1/core/sched/ranking_scheduler.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,190 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -618,6 +618,26 @@ index 0000000..d0344f8
 +                engine_core_outputs[client_index] = output
 +            output.finished_requests = finished
 +        finished_by_client.clear()
++
++    make_stats = getattr(scheduler, "make_stats", None)
++    if callable(make_stats):
++        perf_metrics = getattr(scheduler, "perf_metrics", None)
++        perf_stats = None
++        if perf_metrics and perf_metrics.is_enabled():
++            perf_stats = perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
++        stats = make_stats(
++            spec_decoding_stats=None,
++            kv_connector_stats=None,
++            cudagraph_stats=getattr(model_runner_output, "cudagraph_stats", None),
++            perf_stats=perf_stats,
++            ec_connector_stats=None,
++        )
++        if stats is not None:
++            # Publish step statistics to one frontend even when no requests completed.
++            if not engine_core_outputs:
++                engine_core_outputs[0] = EngineCoreOutputs(outputs=[])
++            stats.iteration_records = getattr(model_runner_output, "iteration_records", [])
++            next(iter(engine_core_outputs.values())).scheduler_stats = stats
 +    return engine_core_outputs
 +
 +
@@ -646,6 +666,11 @@ index 0000000..d0344f8
 +    prompt_length = getattr(request, "num_prompt_tokens", len(prompt_ids))
 +    if len(prompt_ids) != prompt_length:
 +        raise GRAdmissionError("Ranking prompt token IDs must cover the entire prompt")
++    max_model_len = getattr(vllm_config.model_config, "max_model_len", None)
++    if max_model_len is not None and prompt_length > max_model_len:
++        raise GRAdmissionError(
++            f"Ranking prompt length {prompt_length} exceeds max_model_len={max_model_len}"
++        )
 +    if count > prompt_length:
 +        raise GRAdmissionError(
 +            f"Ranking candidate_num={count} exceeds prompt token count={prompt_length}"
@@ -694,7 +719,7 @@ index 0000000..d0344f8
 +class AsyncRankingScheduler(RankingSchedulerMixin, AsyncScheduler):
 +    """Native asynchronous scheduler with dense ranking completion."""
 diff --git a/vllm_gr/v1/worker/cuda/v2/model_runner.py b/vllm_gr/v1/worker/cuda/v2/model_runner.py
-index 50106d3..7600b1c 100644
+index 50106d3e..7600b1cf 100644
 --- a/vllm_gr/v1/worker/cuda/v2/model_runner.py
 +++ b/vllm_gr/v1/worker/cuda/v2/model_runner.py
 @@ -18,6 +18,7 @@ from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
@@ -725,7 +750,7 @@ index 50106d3..7600b1c 100644
      profile_cudagraph_memory = gr.make_patched_profile_cudagraph_memory_v2(
 diff --git a/vllm_gr/v1/worker/cuda/v2/ranking.py b/vllm_gr/v1/worker/cuda/v2/ranking.py
 new file mode 100644
-index 0000000..769f1ac
+index 00000000..769f1aca
 --- /dev/null
 +++ b/vllm_gr/v1/worker/cuda/v2/ranking.py
 @@ -0,0 +1,112 @@
@@ -842,7 +867,7 @@ index 0000000..769f1ac
 +    setattr(patched_dummy_sampler_run, _CUDA_RANKING_DUMMY_SAMPLER_MARKER, True)
 +    return patched_dummy_sampler_run
 diff --git a/vllm_gr/v1/worker/cuda/worker.py b/vllm_gr/v1/worker/cuda/worker.py
-index ee28696..7091d85 100644
+index ee28696b..7091d85b 100644
 --- a/vllm_gr/v1/worker/cuda/worker.py
 +++ b/vllm_gr/v1/worker/cuda/worker.py
 @@ -25,8 +25,6 @@ class CudaGRWorker(Worker):
@@ -856,10 +881,10 @@ index ee28696..7091d85 100644
  
 diff --git a/vllm_gr/v1/worker/ranking_common.py b/vllm_gr/v1/worker/ranking_common.py
 new file mode 100644
-index 0000000..9242969
+index 00000000..7786f6fc
 --- /dev/null
 +++ b/vllm_gr/v1/worker/ranking_common.py
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,121 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Helpers for the dense HSTU ranking path.
@@ -924,6 +949,10 @@ index 0000000..9242969
 +        raise ValueError("Dense ranking requests require max_tokens=1")
 +    if getattr(sampling_params, "prompt_logprobs", None) != 1:
 +        raise ValueError("Dense ranking requests require prompt_logprobs=1")
++    if getattr(sampling_params, "prompt_logprob_token_ids", None) is not None:
++        raise ValueError("Dense ranking does not support prompt_logprob_token_ids")
++    if getattr(sampling_params, "prompt_logprob_start", None) not in (None, 0):
++        raise ValueError("Dense ranking does not support a nonzero prompt_logprob_start")
 +
 +
 +def ranking_user_vocab_size(vllm_config) -> int:
@@ -979,7 +1008,7 @@ index 0000000..9242969
 +    )
 diff --git a/vllm_gr/v1/worker/ranking_v2.py b/vllm_gr/v1/worker/ranking_v2.py
 new file mode 100644
-index 0000000..c3d66e9
+index 00000000..c3d66e9a
 --- /dev/null
 +++ b/vllm_gr/v1/worker/ranking_v2.py
 @@ -0,0 +1,201 @@
