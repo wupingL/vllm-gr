@@ -1,6 +1,6 @@
 diff --git a/tests/helpers/hstu_attention.py b/tests/helpers/hstu_attention.py
 new file mode 100644
-index 0000000..fb97ebd
+index 0000000..361f08a
 --- /dev/null
 +++ b/tests/helpers/hstu_attention.py
 @@ -0,0 +1,108 @@
@@ -47,7 +47,7 @@ index 0000000..fb97ebd
 +            for size in _HSTU_HEAD_SIZES
 +            if environ.get(f"HSTU_DISABLE_HDIM{size}", "FALSE") != "TRUE"
 +        )
-+        return enabled or None
++        return enabled
 +    return None
 +
 +
@@ -270,10 +270,10 @@ index 0000000..1b5b07c
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000..7c1721b
+index 0000000..3d93a6a
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,785 @@
+@@ -0,0 +1,866 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -387,6 +387,22 @@ index 0000000..7c1721b
 +        capability.assert_not_called()
 +        for size in (32, 64, 96, 128, 256, 512):
 +            assert backend.supports_head_size(size) is (size in (32, 64, 128, 256))
++        capability.assert_not_called()
++        if sizes:
++            for dtype in (torch.float16, torch.bfloat16):
++                for size in (32, 64, 128, 256):
++                    reason = backend.supports_combination(
++                        size,
++                        dtype,
++                        "auto",
++                        32,
++                        False,
++                        False,
++                        False,
++                        False,
++                        DeviceCapability(major, minor),
++                    )
++                    assert (reason is None) is (size in sizes)
 +        capability.assert_not_called()
 +        capability.return_value = (major, minor)
 +        for size in (32, 64, 96, 128, 256, 512):
@@ -791,6 +807,60 @@ index 0000000..7c1721b
 +        assert kernel_arguments[0][5:7] == (state.scaling_seqlen, state.scaling_seqlen)
 +        torch.testing.assert_close(output, torch.ones_like(output))
 +
++    def test_forward_rejects_head_size_unsupported_on_execution_device(
++        self,
++        monkeypatch: pytest.MonkeyPatch,
++        capability: Mock,
++        load_hstu: Mock,
++    ) -> None:
++        active_device: list[int | None] = [0]
++
++        def get_capability(device: torch.device | None = None) -> tuple[int, int]:
++            index = active_device[0] if device is None else device.index
++            return (10, 0) if index == 1 else (9, 0)
++
++        @contextmanager
++        def track_device_index(index: int | None) -> Iterator[None]:
++            previous = active_device[0]
++            active_device[0] = index
++            try:
++                yield
++            finally:
++                active_device[0] = previous
++
++        capability.side_effect = get_capability
++        monkeypatch.setattr(torch.accelerator, "device_index", track_device_index)
++
++        state, metadata = make_attached_metadata([9, 9], [1, 7], device=torch.device("cpu"))
++        impl = _impl(32)
++        query = cast(
++            Any,
++            SimpleNamespace(
++                shape=(state.packed_tokens, 2, 32),
++                dtype=torch.float16,
++                device=torch.device("cuda", 1),
++            ),
++        )
++        output = torch.empty(state.packed_tokens, 2, 32, dtype=torch.float16)
++        device_marker = cast(Any, SimpleNamespace(device=query.device))
++        state = replace(
++            state,
++            query_start_loc=device_marker,
++            cu_seqlens_q=device_marker,
++            num_targets=device_marker,
++        )
++        attach_hstu_attention_metadata(metadata, state)
++
++        def unexpected_probe(*args: Any, **kwargs: Any) -> None:
++            del args, kwargs
++            pytest.fail("head-size probe must not run after execution-device validation fails")
++
++        monkeypatch.setattr(cuda, "_verify_hstu_head_size", unexpected_probe)
++        with pytest.raises(ValueError, match="head_size"):
++            impl.forward(torch.nn.Identity(), query, query, query, torch.empty(0), metadata, output)
++        load_hstu.assert_not_called()
++        assert active_device[0] == 0
++
 +    def test_sm100_normalization_applies_before_fp16_cast(
 +        self,
 +        capability: Mock,
@@ -999,6 +1069,17 @@ index 0000000..7c1721b
 +        assert _hstu_build_skip_reason(128, _declared_hstu_built_head_sizes((10, 0))) is None
 +        monkeypatch.setenv("HSTU_BUILT_HEAD_SIZES", "64, 128")
 +        assert _declared_hstu_built_head_sizes((10, 0)) == frozenset({64, 128})
++
++    def test_all_disabled_head_sizes_are_skipped(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        monkeypatch.delenv("HSTU_BUILT_HEAD_SIZES", raising=False)
++        for size in _HSTU_HEAD_SIZES:
++            monkeypatch.setenv(f"HSTU_DISABLE_HDIM{size}", "TRUE")
++        assert _declared_hstu_built_head_sizes((9, 0)) == frozenset()
++        assert _declared_hstu_built_head_sizes((10, 0)) is None
++        for size in _HSTU_HEAD_SIZES:
++            assert (
++                _hstu_build_skip_reason(size, _declared_hstu_built_head_sizes((9, 0))) is not None
++            )
 +
 +    def test_hstu_dtype_skip_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
 +        for flag in ("HSTU_DISABLE_FP16", "HSTU_DISABLE_BF16"):
