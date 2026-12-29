@@ -1,6 +1,6 @@
 diff --git a/tests/config/test_hstu.py b/tests/config/test_hstu.py
 new file mode 100644
-index 0000000..8c76df6
+index 00000000..8c76df68
 --- /dev/null
 +++ b/tests/config/test_hstu.py
 @@ -0,0 +1,178 @@
@@ -182,12 +182,111 @@ index 0000000..8c76df6
 +    assert not ranking_model_requested_from_config({"architectures": []})
 +    assert not ranking_model_requested_from_config({"architectures": "HSTUForCausalLM"})
 +    assert not ranking_model_requested_from_config({})
+diff --git a/tests/contract/test_upstream_patch_contracts.py b/tests/contract/test_upstream_patch_contracts.py
+index 0447d2ae..cf733153 100644
+--- a/tests/contract/test_upstream_patch_contracts.py
++++ b/tests/contract/test_upstream_patch_contracts.py
+@@ -350,4 +350,94 @@ def test_gpu_model_runner_private_method_contracts() -> None:
+     ]
+ 
+ 
++@pytest.mark.l1
++def test_hstu_warmup_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
++    from types import SimpleNamespace
++    from unittest.mock import Mock
++
++    from vllm.v1.worker.gpu import warmup
++    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++
++    from vllm_gr.models.model.hstu import HSTUForCausalLM, HSTURankingModelState
++
++    names = (
++        "_warmup_kernels",
++        "run_mixed_prefill_decode_warmup",
++        "run_context_prefill_warmup",
++    )
++    for name in names:
++        assert callable(getattr(warmup, name))
++        monkeypatch.setattr(warmup, name, lambda execute_model: execute_model())
++    monkeypatch.setattr(DefaultModelState, "__init__", lambda self: None)
++    monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda self, batch, states: {})
++    state = HSTURankingModelState()
++    helpers = [getattr(warmup, name) for name in names]
++    HSTURankingModelState()
++    assert helpers == [getattr(warmup, name) for name in names]
++
++    batch = SimpleNamespace(req_ids=["_warmup_0_"])
++    states = SimpleNamespace(req_id_to_index={"_warmup_0_": 0})
++    model = Mock()
++
++    def execute_model() -> object:
++        inputs = state.prepare_inputs(batch, states)
++        return HSTUForCausalLM.forward(model, None, None, ranking_batch=None, **inputs)
++
++    def assert_real_request_rejected() -> None:
++        with pytest.raises(ValueError, match="requires ranking_batch"):
++            execute_model()
++        model._profile_ranking_forward.assert_not_called()
++
++    assert_real_request_rejected()
++    for helper in helpers:
++        assert helper(execute_model) is model._profile_ranking_forward.return_value
++        model._profile_ranking_forward.assert_called_once()
++        model.reset_mock()
++        assert_real_request_rejected()
++        with pytest.raises(RuntimeError, match="warmup failed"):
++            helper(Mock(side_effect=RuntimeError("warmup failed")))
++        assert_real_request_rejected()
++
++
++@pytest.mark.l1
++def test_hstu_warmup_sampler_registration() -> None:
++    from unittest.mock import Mock
++
++    from vllm.sampling_params import SamplingParams
++    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
++
++    from vllm_gr.models.model.hstu import HSTURankingModelState, _wrap_warmup
++
++    state = object.__new__(HSTURankingModelState)
++    state.mm_prefix_ranges = state.rope_state = state.prompt_embeds_state = None
++
++    def register(params: SamplingParams) -> SamplingParams:
++        # Exercise V2's registration order without allocating CUDA buffers.
++        runner = Mock(model_state=state, is_last_pp_rank=True, pooling_runner=None)
++        runner.req_states.req_id_to_index = {"_warmup_0_": 0}
++        request = Mock(req_id="_warmup_0_", sampling_params=params)
++        GPUModelRunner.add_requests(runner, Mock(scheduled_new_reqs=[request]))
++        runner.sampler.add_request.assert_called_once_with(0, request.sampling_params)
++        runner.prompt_logprobs_worker.add_request.assert_called_once_with(
++            request.req_id, 0, request.sampling_params
++        )
++        return request.sampling_params
++
++    warmup_register = _wrap_warmup(register)
++    jit = SamplingParams.for_sampler_warmup()
++    sizing = SamplingParams(temperature=0.0, max_tokens=2, prompt_logprobs=20)
++    for params in (jit, sizing):
++        greedy = warmup_register(params)
++        assert greedy is not params
++        assert greedy.max_tokens == params.max_tokens
++        assert greedy.temperature == 0 and greedy.top_k <= 0 and greedy.top_p == 1
++        assert greedy.min_p == 0 and greedy.min_tokens == 0
++        assert greedy.logprobs is None and greedy.prompt_logprobs is None
++        assert greedy.logit_bias is None and not greedy.bad_words_token_ids
++        assert greedy.frequency_penalty == greedy.presence_penalty == 0
++        assert greedy.repetition_penalty == 1 and greedy.watermarking is False
++        assert register(params) is params  # Same ID outside the helper.
++    assert jit.top_k == 50 and jit.logprobs == 5 and sizing.prompt_logprobs == 20
++
++
+ pytestmark = pytest.mark.cpu_test
 diff --git a/tests/models/test_hstu_model.py b/tests/models/test_hstu_model.py
 new file mode 100644
-index 0000000..faecb7a
+index 00000000..f507aa05
 --- /dev/null
 +++ b/tests/models/test_hstu_model.py
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,325 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -406,8 +505,62 @@ index 0000000..faecb7a
 +    model._profile_ranking_forward = profile
 +    input_ids = torch.zeros(2, dtype=torch.long)
 +    positions = torch.arange(2)
-+    assert model.forward(input_ids, positions) is expected
++    kwargs = {"hstu_synthetic": True} if dummy_kind == "jit_warmup" else {}
++    assert model.forward(input_ids, positions, **kwargs) is expected
 +    profile.assert_called_once_with(input_ids, positions)
++
++
++@pytest.mark.parametrize("kwargs", [{}, {"hstu_synthetic": False}], ids=["omitted", "false"])
++def test_forward_requires_ranking_batch_for_real_requests(hstu, monkeypatch, kwargs):
++    forward_context = SimpleNamespace(
++        attn_metadata=object(),
++        is_padding=torch.zeros(2, dtype=torch.bool),
++    )
++    monkeypatch.setattr(hstu, "get_forward_context", lambda: forward_context)
++    model = object.__new__(hstu.HSTUForCausalLM)
++    model._profile_ranking_forward = Mock()
++
++    with pytest.raises(ValueError, match="ranking_batch"):
++        model.forward(torch.zeros(2, dtype=torch.long), torch.arange(2), **kwargs)
++    model._profile_ranking_forward.assert_not_called()
++
++
++@pytest.mark.parametrize(
++    "req_id, registered, in_warmup, expected",
++    [
++        ("_v2_mixed_warmup_decode_", True, True, True),
++        ("_v2_mixed_warmup_prefill_0_", True, True, True),
++        ("_context_warmup_0_", True, True, True),
++        ("_warmup_0_", True, True, True),
++        ("_v2_mixed_warmup_decode_", True, False, False),
++        ("_v2_mixed_warmup_prefill_0_", True, False, False),
++        ("_context_warmup_0_", True, False, False),
++        ("_warmup_0_", True, False, False),
++        ("req_0_0123456789abcdef", False, False, True),
++        ("req_0_0123456789abcdef", True, False, False),
++        ("real-request", True, False, False),
++    ],
++)
++def test_ranking_model_state_classifies_synthetic_inputs(
++    hstu, req_id, registered, in_warmup, expected
++):
++    state_cls = hstu.HSTUForCausalLM.get_model_state_cls()
++    state = object.__new__(state_cls)
++    state.rope_state = None
++    input_batch = SimpleNamespace(req_ids=[req_id])
++    req_states = SimpleNamespace(req_id_to_index={req_id: 0} if registered else {})
++
++    token = hstu._in_hstu_warmup.set(in_warmup)
++    try:
++        inputs = state.prepare_inputs(input_batch, req_states)
++    finally:
++        hstu._in_hstu_warmup.reset(token)
++    assert inputs["hstu_synthetic"] is expected
++    if not expected:
++        model = Mock()
++        with pytest.raises(ValueError, match="requires ranking_batch"):
++            hstu.HSTUForCausalLM.forward(model, None, None, ranking_batch=None, **inputs)
++        model._profile_ranking_forward.assert_not_called()
 +
 +
 +def test_ranking_model_state_skips_text_sampler_warmup(hstu):
@@ -461,7 +614,7 @@ index 0000000..faecb7a
 +        )
 diff --git a/tests/models/test_hstu_registration.py b/tests/models/test_hstu_registration.py
 new file mode 100644
-index 0000000..9b9cb41
+index 00000000..9b9cb412
 --- /dev/null
 +++ b/tests/models/test_hstu_registration.py
 @@ -0,0 +1,97 @@
@@ -564,10 +717,10 @@ index 0000000..9b9cb41
 +    assert calls == ["defaults", "register", "environment", "patches"]
 diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
 new file mode 100644
-index 0000000..1f80bed
+index 00000000..3d78a07f
 --- /dev/null
 +++ b/tests/models/test_hstu_weights.py
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,275 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -636,13 +789,18 @@ index 0000000..1f80bed
 +    assert [call.kwargs["name"] for call in init.call_args_list] == ["fc.weight"]
 +
 +
-+def _model_with_projection(hstu, monkeypatch, tp):
++def _model_with_projections(hstu, monkeypatch, tp):
 +    class Row(nn.Linear):
 +        input_size = 12
 +
++    class Merged(nn.Linear):
++        output_sizes = [4] * 4
++
 +    model = _model(hstu)
 +    model.proj = Row(Row.input_size // tp, 2, bias=False)
++    model.uvqk = Merged(2, sum(Merged.output_sizes) // tp)
 +    monkeypatch.setattr(hstu, "RowParallelLinear", Row)
++    monkeypatch.setattr(hstu, "MergedColumnParallelLinear", Merged)
 +    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: tp)
 +    return model
 +
@@ -650,12 +808,7 @@ index 0000000..1f80bed
 +@pytest.mark.l1
 +@pytest.mark.parametrize("tp", [1, 2, 4])
 +def test_projection_layouts(hstu, monkeypatch, tp):
-+    class Merged(nn.Linear):
-+        output_sizes = [4] * 4
-+
-+    model = _model_with_projection(hstu, monkeypatch, tp)
-+    model.uvqk = Merged(2, 16)
-+    monkeypatch.setattr(hstu, "MergedColumnParallelLinear", Merged)
++    model = _model_with_projections(hstu, monkeypatch, tp)
 +    data = {
 +        "uvqk.weight": torch.arange(32.0).view(16, 2),
 +        "uvqk.bias": torch.arange(16.0),
@@ -682,9 +835,33 @@ index 0000000..1f80bed
 +
 +
 +@pytest.mark.l1
++@pytest.mark.parametrize("tp", [1, 2, 4])
++@pytest.mark.parametrize(
++    "param_name, shape",
++    [
++        pytest.param("weight", (15, 2), id="weight-too-few-rows"),
++        pytest.param("weight", (17, 2), id="weight-too-many-rows"),
++        pytest.param("weight", (16, 3), id="weight-wrong-columns"),
++        pytest.param("bias", (15,), id="bias-too-few-rows"),
++        pytest.param("bias", (17,), id="bias-too-many-rows"),
++    ],
++)
++def test_load_weights_rejects_invalid_uvqk_shape(hstu, monkeypatch, tp, param_name, shape):
++    model = _model_with_projections(hstu, monkeypatch, tp)
++    param = getattr(model.uvqk, param_name)
++    param.weight_loader = Mock()
++    expected_shape = (sum(model.uvqk.output_sizes), *param.shape[1:])
++    name = f"uvqk.{param_name}"
++    with pytest.raises(ValueError) as exc_info:
++        model.load_weights([(name, torch.zeros(shape))])
++    assert f"{name} expected shape {expected_shape}" in str(exc_info.value)
++    param.weight_loader.assert_not_called()
++
++
++@pytest.mark.l1
 +@pytest.mark.parametrize("rows, cols", [(2, 13), (2, 18), (3, 12)])
 +def test_load_weights_rejects_invalid_projection_shape(hstu, monkeypatch, rows, cols):
-+    model = _model_with_projection(hstu, monkeypatch, tp=2)
++    model = _model_with_projections(hstu, monkeypatch, tp=2)
 +    model.proj.weight.weight_loader = Mock()
 +    with pytest.raises(ValueError, match=r"proj\.weight expected shape \(2, 12\)"):
 +        model.load_weights([("proj.weight", torch.zeros(rows, cols))])

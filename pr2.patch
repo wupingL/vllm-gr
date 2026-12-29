@@ -1,6 +1,59 @@
+diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
+index 9f09c71a..769da7c7 100644
+--- a/docs/design/patch_inventory.yaml
++++ b/docs/design/patch_inventory.yaml
+@@ -304,6 +304,20 @@ patches:
+   risk: high
+   contract: ascend-jit-before-backend-init
+   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
++- id: GR-PATCH-027
++  scope: backend
++  backend_id: cuda
++  owner: vllm_gr/models/model/hstu.py
++  installer: vllm_gr.models.model.hstu._install_hstu_warmup_hooks
++  activation: HSTURankingModelState initialization in the CUDA worker.
++  validator_or_test:
++  - tests/contract/test_upstream_patch_contracts.py::test_hstu_warmup_lifecycle
++  process_roles:
++  - worker
++  target: vllm.v1.worker.gpu.warmup._warmup_kernels, run_mixed_prefill_decode_warmup and run_context_prefill_warmup
++  risk: medium
++  contract: hstu-warmup-lifecycle
++  removal_condition: vLLM exposes a trusted warmup signal to model state input preparation.
+ retired_patches:
+ - id: GR-PATCH-003
+   historical_target: vllm.logprobs.FlatLogprobs.append_fast
+diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
+index ed219938..e4d94944 100644
+--- a/docs/design/runtime_patch_inventory.md
++++ b/docs/design/runtime_patch_inventory.md
+@@ -346,6 +346,23 @@ hook once vLLM offers an equivalent backend option before initialization.
+ 
+ Risk: `high`; process roles: `worker`
+ 
++### GR-PATCH-027 - HSTU warmup detection
++
++Scope: `backend`; backend ID: `cuda`
++
++Owner: `vllm_gr/models/model/hstu.py`
++
++Installer: `vllm_gr.models.model.hstu._install_hstu_warmup_hooks`
++
++HSTU ranking state initialization wraps `_warmup_kernels`,
++`run_mixed_prefill_decode_warmup` and `run_context_prefill_warmup` in
++`vllm.v1.worker.gpu.warmup`. Each helper marks its execution context for
++the duration of the call. A real request can reuse a warmup ID and still
++requires ranking data. Remove the wrappers when vLLM provides a trusted
++warmup signal to model state input preparation.
++
++Risk: `medium`; process roles: `worker`
++
+ ## Retired patches
+ 
+ Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.
 diff --git a/vllm_gr/models/config/__init__.py b/vllm_gr/models/config/__init__.py
 new file mode 100644
-index 0000000..1b7828b
+index 00000000..1b7828b2
 --- /dev/null
 +++ b/vllm_gr/models/config/__init__.py
 @@ -0,0 +1,4 @@
@@ -10,7 +63,7 @@ index 0000000..1b7828b
 +"""Model configuration classes registered by vLLM-GR."""
 diff --git a/vllm_gr/models/config/hstu.py b/vllm_gr/models/config/hstu.py
 new file mode 100644
-index 0000000..9386458
+index 00000000..93864589
 --- /dev/null
 +++ b/vllm_gr/models/config/hstu.py
 @@ -0,0 +1,134 @@
@@ -150,7 +203,7 @@ index 0000000..9386458
 +        return config_dict
 diff --git a/vllm_gr/models/model/__init__.py b/vllm_gr/models/model/__init__.py
 new file mode 100644
-index 0000000..3e0b3c6
+index 00000000..3e0b3c6c
 --- /dev/null
 +++ b/vllm_gr/models/model/__init__.py
 @@ -0,0 +1,4 @@
@@ -160,10 +213,10 @@ index 0000000..3e0b3c6
 +"""Model implementations registered by vLLM-GR."""
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
 new file mode 100644
-index 0000000..cc7dae5
+index 00000000..43cb2324
 --- /dev/null
 +++ b/vllm_gr/models/model/hstu.py
-@@ -0,0 +1,893 @@
+@@ -0,0 +1,987 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -172,11 +225,14 @@ index 0000000..cc7dae5
 +from __future__ import annotations
 +
 +import math
-+from collections.abc import Iterable
++from collections.abc import Callable, Iterable
++from contextvars import ContextVar
 +from dataclasses import dataclass
++from functools import wraps
 +from itertools import islice
 +from typing import Any, Optional
 +
++import regex as re
 +import torch
 +import torch.nn.functional as F
 +from vllm.config import VllmConfig
@@ -205,7 +261,11 @@ index 0000000..cc7dae5
 +)
 +from vllm.model_executor.models.utils import make_layers, maybe_prefix
 +from vllm.platforms import current_platform
++from vllm.sampling_params import SamplingParams
++from vllm.v1.core.sched.output import NewRequestData
++from vllm.v1.worker.gpu.input_batch import InputBatch
 +from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++from vllm.v1.worker.gpu.states import RequestState
 +
 +from vllm_gr.models.config.hstu import HSTUConfig
 +from vllm_gr.models.registry import get_model_attention_backend
@@ -602,16 +662,98 @@ index 0000000..cc7dae5
 +        return self._output_postprocessor(candidates, timestamps)
 +
 +
++_in_hstu_warmup = ContextVar("in_hstu_warmup", default=False)
++
++
++def _wrap_warmup(helper: Callable[..., Any]) -> Callable[..., Any]:
++    @wraps(helper)
++    def wrapped(*args: Any, **kwargs: Any) -> Any:
++        token = _in_hstu_warmup.set(True)
++        try:
++            return helper(*args, **kwargs)
++        finally:
++            _in_hstu_warmup.reset(token)
++
++    setattr(wrapped, "_hstu_warmup_context", _in_hstu_warmup)
++    return wrapped
++
++
++def _install_hstu_warmup_hooks() -> None:
++    from vllm.v1.worker.gpu import warmup
++
++    # vLLM 0.36 has no warmup flag. These helpers own all synthetic
++    # forwards for kernel warmup and KV cache sizing, including cleanup.
++    for name in (
++        "_warmup_kernels",
++        "run_mixed_prefill_decode_warmup",
++        "run_context_prefill_warmup",
++    ):
++        helper = getattr(warmup, name)
++        if getattr(helper, "_hstu_warmup_context", None) is not _in_hstu_warmup:
++            setattr(warmup, name, _wrap_warmup(helper))
++
++
 +class HSTURankingModelState(DefaultModelState):
-+    """Model state that skips the text-sampler warmup for ranking scores."""
++    """Adapt vLLM profiling and scheduler warmup to single-column ranking scores."""
 +
 +    # HSTU builds ranking features from item and action IDs.
 +    supports_prompt_embeds = False
 +
++    _dummy_id = re.compile(r"req_[0-9]+_[0-9a-f]{16}")
++
++    def __init__(self, *args: Any, **kwargs: Any) -> None:
++        super().__init__(*args, **kwargs)
++        _install_hstu_warmup_hooks()
++
++    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
++        if _in_hstu_warmup.get() and new_req_data.sampling_params is not None:
++            # V2 registers both the sampler and prompt logprobs after this hook.
++            # Greedy sampling yields token 0 from a single score. Replace the
++            # shared warmup params so neither worker requests vocabulary logits.
++            new_req_data.sampling_params = SamplingParams(
++                temperature=0.0,
++                max_tokens=new_req_data.sampling_params.max_tokens,
++                watermarking=False,
++            )
++        super().add_request(req_index, new_req_data)
++
++    def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
++        inputs: dict[str, Any] = super().prepare_inputs(input_batch, req_states)
++        req_ids = input_batch.req_ids
++        # Trust the active helper because real requests can reuse warmup IDs
++        # when ID randomization is disabled. InputBatch.make_dummy separately
++        # uses unregistered IDs even during autotuning with attention enabled.
++        inputs["hstu_synthetic"] = bool(req_ids) and (
++            _in_hstu_warmup.get()
++            or all(
++                self._dummy_id.fullmatch(rid) and rid not in req_states.req_id_to_index
++                for rid in req_ids
++            )
++        )
++        return inputs
++
 +    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
-+        """Skip the vocabulary-sized sampler warmup; HSTU returns one score per row."""
++        """Skip the memory profiler's vocabulary-sized dummy sampler pass."""
 +        del sampler, hidden_states
 +        return True
++
++
++def _is_profile_or_capture(input_ids: torch.Tensor) -> bool:
++    """Recognize synthetic forwards that bypass the model state's prepare_inputs."""
++    try:
++        context = get_forward_context()
++    except AssertionError:  # No vLLM forward context.
++        return False
++    if context.attn_metadata is None:  # Initial memory profile skips attention.
++        return True
++    padding = getattr(context, "is_padding", None)
++    if padding is None or padding.dtype != torch.bool or padding.shape != input_ids.shape:
++        return False
++    # Capture and its eager warmup use all-padding inputs. Reading a device
++    # scalar during capture would synchronize the stream.
++    if padding.is_cuda and torch.cuda.is_current_stream_capturing():
++        return True
++    return padding.numel() > 0 and bool(padding.all())
 +
 +
 +class HSTUForCausalLM(torch.nn.Module):
@@ -649,7 +791,7 @@ index 0000000..cc7dae5
 +
 +    @staticmethod
 +    def get_model_state_cls() -> type[DefaultModelState]:
-+        """Use the ranking state that does not run the text sampler warmup."""
++        """Use the ranking state for profiling and scheduler warmup."""
 +        return HSTURankingModelState
 +
 +    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -663,11 +805,11 @@ index 0000000..cc7dae5
 +    ) -> torch.Tensor:
 +        ranking_batch: Any = kwargs.get("ranking_batch")
 +        if ranking_batch is None:
-+            # vLLM's memory profile, autotune, graph capture, and scheduler
-+            # JIT warmup all reach this point without gr_params. ForwardContext
-+            # has no synthetic-run flag, so rejecting the missing batch here
-+            # also rejects valid warmup. Keep the profiling compatibility path
-+            # until the runner provides an explicit synthetic indicator.
++            synthetic = kwargs.get("hstu_synthetic")
++            if synthetic is None:
++                synthetic = _is_profile_or_capture(input_ids)
++            if synthetic is not True:
++                raise ValueError("HSTU requires ranking_batch for real requests")
 +            return self._profile_ranking_forward(input_ids, positions)
 +
 +        num_targets = list(ranking_batch.candidate_num)
@@ -858,6 +1000,11 @@ index 0000000..cc7dae5
 +                continue
 +            module = modules.get(name.rpartition(".")[0])
 +            if isinstance(module, MergedColumnParallelLinear):
++                expected_shape = (sum(module.output_sizes), *param.shape[1:])
++                if tuple(weight.shape) != expected_shape:
++                    raise ValueError(
++                        f"HSTU {name} expected shape {expected_shape}, got {tuple(weight.shape)}"
++                    )
 +                shards = weight.chunk(len(module.output_sizes), dim=0)
 +                for shard_id, shard in enumerate(shards):
 +                    param.weight_loader(param, shard.contiguous(), shard_id)
@@ -1059,7 +1206,7 @@ index 0000000..cc7dae5
 +        )
 diff --git a/vllm_gr/models/registry.py b/vllm_gr/models/registry.py
 new file mode 100644
-index 0000000..c44a33e
+index 00000000..c44a33ea
 --- /dev/null
 +++ b/vllm_gr/models/registry.py
 @@ -0,0 +1,115 @@
@@ -1179,7 +1326,7 @@ index 0000000..c44a33e
 +                continue
 +            ModelRegistry.register_model(architecture, model_path)
 diff --git a/vllm_gr/plugin.py b/vllm_gr/plugin.py
-index afb4f76..86093ef 100644
+index afb4f766..86093ef7 100644
 --- a/vllm_gr/plugin.py
 +++ b/vllm_gr/plugin.py
 @@ -27,6 +27,7 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:

@@ -1,5 +1,5 @@
 diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
-index 9f09c71a..c2063c79 100644
+index 769da7c7..31a7fc6d 100644
 --- a/docs/design/patch_inventory.yaml
 +++ b/docs/design/patch_inventory.yaml
 @@ -8,7 +8,7 @@ pre_upgrade_baseline:
@@ -22,11 +22,11 @@ index 9f09c71a..c2063c79 100644
      local admission before publication asks the selected platform and never infers capabilities from device names.
      For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
    validator_or_test:
-@@ -304,6 +306,28 @@ patches:
-   risk: high
-   contract: ascend-jit-before-backend-init
-   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
-+- id: GR-PATCH-027
+@@ -318,6 +320,28 @@ patches:
+   risk: medium
+   contract: hstu-warmup-lifecycle
+   removal_condition: vLLM exposes a trusted warmup signal to model state input preparation.
++- id: GR-PATCH-028
 +  scope: backend
 +  backend_id: cuda
 +  owner: vllm_gr/v1/worker/cuda/v2/ranking.py
@@ -52,7 +52,7 @@ index 9f09c71a..c2063c79 100644
  - id: GR-PATCH-003
    historical_target: vllm.logprobs.FlatLogprobs.append_fast
 diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
-index ed219938..47700c75 100644
+index e4d94944..3fc30adb 100644
 --- a/docs/design/runtime_patch_inventory.md
 +++ b/docs/design/runtime_patch_inventory.md
 @@ -37,9 +37,9 @@ hook. Its installer can run later, for example when a Worker initializes its
@@ -80,11 +80,11 @@ index ed219938..47700c75 100644
  
  ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
  
-@@ -346,6 +351,28 @@ hook once vLLM offers an equivalent backend option before initialization.
+@@ -363,6 +368,28 @@ warmup signal to model state input preparation.
  
- Risk: `high`; process roles: `worker`
+ Risk: `medium`; process roles: `worker`
  
-+### GR-PATCH-027 - CUDA V2 dense ranking
++### GR-PATCH-028 - CUDA V2 dense ranking
 +
 +Scope: `backend`; backend ID: `cuda`
 +
