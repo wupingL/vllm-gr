@@ -1,9 +1,9 @@
 diff --git a/tests/helpers/hstu_attention.py b/tests/helpers/hstu_attention.py
 new file mode 100644
-index 0000000..2613893
+index 0000000..fb97ebd
 --- /dev/null
 +++ b/tests/helpers/hstu_attention.py
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,108 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -17,15 +17,29 @@ index 0000000..2613893
 +import torch
 +
 +_HSTU_HEAD_SIZES = (32, 64, 128, 256)
++_SM100_MAJOR = 10
++_HSTU_DTYPE_DISABLED_FLAGS = {
++    torch.float16: "HSTU_DISABLE_FP16",
++    torch.bfloat16: "HSTU_DISABLE_BF16",
++}
 +
 +
-+def _declared_hstu_built_head_sizes() -> frozenset[int] | None:
-+    """Read the head-size specializations declared by the installed HSTU build."""
++def _declared_hstu_built_head_sizes(
++    capability: tuple[int, int] | None = None,
++) -> frozenset[int] | None:
++    """Read the head-size specializations declared by the installed HSTU build.
++
++    HSTU_DISABLE_HDIM* only describes the AOT C++ kernels. The SM100 path
++    compiles its own kernels at runtime, so ignore those flags there. An
++    explicit HSTU_BUILT_HEAD_SIZES override still takes precedence.
++    """
 +    declared = environ.get("HSTU_BUILT_HEAD_SIZES")
 +    if declared is not None:
 +        parsed = frozenset(int(size) for size in declared.split(",") if size.strip())
 +        if parsed:
 +            return parsed
++    if capability is not None and capability[0] == _SM100_MAJOR:
++        return None
 +    if any(f"HSTU_DISABLE_HDIM{size}" in environ for size in _HSTU_HEAD_SIZES):
 +        # FBGEMM setup.py compares exactly against "TRUE".
 +        enabled = frozenset(
@@ -37,9 +51,6 @@ index 0000000..2613893
 +    return None
 +
 +
-+_HSTU_BUILT_HEAD_SIZES = _declared_hstu_built_head_sizes()
-+
-+
 +def _hstu_build_skip_reason(head_size: int, built_head_sizes: frozenset[int] | None) -> str | None:
 +    """Return a skip reason when the available build set excludes the size."""
 +    if built_head_sizes is None or head_size in built_head_sizes:
@@ -48,6 +59,16 @@ index 0000000..2613893
 +        f"head_size={head_size} is not compiled into this HSTU build "
 +        f"(available: {sorted(built_head_sizes)})"
 +    )
++
++
++def _hstu_dtype_skip_reason(dtype: torch.dtype, capability: tuple[int, int] | None) -> str | None:
++    """Return a skip reason when the C++ HSTU build explicitly excludes a dtype."""
++    if capability is not None and capability[0] == _SM100_MAJOR:
++        return None
++    flag = _HSTU_DTYPE_DISABLED_FLAGS.get(dtype)
++    if flag is None or environ.get(flag) != "TRUE":
++        return None
++    return f"dtype {dtype} is disabled in this HSTU build ({flag}=TRUE)"
 +
 +
 +def make_hstu_impl(
@@ -93,10 +114,10 @@ index 0000000..2613893
 +    return state, metadata
 diff --git a/tests/kernels/attention/test_hstu_attention_gpu.py b/tests/kernels/attention/test_hstu_attention_gpu.py
 new file mode 100644
-index 0000000..b5d40de
+index 0000000..1b5b07c
 --- /dev/null
 +++ b/tests/kernels/attention/test_hstu_attention_gpu.py
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,150 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -109,8 +130,9 @@ index 0000000..b5d40de
 +import torch
 +
 +from tests.helpers.hstu_attention import (
-+    _HSTU_BUILT_HEAD_SIZES,
++    _declared_hstu_built_head_sizes,
 +    _hstu_build_skip_reason,
++    _hstu_dtype_skip_reason,
 +    make_attached_metadata,
 +    make_hstu_impl,
 +)
@@ -141,7 +163,7 @@ index 0000000..b5d40de
 +    return torch.cat(outputs)
 +
 +
-+def _cuda_impl() -> Any:
++def _cuda_impl(dtype: torch.dtype) -> Any:
 +    if not torch.cuda.is_available():
 +        pytest.skip("requires CUDA")
 +    from vllm.platforms.interface import DeviceCapability
@@ -151,11 +173,14 @@ index 0000000..b5d40de
 +        CudaHSTUAttentionImpl,
 +    )
 +
-+    if not CudaHSTUAttentionBackend.supports_compute_capability(
-+        DeviceCapability(*torch.cuda.get_device_capability())
-+    ):
++    compute_capability = DeviceCapability(*torch.cuda.get_device_capability())
++    if not CudaHSTUAttentionBackend.supports_compute_capability(compute_capability):
 +        pytest.skip("requires a supported CUDA compute capability")
-+    skip_reason = _hstu_build_skip_reason(_HEAD_DIM, _HSTU_BUILT_HEAD_SIZES)
++    capability = (compute_capability.major, compute_capability.minor)
++    skip_reason = _hstu_build_skip_reason(_HEAD_DIM, _declared_hstu_built_head_sizes(capability))
++    if skip_reason is not None:
++        pytest.skip(skip_reason)
++    skip_reason = _hstu_dtype_skip_reason(dtype, capability)
 +    if skip_reason is not None:
 +        pytest.skip(skip_reason)
 +    return make_hstu_impl(
@@ -179,7 +204,7 @@ index 0000000..b5d40de
 +    pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
 +    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
 +        pytest.skip("requires CUDA BF16 support")
-+    impl = _cuda_impl()
++    impl = _cuda_impl(dtype)
 +
 +    gen = torch.Generator().manual_seed(611)
 +    cpu = [torch.randn((8, 4, 128), generator=gen).to(dtype) for _ in range(3)]
@@ -206,7 +231,7 @@ index 0000000..b5d40de
 +    pytest.importorskip("hstu", reason="requires the standalone FBGEMM HSTU extension")
 +    if not torch.cuda.is_bf16_supported():
 +        pytest.skip("requires CUDA BF16 support")
-+    impl = _cuda_impl()
++    impl = _cuda_impl(torch.bfloat16)
 +    torch.manual_seed(611)
 +    cpu = [torch.randn((_ROWS, _HEADS, _HEAD_DIM)) for _ in range(3)]
 +    query, key, value = [x.to(torch.bfloat16) for x in cpu]
@@ -245,10 +270,10 @@ index 0000000..b5d40de
 +    torch.testing.assert_close(perturbed[others], base[others], atol=1e-3, rtol=1e-3)
 diff --git a/tests/v1/attention/test_cuda_hstu_attn.py b/tests/v1/attention/test_cuda_hstu_attn.py
 new file mode 100644
-index 0000000..78cffda
+index 0000000..7c1721b
 --- /dev/null
 +++ b/tests/v1/attention/test_cuda_hstu_attn.py
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,785 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +"""Dense HSTU dispatch contracts for the pinned FBGEMM kernels."""
@@ -266,10 +291,10 @@ index 0000000..78cffda
 +from vllm.v1.attention.backend import AttentionCGSupport, AttentionType
 +
 +from tests.helpers.hstu_attention import (
-+    _HSTU_BUILT_HEAD_SIZES,
 +    _HSTU_HEAD_SIZES,
 +    _declared_hstu_built_head_sizes,
 +    _hstu_build_skip_reason,
++    _hstu_dtype_skip_reason,
 +    make_attached_metadata,
 +    make_hstu_impl,
 +)
@@ -803,29 +828,39 @@ index 0000000..78cffda
 +        assert bool(torch.isfinite(output).all())
 +        torch.testing.assert_close(output, torch.full_like(output, 51200.0))
 +
++    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
++    @pytest.mark.parametrize("fault", ["zeros", "10pct_high"])  # type: ignore[misc]
 +    def test_head_size_probe_rejects_compiled_out_size(
-+        self, capability: Mock, load_hstu: Mock, probe_cache: _ProbeCache
++        self,
++        capability: Mock,
++        load_hstu: Mock,
++        probe_cache: _ProbeCache,
++        dtype: torch.dtype,
++        fault: str,
 +    ) -> None:
 +        capability.return_value = (8, 9)
 +        kernel = load_hstu.return_value
-+        kernel.side_effect = lambda **kwargs: (
-+            _probe_reference(kwargs["q"], kwargs["scaling_seqlen"])
-+            if kwargs["q"].shape[-1] == 128
-+            else torch.zeros_like(kwargs["q"])
-+        )
 +
-+        q = torch.zeros(20, 2, 128, dtype=torch.float16)
++        def run_kernel(**kwargs: Any) -> torch.Tensor:
++            if kwargs["q"].shape[-1] == 128:
++                return _probe_reference(kwargs["q"], kwargs["scaling_seqlen"])
++            if fault == "zeros":
++                return torch.zeros_like(kwargs["q"])
++            return _probe_reference(kwargs["q"], kwargs["scaling_seqlen"]) * 1.1
++
++        kernel.side_effect = run_kernel
++        q = torch.zeros(20, 2, 128, dtype=dtype)
 +        metadata = _metadata([1, 7], q.device)
 +        output = torch.empty_like(q)
 +        _impl(128).forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output)
 +
-+        q = torch.zeros(20, 2, 256, dtype=torch.float16)
++        q = torch.zeros(20, 2, 256, dtype=dtype)
 +        metadata = _metadata([1, 7], q.device)
 +        with pytest.raises(RuntimeError, match="does not support head_size=256"):
 +            _impl(256).forward(
 +                torch.nn.Identity(), q, q, q, torch.empty(0), metadata, torch.empty_like(q)
 +            )
-+        assert (None, torch.float16, 256) not in probe_cache
++        assert (None, dtype, 256) not in probe_cache
 +
 +    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 +    @pytest.mark.parametrize("head_size", [32, 64, 128, 256])  # type: ignore[misc]
@@ -953,6 +988,31 @@ index 0000000..78cffda
 +            "head_size=32 is not compiled into this HSTU build (available: [128])"
 +        )
 +
++    def test_sm100_ignores_cpp_head_size_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        for size in _HSTU_HEAD_SIZES:
++            monkeypatch.delenv(f"HSTU_DISABLE_HDIM{size}", raising=False)
++        monkeypatch.delenv("HSTU_BUILT_HEAD_SIZES", raising=False)
++        monkeypatch.setenv("HSTU_DISABLE_HDIM128", "TRUE")
++        assert _declared_hstu_built_head_sizes((9, 0)) == frozenset({32, 64, 256})
++        assert _declared_hstu_built_head_sizes((10, 0)) is None
++        assert _hstu_build_skip_reason(128, _declared_hstu_built_head_sizes((9, 0))) is not None
++        assert _hstu_build_skip_reason(128, _declared_hstu_built_head_sizes((10, 0))) is None
++        monkeypatch.setenv("HSTU_BUILT_HEAD_SIZES", "64, 128")
++        assert _declared_hstu_built_head_sizes((10, 0)) == frozenset({64, 128})
++
++    def test_hstu_dtype_skip_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        for flag in ("HSTU_DISABLE_FP16", "HSTU_DISABLE_BF16"):
++            monkeypatch.delenv(flag, raising=False)
++        assert _hstu_dtype_skip_reason(torch.float16, (9, 0)) is None
++        assert _hstu_dtype_skip_reason(torch.bfloat16, (9, 0)) is None
++        monkeypatch.setenv("HSTU_DISABLE_FP16", "TRUE")
++        assert _hstu_dtype_skip_reason(torch.bfloat16, (9, 0)) is None
++        assert _hstu_dtype_skip_reason(torch.float16, (9, 0)) is not None
++        assert _hstu_dtype_skip_reason(torch.float16, (10, 0)) is None
++        monkeypatch.setenv("HSTU_DISABLE_BF16", "TRUE")
++        assert _hstu_dtype_skip_reason(torch.bfloat16, (9, 0)) is not None
++        assert _hstu_dtype_skip_reason(torch.bfloat16, (10, 0)) is None
++
 +
 +@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")  # type: ignore[misc]
 +@pytest.mark.l2  # type: ignore[misc]
@@ -972,7 +1032,11 @@ index 0000000..78cffda
 +        is not None
 +    ):
 +        pytest.skip(f"head_size={head_size} is not supported on this CUDA capability")
-+    skip_reason = _hstu_build_skip_reason(head_size, _HSTU_BUILT_HEAD_SIZES)
++    capability = (compute_capability.major, compute_capability.minor)
++    skip_reason = _hstu_dtype_skip_reason(dtype, capability)
++    if skip_reason is not None:
++        pytest.skip(skip_reason)
++    skip_reason = _hstu_build_skip_reason(head_size, _declared_hstu_built_head_sizes(capability))
 +    if skip_reason is not None:
 +        pytest.skip(skip_reason)
 +    impl = _impl(head_size=head_size)
@@ -997,10 +1061,10 @@ index 0000000..78cffda
 +    torch.testing.assert_close(output, expected.to(dtype), rtol=0.02, atol=0)
 diff --git a/tests/v1/attention/test_hstu_metadata.py b/tests/v1/attention/test_hstu_metadata.py
 new file mode 100644
-index 0000000..519fb4a
+index 0000000..3858a6c
 --- /dev/null
 +++ b/tests/v1/attention/test_hstu_metadata.py
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,198 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1054,6 +1118,31 @@ index 0000000..519fb4a
 +    )
 +    assert backend.find_hstu_attention_metadata({"skip": NS(), "layer": obj}) is state
 +    assert backend.find_hstu_attention_metadata(None) is None
++
++
++@pytest.mark.parametrize(  # type: ignore[misc]
++    ("context_len", "expected_cu_seqlens_q", "expected_max_seq_len", "expected_packed_tokens"),
++    [
++        (0, [0, 4, 6], 4, 6),
++        (2, [0, 6, 10], 6, 10),
++    ],
++)
++def test_fold_honors_non_default_context_len(
++    backend: Any,
++    context_len: int,
++    expected_cu_seqlens_q: list[int],
++    expected_max_seq_len: int,
++    expected_packed_tokens: int,
++) -> None:
++    state = backend.build_hstu_attention_metadata(
++        [4, 2], [2, 1], context_len=context_len, device=torch.device("cpu")
++    )
++    assert state.query_start_loc.tolist() == [0, 6, 9]
++    assert state.cu_seqlens_q.tolist() == expected_cu_seqlens_q
++    assert state.max_seq_len == expected_max_seq_len
++    assert state.scaling_seqlen == expected_max_seq_len
++    assert state.packed_tokens == expected_packed_tokens
++    assert state.max_num_targets == 2
 +
 +
 +@pytest.mark.parametrize(  # type: ignore[misc]
