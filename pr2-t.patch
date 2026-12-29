@@ -181,14 +181,6 @@ index 0000000..49b6752
 +    assert not ranking_model_requested_from_config({"architectures": []})
 +    assert not ranking_model_requested_from_config({"architectures": "HSTUForCausalLM"})
 +    assert not ranking_model_requested_from_config({})
-diff --git a/tests/models/__init__.py b/tests/models/__init__.py
-new file mode 100644
-index 0000000..2620989
---- /dev/null
-+++ b/tests/models/__init__.py
-@@ -0,0 +1,2 @@
-+# SPDX-License-Identifier: Apache-2.0
-+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 diff --git a/tests/models/test_hstu_model.py b/tests/models/test_hstu_model.py
 new file mode 100644
 index 0000000..de3d416
@@ -430,10 +422,10 @@ index 0000000..de3d416
 +        )
 diff --git a/tests/models/test_hstu_registration.py b/tests/models/test_hstu_registration.py
 new file mode 100644
-index 0000000..524ebe1
+index 0000000..6d7e7b2
 --- /dev/null
 +++ b/tests/models/test_hstu_registration.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,96 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -508,7 +500,8 @@ index 0000000..524ebe1
 +    platforms = types.ModuleType("vllm_gr.platforms")
 +    platforms.__path__ = []
 +    platforms.get_current_gr_platform = lambda: SimpleNamespace(
-+        check_environment=lambda: calls.append("environment")
++        check_environment=lambda: calls.append("environment"),
++        install_ranking_attention_hooks=lambda: calls.append("hooks"),
 +    )
 +    errors = types.ModuleType("vllm_gr.platforms.errors")
 +    errors.UnsupportedBackendError = UnsupportedBackendError
@@ -528,7 +521,7 @@ index 0000000..524ebe1
 +
 +    state = plugin.initialize_runtime()
 +    assert state == {"patch_count": 0, "patches": {}}
-+    assert calls == ["defaults", "register", "environment", "patches"]
++    assert calls == ["defaults", "environment", "register", "hooks", "patches"]
 diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
 new file mode 100644
 index 0000000..4efbeec
