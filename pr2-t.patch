@@ -431,7 +431,7 @@ new file mode 100644
 index 0000000..7fe375b
 --- /dev/null
 +++ b/tests/models/test_hstu_registration.py
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,94 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -505,8 +505,7 @@ index 0000000..7fe375b
 +    platforms = types.ModuleType("vllm_gr.platforms")
 +    platforms.__path__ = []
 +    platforms.get_current_gr_platform = lambda: SimpleNamespace(
-+        check_environment=lambda: calls.append("environment"),
-+        install_ranking_attention_hooks=lambda: calls.append("hooks"),
++        check_environment=lambda: calls.append("environment")
 +    )
 +    errors = types.ModuleType("vllm_gr.platforms.errors")
 +    errors.UnsupportedBackendError = UnsupportedBackendError
@@ -526,7 +525,7 @@ index 0000000..7fe375b
 +
 +    state = plugin.initialize_runtime()
 +    assert state == {"patch_count": 0, "patches": {}}
-+    assert calls == ["defaults", "environment", "register", "hooks", "patches"]
++    assert calls == ["defaults", "register", "environment", "patches"]
 diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
 new file mode 100644
 index 0000000..c30fe86
