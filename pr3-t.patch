@@ -1,12 +1,13 @@
 diff --git a/tests/engine/test_hstu_config.py b/tests/engine/test_hstu_config.py
 new file mode 100644
-index 00000000..553685a7
+index 00000000..e68d7fa2
 --- /dev/null
 +++ b/tests/engine/test_hstu_config.py
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,413 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
 +"""Local model detection, engine defaults and scheduler selection for dense ranking."""
 +
 +import json
@@ -32,7 +33,10 @@ index 00000000..553685a7
 +from vllm_gr.engine import arg_utils
 +from vllm_gr.models import registry
 +from vllm_gr.v1.core import sched
-+from vllm_gr.v1.core.sched.ranking_scheduler import AsyncRankingScheduler, RankingScheduler
++from vllm_gr.v1.core.sched.ranking_scheduler import (
++    AsyncRankingScheduler,
++    RankingScheduler,
++)
 +
 +pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 +
@@ -415,13 +419,14 @@ index 00000000..553685a7
 +    assert original.scheduler_cls is Scheduler
 diff --git a/tests/v1/engine/test_hstu_scheduler.py b/tests/v1/engine/test_hstu_scheduler.py
 new file mode 100644
-index 00000000..142981f6
+index 00000000..4a470015
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_scheduler.py
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,362 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
 +"""Validate dense ranking requests and finish them without a sampled token."""
 +
 +from types import SimpleNamespace as NS
@@ -782,13 +787,14 @@ index 00000000..142981f6
 +        ranking_update.assert_not_called()
 diff --git a/tests/v1/worker/test_hstu_ranking.py b/tests/v1/worker/test_hstu_ranking.py
 new file mode 100644
-index 00000000..d441ffef
+index 00000000..12d6f525
 --- /dev/null
 +++ b/tests/v1/worker/test_hstu_ranking.py
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,496 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
 +"""Dense ranking request validation, V2 batch collection, output and CUDA hooks."""
 +
 +from types import SimpleNamespace as NS
@@ -1247,6 +1253,24 @@ index 00000000..d441ffef
 +    ]
 +
 +
++@pytest.mark.parametrize("is_ranking", [True, False])
++def test_cuda_add_requests_records_only_for_ranking_models(runner, monkeypatch, is_ranking):
++    if not is_ranking:
++        runner.vllm_config.model_config.hf_config = NS(model_type="other")
++    step = _step()
++    record = Mock()
++    monkeypatch.setattr(ranking, "record_ranking_requests_v2", record)
++    native = Mock(spec=[])  # Prevent Mock from fabricating the hook marker.
++    add = hooks.make_patched_add_requests(native)
++
++    assert add(runner, step) is native.return_value
++    native.assert_called_once_with(runner, step)
++    if is_ranking:
++        record.assert_called_once_with(runner, step)
++    else:
++        record.assert_not_called()
++
++
 +def test_cuda_add_requests_registers_batch_and_calls_native(runner, batch):
 +    runner.native = Mock()
 +    step = _step()
@@ -1264,10 +1288,31 @@ index 00000000..d441ffef
 +    assert sample(active_runner, sentinel.grammar) is active_runner.native.return_value
 +    active_runner.native.assert_called_once_with(sentinel.grammar)
 diff --git a/tests/v1/worker/test_model_runner_patch.py b/tests/v1/worker/test_model_runner_patch.py
-index eeaefd0a..af830a9a 100644
+index eeaefd0a..7ef519ea 100644
 --- a/tests/v1/worker/test_model_runner_patch.py
 +++ b/tests/v1/worker/test_model_runner_patch.py
-@@ -37,16 +37,6 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
+@@ -19,12 +19,19 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
+     from vllm.v1.worker.gpu_worker import Worker
+ 
+     from vllm_gr.v1.worker.cuda.v2 import model_runner
++    from vllm_gr.v1.worker.cuda.v2.ranking import _CUDA_RANKING_ADD_MARKER
+     from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
+     from vllm_gr.v1.worker.hot_update import reload_trie
+ 
+     assert issubclass(model_runner.CudaGRModelRunnerV2, GPUModelRunner)
+     assert model_runner.CudaGRModelRunnerV2.prepare_inputs is GPUModelRunner.prepare_inputs
+-    assert model_runner.CudaGRModelRunnerV2.add_requests is GPUModelRunner.add_requests
++    cuda_add = model_runner.CudaGRModelRunnerV2.add_requests
++    native_add = GPUModelRunner.add_requests
++    assert getattr(cuda_add, _CUDA_RANKING_ADD_MARKER, False) is True
++    # Importing the subclass before runtime hooks creates two wrappers around the same native method.
++    assert getattr(cuda_add, "__wrapped__", cuda_add) is getattr(
++        native_add, "__wrapped__", native_add
++    )
+     assert CudaGRWorker.init_device is Worker.init_device
+     assert CudaGRWorker.reload_trie is reload_trie
+ 
+@@ -37,16 +44,6 @@ def test_cuda_worker_reuses_native_device_init_and_prefill(
      factory.assert_called_once_with(worker.vllm_config, worker.device)
  
  

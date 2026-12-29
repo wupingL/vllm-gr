@@ -1,15 +1,15 @@
 diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
-index 3941000f..4ddd7230 100644
+index 9f09c71a..c2063c79 100644
 --- a/docs/design/patch_inventory.yaml
 +++ b/docs/design/patch_inventory.yaml
 @@ -8,7 +8,7 @@ pre_upgrade_baseline:
  current_runtime:
    cuda:
-     vllm: 0.36.0rc0
+     vllm: 0.36.0
 -  # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
 +  # ROCm reuses the CUDA Worker without installing the CUDA plugin's global ranking hooks.
    rocm:
-     vllm: 0.36.0rc0
+     vllm: 0.36.0
    npu:
 @@ -79,7 +79,9 @@ patches:
    owner: vllm_gr/engine/arg_utils.py
@@ -22,16 +22,7 @@ index 3941000f..4ddd7230 100644
      local admission before publication asks the selected platform and never infers capabilities from device names.
      For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
    validator_or_test:
-@@ -143,7 +145,7 @@ patches:
-     vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint
-   activation: the shared EngineCore plan detects incomplete request
-     dispatch or Trie-capacity initialization. The constructor checks opt-in User KV settings before native startup.
--    When plugin loading occurs inside the first native constructor, KV initialization selects the Beam scheduler
-+    When plugin loading occurs inside the first native constructor, KV initialization selects the Beam or ranking scheduler
-     before the native scheduler lookup. Native EngineCore owns executor cleanup on initialization failure.
-     Before accepting requests it verifies actual Worker readiness, including the concrete Backend/Impl classes and
-     resolved decode modes without an execution binding. After readiness and native KV validation, it binds Ascend
-@@ -299,6 +301,28 @@ patches:
+@@ -304,6 +306,28 @@ patches:
    risk: high
    contract: ascend-jit-before-backend-init
    removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
@@ -61,7 +52,7 @@ index 3941000f..4ddd7230 100644
  - id: GR-PATCH-003
    historical_target: vllm.logprobs.FlatLogprobs.append_fast
 diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
-index 84f741c2..9c2b97bd 100644
+index ed219938..47700c75 100644
 --- a/docs/design/runtime_patch_inventory.md
 +++ b/docs/design/runtime_patch_inventory.md
 @@ -37,9 +37,9 @@ hook. Its installer can run later, for example when a Worker initializes its
@@ -89,16 +80,7 @@ index 84f741c2..9c2b97bd 100644
  
  ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
  
-@@ -177,7 +182,7 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
- 
- A direct EngineCore can first load GR inside the native constructor. The
- new constructor wrapper only handles subsequent calls. In that first call,
--`EngineCore._initialize_kv_caches` selects the Beam scheduler before native
-+`EngineCore._initialize_kv_caches` selects the Beam or ranking scheduler before native
- scheduler lookup. The wrapper skips selection if the constructor already
- performed it. If selection fails during KV initialization, native EngineCore
- shuts down the executor and propagates the original error.
-@@ -334,6 +339,28 @@ hook once vLLM offers an equivalent backend option before initialization.
+@@ -346,6 +351,28 @@ hook once vLLM offers an equivalent backend option before initialization.
  
  Risk: `high`; process roles: `worker`
  
@@ -128,7 +110,7 @@ index 84f741c2..9c2b97bd 100644
  
  Retired IDs stay in the YAML inventory for traceability. Their historical targets have no active installer.
 diff --git a/vllm_gr/config/scheduler.py b/vllm_gr/config/scheduler.py
-index 603447e6..9cd57b90 100644
+index 5c1345aa..bca642d0 100644
 --- a/vllm_gr/config/scheduler.py
 +++ b/vllm_gr/config/scheduler.py
 @@ -1,6 +1,6 @@
@@ -139,7 +121,7 @@ index 603447e6..9cd57b90 100644
  
  from __future__ import annotations
  
-@@ -14,11 +14,24 @@ if TYPE_CHECKING:
+@@ -17,11 +17,24 @@ if TYPE_CHECKING:
      from vllm.config import VllmConfig
  
  GR_ASYNC_SCHEDULER = "vllm_gr.v1.core.sched.gr_scheduler.GRAsyncScheduler"
@@ -163,9 +145,9 @@ index 603447e6..9cd57b90 100644
 +            GRConfig().write_to_vllm_config(config)
 +        return
      if gr.beam_max_width is None:
-         return
-     validate_gr_execution_config(config)
-@@ -48,6 +61,74 @@ def select_gr_scheduler(config: VllmConfig) -> None:
+         if gr.attention_backend is GRAttentionBackend.CUSTOM:
+             validate_gr_core_backend(config)
+@@ -53,6 +66,74 @@ def select_gr_scheduler(config: VllmConfig) -> None:
          config.scheduler_config = beam_scheduler
  
  
@@ -409,7 +391,7 @@ index 23c3c4fc..c93da782 100644
  
      from dataclasses import asdict
 diff --git a/vllm_gr/patch.py b/vllm_gr/patch.py
-index b1887f85..0ee096ee 100644
+index a60cba00..053c6210 100644
 --- a/vllm_gr/patch.py
 +++ b/vllm_gr/patch.py
 @@ -229,7 +229,24 @@ def initialize_required_beam_patches() -> BeamPatchReport:
@@ -466,10 +448,10 @@ index c485ef15..d6afb043 100644
          from ..compat import check_vllm_runtime
  
 diff --git a/vllm_gr/platforms/interface.py b/vllm_gr/platforms/interface.py
-index 13451de3..53519f99 100644
+index ba831b4a..294892a4 100644
 --- a/vllm_gr/platforms/interface.py
 +++ b/vllm_gr/platforms/interface.py
-@@ -104,6 +104,12 @@ class GRPlatform(Platform):
+@@ -113,6 +113,12 @@ class GRPlatform(Platform):
      def check_and_update_gr_config(self, config: VllmConfig) -> None:
          """Validate platform-specific settings after native configuration."""
  
@@ -508,10 +490,10 @@ index 86093ef7..d3f3e0ba 100644
      from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
  
 diff --git a/vllm_gr/v1/core/sched/gr_scheduler.py b/vllm_gr/v1/core/sched/gr_scheduler.py
-index 35b96cae..0ac5917e 100644
+index 7c563a21..3768bc17 100644
 --- a/vllm_gr/v1/core/sched/gr_scheduler.py
 +++ b/vllm_gr/v1/core/sched/gr_scheduler.py
-@@ -297,6 +297,10 @@ class GRSchedulerMixin(_SchedulerBase):
+@@ -304,6 +304,10 @@ class GRSchedulerMixin(_SchedulerBase):
      def __init__(self, *args: Any, **kwargs: Any) -> None:
          config = args[0] if args else kwargs.get("vllm_config")
          if config is not None:
