@@ -160,10 +160,10 @@ index 0000000..3e0b3c6
 +"""Model implementations registered by vLLM-GR."""
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
 new file mode 100644
-index 0000000..c063a8c
+index 0000000..cc7dae5
 --- /dev/null
 +++ b/vllm_gr/models/model/hstu.py
-@@ -0,0 +1,953 @@
+@@ -0,0 +1,893 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -216,8 +216,6 @@ index 0000000..c063a8c
 +)
 +
 +logger = init_logger(__name__)
-+
-+_ASCEND_MAX_RANKING_CANDIDATES = 512
 +
 +
 +class _ProfileHSTUAttentionMetadata:
@@ -285,42 +283,6 @@ index 0000000..c063a8c
 +            raise ValueError("HSTU history must be [item, action] pairs")
 +        lengths.append(history_tokens // 2 + count)
 +    return lengths
-+
-+
-+def _max_profile_targets(raw_tokens: int, candidate_limit: int | None) -> int:
-+    """Return the largest legal candidate count for one raw request length."""
-+    if candidate_limit is None or raw_tokens <= candidate_limit:
-+        return raw_tokens
-+    targets = candidate_limit
-+    if (raw_tokens - targets) % 2:
-+        targets -= 1
-+    return targets
-+
-+
-+def _fill_profile_lengths(
-+    raw_lengths: list[int],
-+    *,
-+    start: int,
-+    remaining: int,
-+    candidate_ceiling: int,
-+    max_request_tokens: int,
-+) -> None:
-+    """Spend the profile token budget on the rows allowed to grow."""
-+    # Raw tokens up to the candidate ceiling add both a folded token and a
-+    # candidate. Past that ceiling only pairs of history tokens add one folded
-+    # token; an odd tail would drop a candidate without adding folded work.
-+    for index in range(start, len(raw_lengths)):
-+        if remaining <= 0:
-+            return
-+        add = min(remaining, candidate_ceiling - raw_lengths[index])
-+        if add > 0:
-+            raw_lengths[index] += add
-+            remaining -= add
-+    for index in range(start, len(raw_lengths)):
-+        pairs = min(remaining // 2, (max_request_tokens - raw_lengths[index]) // 2)
-+        if pairs > 0:
-+            raw_lengths[index] += 2 * pairs
-+            remaining -= 2 * pairs
 +
 +
 +def preprocess_ranking_batch(
@@ -643,6 +605,9 @@ index 0000000..c063a8c
 +class HSTURankingModelState(DefaultModelState):
 +    """Model state that skips the text-sampler warmup for ranking scores."""
 +
++    # HSTU builds ranking features from item and action IDs.
++    supports_prompt_embeds = False
++
 +    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
 +        """Skip the vocabulary-sized sampler warmup; HSTU returns one score per row."""
 +        del sampler, hidden_states
@@ -660,8 +625,8 @@ index 0000000..c063a8c
 +
 +    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
 +        super().__init__()
-+        if current_platform.device_type not in ("cuda", "npu"):
-+            raise RuntimeError("dense HSTU ranking mode requires CUDA or Ascend NPU")
++        if current_platform.device_type != "cuda":
++            raise RuntimeError("dense HSTU ranking mode requires CUDA")
 +        if vllm_config.model_config.dtype not in (torch.float16, torch.bfloat16):
 +            raise ValueError("dense HSTU ranking mode requires float16 or bfloat16")
 +        self.config: HSTUConfig = vllm_config.model_config.hf_config
@@ -799,14 +764,6 @@ index 0000000..c063a8c
 +            geometries.append(batch_geometry)
 +        return geometries
 +
-+    def _profile_candidate_limit(self) -> int | None:
-+        """Return the per-request candidate ceiling enforced by the backend."""
-+        # Ascend HSTU attention rejects candidate_num above 512, so the profile
-+        # must stay inside that guard or profiling itself is rejected.
-+        if current_platform.device_type == "npu":
-+            return _ASCEND_MAX_RANKING_CANDIDATES
-+        return None
-+
 +    def _profile_max_request_tokens(self, num_tokens: int) -> int:
 +        max_model_len = getattr(self.model_config, "max_model_len", None)
 +        if max_model_len:
@@ -815,14 +772,17 @@ index 0000000..c063a8c
 +
 +    @staticmethod
 +    def _profile_layout(
-+        raw_lengths: list[int], candidate_limit: int | None
++        num_tokens: int, num_reqs: int, max_request_tokens: int
 +    ) -> tuple[list[int], list[int]]:
++        """Reserve one candidate per request, then fill requests in order."""
++        remaining = num_tokens - num_reqs
 +        qsl = [0]
-+        for raw_length in raw_lengths:
-+            qsl.append(qsl[-1] + raw_length)
-+        num_targets = [
-+            _max_profile_targets(raw_length, candidate_limit) for raw_length in raw_lengths
-+        ]
++        num_targets = []
++        for _ in range(num_reqs):
++            extra = min(remaining, max_request_tokens - 1)
++            remaining -= extra
++            num_targets.append(1 + extra)
++            qsl.append(qsl[-1] + num_targets[-1])
 +        return qsl, num_targets
 +
 +    def _profile_ranking_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
@@ -831,33 +791,17 @@ index 0000000..c063a8c
 +        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
 +        max_num_seqs = max(1, min(int(max_num_seqs), num_tokens))
 +        max_request_tokens = self._profile_max_request_tokens(num_tokens)
-+        candidate_limit = self._profile_candidate_limit()
 +        context_len = int(getattr(self.config, "contextual_seq_len", 0) or 0)
 +        best_num_reqs = 1
 +        best_score = -1
 +        for num_reqs in range(1, max_num_seqs + 1):
 +            long_tokens = min(max_request_tokens, num_tokens - num_reqs + 1)
-+            folded_width = (long_tokens + _max_profile_targets(long_tokens, candidate_limit)) // 2
-+            score = num_reqs * (folded_width + context_len)
++            score = num_reqs * (long_tokens + context_len)
 +            if score >= best_score:
 +                best_score = score
 +                best_num_reqs = num_reqs
 +
-+        raw_lengths = [1] * best_num_reqs
-+        raw_lengths[0] = min(max_request_tokens, num_tokens - best_num_reqs + 1)
-+        remaining = num_tokens - sum(raw_lengths)
-+        other_limit = min(max_request_tokens, raw_lengths[0])
-+        candidate_ceiling = (
-+            other_limit if candidate_limit is None else min(other_limit, candidate_limit)
-+        )
-+        _fill_profile_lengths(
-+            raw_lengths,
-+            start=1,
-+            remaining=remaining,
-+            candidate_ceiling=candidate_ceiling,
-+            max_request_tokens=other_limit,
-+        )
-+        return self._profile_layout(raw_lengths, candidate_limit)
++        return self._profile_layout(num_tokens, best_num_reqs, max_request_tokens)
 +
 +    def _profile_batch_geometry(self, num_tokens: int) -> tuple[list[int], list[int]]:
 +        """Build a legal layout that maximizes packed tokens and candidates."""
@@ -865,21 +809,7 @@ index 0000000..c063a8c
 +        max_num_seqs = getattr(scheduler_config, "max_num_seqs", 1) or 1
 +        num_reqs = max(1, min(int(max_num_seqs), num_tokens))
 +        max_request_tokens = self._profile_max_request_tokens(num_tokens)
-+        candidate_limit = self._profile_candidate_limit()
-+        candidate_ceiling = (
-+            max_request_tokens
-+            if candidate_limit is None
-+            else min(max_request_tokens, candidate_limit)
-+        )
-+        raw_lengths = [1] * num_reqs
-+        _fill_profile_lengths(
-+            raw_lengths,
-+            start=0,
-+            remaining=num_tokens - num_reqs,
-+            candidate_ceiling=candidate_ceiling,
-+            max_request_tokens=max_request_tokens,
-+        )
-+        return self._profile_layout(raw_lengths, candidate_limit)
++        return self._profile_layout(num_tokens, num_reqs, max_request_tokens)
 +
 +    def compute_logits(self, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
 +        return hidden_states
@@ -932,6 +862,11 @@ index 0000000..c063a8c
 +                for shard_id, shard in enumerate(shards):
 +                    param.weight_loader(param, shard.contiguous(), shard_id)
 +            elif isinstance(module, RowParallelLinear) and tp_size > 1:
++                expected_shape = (param.shape[0], module.input_size)
++                if weight.shape != expected_shape:
++                    raise ValueError(
++                        f"HSTU {name} expected shape {expected_shape}, got {tuple(weight.shape)}"
++                    )
 +                param.weight_loader(param, _repack_stu_output_weight(weight, tp_size))
 +            else:
 +                default_weight_loader(param, weight)
@@ -954,6 +889,11 @@ index 0000000..c063a8c
 +    """
 +
 +    groups = 3
++    if weight.ndim != 2 or weight.shape[1] % (groups * tp_size):
++        raise ValueError(
++            "HSTU output weight must be a matrix with input width divisible by "
++            f"3 * tp_size ({groups * tp_size}), got shape {tuple(weight.shape)}"
++        )
 +    per_group = weight.shape[1] // groups
 +    per_rank = per_group // tp_size
 +    blocks = []
@@ -1119,10 +1059,10 @@ index 0000000..c063a8c
 +        )
 diff --git a/vllm_gr/models/registry.py b/vllm_gr/models/registry.py
 new file mode 100644
-index 0000000..f015f77
+index 0000000..c44a33e
 --- /dev/null
 +++ b/vllm_gr/models/registry.py
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,115 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1154,7 +1094,6 @@ index 0000000..f015f77
 +        },
 +        attention_backends={
 +            "cuda": ("vllm_gr.v1.attention.backends.cuda.hstu_attn.CudaHSTUAttentionBackend"),
-+            "ascend": ("vllm_gr.v1.attention.backends.ascend.hstu_attn.AscendHSTUAttentionBackend"),
 +        },
 +    ),
 +}

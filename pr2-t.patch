@@ -1,9 +1,9 @@
 diff --git a/tests/config/test_hstu.py b/tests/config/test_hstu.py
 new file mode 100644
-index 0000000..49b6752
+index 0000000..8c76df6
 --- /dev/null
 +++ b/tests/config/test_hstu.py
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,178 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -145,6 +145,7 @@ index 0000000..49b6752
 +    assert ranking_model_registration(cfg) is entry
 +    assert ranking_gr_model(cfg)
 +    assert entry.architectures == {"HSTUForCausalLM": "vllm_gr.models.model.hstu:HSTUForCausalLM"}
++    assert set(entry.attention_backends) == {"cuda"}
 +    assert entry.attention_backends["cuda"].endswith(".CudaHSTUAttentionBackend")
 +
 +    direct_architecture = SimpleNamespace(
@@ -183,10 +184,10 @@ index 0000000..49b6752
 +    assert not ranking_model_requested_from_config({})
 diff --git a/tests/models/test_hstu_model.py b/tests/models/test_hstu_model.py
 new file mode 100644
-index 0000000..ccd5cb3
+index 0000000..faecb7a
 --- /dev/null
 +++ b/tests/models/test_hstu_model.py
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,271 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -255,6 +256,12 @@ index 0000000..ccd5cb3
 +    def forward(self, embeddings, lengths, timestamps, num_targets):
 +        del lengths, timestamps, num_targets
 +        return embeddings
++
++
++def test_hstu_rejects_npu_before_reading_config(hstu, monkeypatch):
++    monkeypatch.setattr(hstu, "current_platform", SimpleNamespace(device_type="npu"))
++    with pytest.raises(RuntimeError, match="CUDA"):
++        hstu.HSTUForCausalLM(vllm_config=SimpleNamespace())
 +
 +
 +def test_missing_user_ids_use_safe_lookup_and_mask_user_feature(hstu):
@@ -410,6 +417,7 @@ index 0000000..ccd5cb3
 +    model = object.__new__(hstu.HSTUForCausalLM)
 +    state_cls = resolve_model_state_cls(None, model)
 +    assert state_cls is hstu.HSTUForCausalLM.get_model_state_cls()
++    assert state_cls.supports_prompt_embeds is False
 +    state = object.__new__(state_cls)
 +
 +    sampler = Mock()
@@ -423,6 +431,15 @@ index 0000000..ccd5cb3
 +    GPUModelRunner._dummy_sampler_run(runner, hidden_states)
 +    warmup_model.compute_logits.assert_not_called()
 +    sampler.assert_not_called()
++
++
++def test_ranking_model_state_rejects_prompt_embeds(hstu):
++    from vllm.v1.worker.gpu.model_states import init_model_state
++
++    model = object.__new__(hstu.HSTUForCausalLM)
++    config = SimpleNamespace(model_config=SimpleNamespace(enable_prompt_embeds=True))
++    with pytest.raises(ValueError, match="enable-prompt-embeds"):
++        init_model_state(config, model, encoder_cache=None, device=torch.device("cpu"))
 +
 +
 +@pytest.mark.parametrize(
@@ -547,10 +564,10 @@ index 0000000..9b9cb41
 +    assert calls == ["defaults", "register", "environment", "patches"]
 diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
 new file mode 100644
-index 0000000..4efbeec
+index 0000000..1f80bed
 --- /dev/null
 +++ b/tests/models/test_hstu_weights.py
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,251 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -619,21 +636,26 @@ index 0000000..4efbeec
 +    assert [call.kwargs["name"] for call in init.call_args_list] == ["fc.weight"]
 +
 +
++def _model_with_projection(hstu, monkeypatch, tp):
++    class Row(nn.Linear):
++        input_size = 12
++
++    model = _model(hstu)
++    model.proj = Row(Row.input_size // tp, 2, bias=False)
++    monkeypatch.setattr(hstu, "RowParallelLinear", Row)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: tp)
++    return model
++
++
 +@pytest.mark.l1
 +@pytest.mark.parametrize("tp", [1, 2, 4])
 +def test_projection_layouts(hstu, monkeypatch, tp):
 +    class Merged(nn.Linear):
 +        output_sizes = [4] * 4
 +
-+    class Row(nn.Linear):
-+        pass
-+
-+    model = _model(hstu)
++    model = _model_with_projection(hstu, monkeypatch, tp)
 +    model.uvqk = Merged(2, 16)
-+    model.proj = Row(12, 2, bias=False)
 +    monkeypatch.setattr(hstu, "MergedColumnParallelLinear", Merged)
-+    monkeypatch.setattr(hstu, "RowParallelLinear", Row)
-+    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: tp)
 +    data = {
 +        "uvqk.weight": torch.arange(32.0).view(16, 2),
 +        "uvqk.bias": torch.arange(16.0),
@@ -657,6 +679,23 @@ index 0000000..4efbeec
 +        expected = data["proj.weight"].view(2, 3, tp, -1).transpose(1, 2).reshape(2, 12)
 +        model.proj.weight.weight_loader.assert_called_once()
 +        assert torch.equal(model.proj.weight.weight_loader.call_args.args[1], expected)
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("rows, cols", [(2, 13), (2, 18), (3, 12)])
++def test_load_weights_rejects_invalid_projection_shape(hstu, monkeypatch, rows, cols):
++    model = _model_with_projection(hstu, monkeypatch, tp=2)
++    model.proj.weight.weight_loader = Mock()
++    with pytest.raises(ValueError, match=r"proj\.weight expected shape \(2, 12\)"):
++        model.load_weights([("proj.weight", torch.zeros(rows, cols))])
++    model.proj.weight.weight_loader.assert_not_called()
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("width", range(13, 18))
++def test_repack_stu_output_weight_rejects_non_divisible_width(hstu, width):
++    with pytest.raises(ValueError, match="input width divisible"):
++        hstu._repack_stu_output_weight(torch.zeros(2, width), tp_size=2)
 +
 +
 +@pytest.mark.l1
@@ -717,6 +756,27 @@ index 0000000..4efbeec
 +            context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
 +            device=ids.device,
 +        )
++
++
++@pytest.mark.l1
++def test_prepare_inputs_short_first(hstu):
++    config = _model(hstu).config
++    ids = torch.tensor([3, 10, 4, 1, 11, 2, 13, 7, 8])
++    positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5])
++    features = hstu.preprocess_ranking_batch(
++        ids,
++        positions,
++        [0, 3, 9],
++        [1, 2],
++        (2, 3),
++        config=config,
++        context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
++        device=ids.device,
++    )
++    assert features.model_lengths.tolist() == [3, 5]
++    assert features.token_index.tolist() == [0, 1, 2, 5, 6, 7, 8, 9]
++    assert features.candidate_index.tolist() == [2, 6, 7]
++    assert features.candidate_ids.tolist() == [4, 7, 8]
 +
 +
 +@pytest.mark.l1
