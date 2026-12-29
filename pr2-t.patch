@@ -183,10 +183,10 @@ index 0000000..49b6752
 +    assert not ranking_model_requested_from_config({})
 diff --git a/tests/models/test_hstu_model.py b/tests/models/test_hstu_model.py
 new file mode 100644
-index 0000000..de3d416
+index 0000000..ccd5cb3
 --- /dev/null
 +++ b/tests/models/test_hstu_model.py
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,255 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -403,6 +403,28 @@ index 0000000..de3d416
 +    profile.assert_called_once_with(input_ids, positions)
 +
 +
++def test_ranking_model_state_skips_text_sampler_warmup(hstu):
++    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
++    from vllm.v1.worker.gpu.model_states import resolve_model_state_cls
++
++    model = object.__new__(hstu.HSTUForCausalLM)
++    state_cls = resolve_model_state_cls(None, model)
++    assert state_cls is hstu.HSTUForCausalLM.get_model_state_cls()
++    state = object.__new__(state_cls)
++
++    sampler = Mock()
++    hidden_states = torch.zeros(4, 1)
++    assert state.dummy_sampler_run(sampler, hidden_states) is True
++
++    # The production warmup helper must return before compute_logits or the
++    # text sampler receives a single-column ranking score tensor.
++    warmup_model = Mock()
++    runner = SimpleNamespace(sampler=sampler, model_state=state, model=warmup_model)
++    GPUModelRunner._dummy_sampler_run(runner, hidden_states)
++    warmup_model.compute_logits.assert_not_called()
++    sampler.assert_not_called()
++
++
 +@pytest.mark.parametrize(
 +    "candidate_num", [[], [0], [-1], [2, 0], [1.5], [True], [None], ["1"], [2, "1"]]
 +)
@@ -422,10 +444,10 @@ index 0000000..de3d416
 +        )
 diff --git a/tests/models/test_hstu_registration.py b/tests/models/test_hstu_registration.py
 new file mode 100644
-index 0000000..6d7e7b2
+index 0000000..9b9cb41
 --- /dev/null
 +++ b/tests/models/test_hstu_registration.py
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,97 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -500,8 +522,7 @@ index 0000000..6d7e7b2
 +    platforms = types.ModuleType("vllm_gr.platforms")
 +    platforms.__path__ = []
 +    platforms.get_current_gr_platform = lambda: SimpleNamespace(
-+        check_environment=lambda: calls.append("environment"),
-+        install_ranking_attention_hooks=lambda: calls.append("hooks"),
++        check_environment=lambda: calls.append("environment")
 +    )
 +    errors = types.ModuleType("vllm_gr.platforms.errors")
 +    errors.UnsupportedBackendError = UnsupportedBackendError
@@ -521,7 +542,9 @@ index 0000000..6d7e7b2
 +
 +    state = plugin.initialize_runtime()
 +    assert state == {"patch_count": 0, "patches": {}}
-+    assert calls == ["defaults", "environment", "register", "hooks", "patches"]
++    # #1144 registers ranking models before the environment check. Attention
++    # hooks are added by the engine integration (#1146), not this branch.
++    assert calls == ["defaults", "register", "environment", "patches"]
 diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
 new file mode 100644
 index 0000000..4efbeec

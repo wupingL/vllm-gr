@@ -160,10 +160,10 @@ index 0000000..3e0b3c6
 +"""Model implementations registered by vLLM-GR."""
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
 new file mode 100644
-index 0000000..7e337e5
+index 0000000..c063a8c
 --- /dev/null
 +++ b/vllm_gr/models/model/hstu.py
-@@ -0,0 +1,938 @@
+@@ -0,0 +1,953 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -205,6 +205,7 @@ index 0000000..7e337e5
 +)
 +from vllm.model_executor.models.utils import make_layers, maybe_prefix
 +from vllm.platforms import current_platform
++from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 +
 +from vllm_gr.models.config.hstu import HSTUConfig
 +from vllm_gr.models.registry import get_model_attention_backend
@@ -639,6 +640,15 @@ index 0000000..7e337e5
 +        return self._output_postprocessor(candidates, timestamps)
 +
 +
++class HSTURankingModelState(DefaultModelState):
++    """Model state that skips the text-sampler warmup for ranking scores."""
++
++    def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
++        """Skip the vocabulary-sized sampler warmup; HSTU returns one score per row."""
++        del sampler, hidden_states
++        return True
++
++
 +class HSTUForCausalLM(torch.nn.Module):
 +    # The feature and head stages used to hang off the backbone, so existing
 +    # checkpoints still spell their weights with the backbone prefix.
@@ -671,6 +681,11 @@ index 0000000..7e337e5
 +        self.model = HSTUModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
 +        self._ranking_head = HSTURankingHead(self.config)
 +        self._dense_module = HSTUPredictionHead(self.config)
++
++    @staticmethod
++    def get_model_state_cls() -> type[DefaultModelState]:
++        """Use the ranking state that does not run the text sampler warmup."""
++        return HSTURankingModelState
 +
 +    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
 +        return self._embedding_collection.embed_input_ids(input_ids)
