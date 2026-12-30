@@ -1,0 +1,1682 @@
+diff --git a/vllm_gr/models/adapters/__init__.py b/vllm_gr/models/adapters/__init__.py
+new file mode 100644
+index 00000000..f4b33a4a
+--- /dev/null
++++ b/vllm_gr/models/adapters/__init__.py
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++"""Model input adapters."""
++
++from vllm_gr.models.adapters.hstu import HSTUFeatures, HSTUInputAdapter, HSTUModelInputs
++
++__all__ = ["HSTUFeatures", "HSTUInputAdapter", "HSTUModelInputs"]
+diff --git a/vllm_gr/models/adapters/hstu.py b/vllm_gr/models/adapters/hstu.py
+new file mode 100644
+index 00000000..abc3e38a
+--- /dev/null
++++ b/vllm_gr/models/adapters/hstu.py
+@@ -0,0 +1,252 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""HSTU input validation and explicit ranking-batch preparation."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass
++
++from vllm_gr.models.config.hstu import HSTUConfig
++from vllm_gr.ranking.contracts import (
++    RankingPrepared,
++    RankingRequest,
++    RankingResources,
++    RankingValidationError,
++)
++
++
++@dataclass(frozen=True, slots=True)
++class HSTUFeatures:
++    """Structured HSTU request features: one UID and item/action history."""
++
++    uid: int
++    history: Sequence[tuple[int, int]]
++
++    def __post_init__(self) -> None:
++        if isinstance(self.history, Sequence) and not isinstance(
++            self.history, (str, bytes, bytearray)
++        ):
++            events = tuple(tuple(e) if isinstance(e, list) else e for e in self.history)
++            object.__setattr__(self, "history", events)
++
++
++@dataclass(frozen=True, slots=True)
++class HSTUModelInputs:
++    """One immutable host snapshot. All three layouts are in request order."""
++
++    item_ids: tuple[int, ...]
++    actions: tuple[int, ...]
++    user_ids: tuple[int, ...]
++    folded_lengths: tuple[int, ...]
++    candidate_num: tuple[int, ...]
++    feature_offsets: tuple[int, ...]
++    backbone_offsets: tuple[int, ...]
++    candidate_offsets: tuple[int, ...]
++    feature_candidate_indices: tuple[int, ...]
++    backbone_candidate_indices: tuple[int, ...]
++
++    def validate_metadata(self) -> None:
++        """Reject absent or inconsistent metadata before any device work."""
++        if not self.user_ids or not self.item_ids or not self.actions:
++            raise ValueError("missing HSTU feature metadata")
++        rows = len(self.user_ids)
++        offsets = (self.feature_offsets, self.backbone_offsets, self.candidate_offsets)
++        if (
++            not self.folded_lengths
++            or len(self.folded_lengths) != rows
++            or not self.candidate_num
++            or len(self.candidate_num) != rows
++            or any(not seq or len(seq) != rows + 1 or seq[0] != 0 for seq in offsets)
++            or any(type(value) is not int for seq in offsets for value in seq)
++            or self.feature_offsets[-1] != len(self.item_ids)
++            or len(self.actions) != len(self.item_ids)
++            or not self.feature_candidate_indices
++            or not self.backbone_candidate_indices
++            or len(self.feature_candidate_indices) != self.candidate_offsets[-1]
++            or len(self.backbone_candidate_indices) != self.candidate_offsets[-1]
++        ):
++            raise ValueError("missing or inconsistent HSTU batch metadata")
++        for row, (length, count) in enumerate(
++            zip(self.folded_lengths, self.candidate_num, strict=True)
++        ):
++            start, end = self.candidate_offsets[row : row + 2]
++            if (
++                type(count) is not int
++                or type(length) is not int
++                or not 0 < count <= length
++                or end - start != count
++                or self.feature_offsets[row + 1] - self.feature_offsets[row] != length
++                or self.backbone_offsets[row + 1] - self.backbone_offsets[row] != length + 1
++            ):
++                raise ValueError(f"inconsistent HSTU lengths at row {row}")
++            for indices, stop in (
++                (self.feature_candidate_indices, self.feature_offsets[row + 1]),
++                (self.backbone_candidate_indices, self.backbone_offsets[row + 1]),
++            ):
++                if any(
++                    type(indices[i]) is not int or indices[i] != stop - end + i
++                    for i in range(start, end)
++                ):
++                    raise ValueError(f"inconsistent HSTU candidate positions at row {row}")
++
++
++class HSTUInputAdapter:
++    """Validate structured features and freeze one packed layout for the model."""
++
++    def __init__(self, config: HSTUConfig, *, allow_mixed_batches: bool = True) -> None:
++        self.config = config
++        self.allow_mixed_batches = allow_mixed_batches
++
++    def validate(self, request: RankingRequest) -> None:
++        """Reject malformed HSTU requests before the pipeline submits anything."""
++        features = request.features
++        if not isinstance(features, HSTUFeatures):
++            raise RankingValidationError("HSTU requests require HSTUFeatures")
++        item_vocab = self.config.embedding_config("item").vocab_size
++        user_vocab = self.config.embedding_config("user").vocab_size
++        uid = features.uid
++        if type(uid) is not int:
++            raise RankingValidationError("HSTU uid must be a single integer")
++        if not 0 <= uid < user_vocab:
++            raise RankingValidationError(
++                f"HSTU uid {uid} is outside the user table [0, {user_vocab})"
++            )
++        history = features.history
++        if not isinstance(history, tuple):
++            raise RankingValidationError("HSTU history must be a sequence of (item, action) pairs")
++        allowed_bits = 0
++        for weight in self.config.action_weights:
++            allowed_bits |= weight
++        for index, event in enumerate(history):
++            if not isinstance(event, (tuple, list)) or len(event) != 2:
++                raise RankingValidationError(
++                    f"HSTU history[{index}] must be an (item_id, action_mask) pair"
++                )
++            item_id, action_mask = event
++            if type(item_id) is not int:
++                raise RankingValidationError(f"HSTU history[{index}] item id must be an integer")
++            if not 0 <= item_id < item_vocab:
++                raise RankingValidationError(
++                    f"HSTU history item {item_id} is outside the item table [0, {item_vocab})"
++                )
++            if type(action_mask) is not int:
++                raise RankingValidationError(
++                    f"HSTU history[{index}] action must be an integer bit mask"
++                )
++            if action_mask < 0 or action_mask & ~allowed_bits:
++                raise RankingValidationError(
++                    f"HSTU history[{index}] action mask {action_mask} contains unsupported bits"
++                )
++        candidates = request.candidate_ids
++        if not candidates:
++            raise RankingValidationError("HSTU ranking requires at least one candidate")
++        for index, candidate in enumerate(candidates):
++            if type(candidate) is not int:
++                raise RankingValidationError(f"HSTU candidate[{index}] must be an integer item id")
++            if not 0 <= candidate < item_vocab:
++                raise RankingValidationError(
++                    f"HSTU candidate {candidate} is outside the item table [0, {item_vocab})"
++                )
++        # The preprocessor folds each pair into one slot. The positional
++        # encoder allocates its context slots separately.
++        folded_length = len(history) + len(candidates)
++        limit_name = "max_position_embeddings"
++        if getattr(self.config, limit_name, None) is None:
++            limit_name = "num_position_buckets"
++        max_positions = getattr(self.config, limit_name)
++        if folded_length > max_positions:
++            raise RankingValidationError(
++                f"HSTU folded length {folded_length} exceeds {limit_name}={max_positions}"
++            )
++
++    def _resources(self, inputs: HSTUModelInputs) -> RankingResources:
++        """Budget packed vectors and temporary storage for FP16/BF16 inference.
++
++        Account for both lookup branches, action expansion, MLP intermediates,
++        residuals, packed UVQK, contiguous Q/K/V, attention and the 3-way
++        projection. Layer scratch is reused. These are planning estimates,
++        excluding device-specific kernel workspaces and allocator overhead.
++        """
++        cfg = self.config
++        batch = len(inputs.user_ids)
++        tokens = inputs.backbone_offsets[-1]
++        candidates = inputs.candidate_offsets[-1]
++        pair_width = cfg.embedding_config("item").dim + cfg.embedding_config("category").dim
++        user_elements = batch * cfg.embedding_config("user").dim
++        vectors = len(inputs.item_ids) * pair_width + user_elements
++        actions = len(cfg.action_weights) * cfg.action_embedding_dim
++        projection = cfg.head_dim * cfg.num_attention_heads
++        encoding = 2 * actions + 4 * cfg.preprocessor_hidden_dim + 6 * cfg.hidden_size
++        backbone = 4 * cfg.hidden_size + 14 * projection
++        prediction = 2 * pair_width + 4 * cfg.hidden_size + 4 * 512
++        # masked_fill creates a second user tensor alongside the lookup vectors.
++        scratch = user_elements + tokens * (encoding + backbone) + candidates * prediction
++        # Allow 16 int64 vectors for packed indices, IDs and time buckets.
++        return RankingResources(
++            batch_size=batch,
++            total_candidates=candidates,
++            total_tokens=tokens,
++            max_request_tokens=max(inputs.folded_lengths) + 1,
++            feature_bytes=2 * vectors,
++            workspace_bytes=2 * scratch + 16 * 8 * tokens,
++        )
++
++    def prepare(self, requests: Sequence[RankingRequest]) -> RankingPrepared:
++        """Preserve raw action masks and never materialize generation tokens."""
++        if not requests:
++            raise RankingValidationError("HSTU preparation requires at least one request")
++        item_ids: list[int] = []
++        actions: list[int] = []
++        users: list[int] = []
++        lengths: list[int] = []
++        counts: list[int] = []
++        feature_offsets = [0]
++        backbone_offsets = [0]
++        candidate_offsets = [0]
++        feature_indices: list[int] = []
++        backbone_indices: list[int] = []
++        for row, request in enumerate(requests):
++            try:
++                self.validate(request)
++            except RankingValidationError as exc:
++                raise RankingValidationError(f"row {row} ({request.request_id!r}): {exc}") from exc
++            features = request.features
++            count = len(request.candidate_ids)
++            length = len(features.history) + count
++            if not self.allow_mixed_batches and row and (length, count) != (lengths[0], counts[0]):
++                raise RankingValidationError(
++                    f"row {row} ({request.request_id!r}): mixed HSTU batch shapes require "
++                    "explicit opt-in because attention scaling depends on batch composition"
++                )
++            users.append(features.uid)
++            lengths.append(length)
++            counts.append(count)
++            for item, mask in features.history:
++                item_ids.append(item)
++                actions.append(mask)
++            item_ids.extend(request.candidate_ids)
++            actions.extend([0] * count)
++            feature_offsets.append(len(item_ids))
++            backbone_offsets.append(backbone_offsets[-1] + length + 1)
++            candidate_offsets.append(candidate_offsets[-1] + count)
++            # Both native raw offsets and packed CUDA offsets use int32.
++            if max(backbone_offsets[-1], 2 * len(item_ids) - candidate_offsets[-1]) >= 2**31:
++                raise RankingValidationError(f"row {row} exceeds HSTU int32 offset limit")
++            feature_indices.extend(range(feature_offsets[-1] - count, feature_offsets[-1]))
++            backbone_indices.extend(range(backbone_offsets[-1] - count, backbone_offsets[-1]))
++
++        inputs = HSTUModelInputs(
++            item_ids=tuple(item_ids),
++            actions=tuple(actions),
++            user_ids=tuple(users),
++            folded_lengths=tuple(lengths),
++            candidate_num=tuple(counts),
++            feature_offsets=tuple(feature_offsets),
++            backbone_offsets=tuple(backbone_offsets),
++            candidate_offsets=tuple(candidate_offsets),
++            feature_candidate_indices=tuple(feature_indices),
++            backbone_candidate_indices=tuple(backbone_indices),
++        )
++        return RankingPrepared(inputs=inputs, resources=self._resources(inputs))
+diff --git a/vllm_gr/models/config/__init__.py b/vllm_gr/models/config/__init__.py
+new file mode 100644
+index 00000000..1b7828b2
+--- /dev/null
++++ b/vllm_gr/models/config/__init__.py
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Model configuration classes registered by vLLM-GR."""
+diff --git a/vllm_gr/models/config/hstu.py b/vllm_gr/models/config/hstu.py
+new file mode 100644
+index 00000000..47db66a1
+--- /dev/null
++++ b/vllm_gr/models/config/hstu.py
+@@ -0,0 +1,190 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Configuration classes for the dense HSTU model."""
++
++from __future__ import annotations
++
++import math
++from dataclasses import asdict, dataclass, field
++from typing import Any, cast
++
++from transformers.configuration_utils import PretrainedConfig
++
++__all__ = ["HSTUConfig", "HSTUEmbeddingConfig", "RankingConfig"]
++
++
++@dataclass(frozen=True)
++class HSTUEmbeddingConfig:
++    table_name: str = ""
++    vocab_size: int = 0
++    dim: int = 0
++    version: str | None = None
++
++    def __post_init__(self) -> None:
++        if self.version is not None and (
++            not isinstance(self.version, str) or not self.version.strip()
++        ):
++            raise ValueError("HSTU embedding table version must be a non-empty string")
++        if not isinstance(self.table_name, str) or not self.table_name.strip():
++            raise ValueError("HSTU embedding table_name must be non-empty")
++        if type(self.vocab_size) is not int or self.vocab_size <= 0:
++            raise ValueError(
++                f"HSTU embedding table {self.table_name!r} requires a positive vocab_size"
++            )
++        if type(self.dim) is not int or self.dim <= 0:
++            raise ValueError(f"HSTU embedding table {self.table_name!r} requires a positive dim")
++
++
++@dataclass
++class RankingConfig:
++    user_embedding_min_length: int = 20
++    embedding_configs: list[dict[str, Any] | HSTUEmbeddingConfig] | None = field(
++        default_factory=lambda: cast(
++            list[dict[str, Any] | HSTUEmbeddingConfig],
++            [
++                HSTUEmbeddingConfig(table_name="item", vocab_size=4096, dim=512),
++                HSTUEmbeddingConfig(table_name="user", vocab_size=1024, dim=512),
++                HSTUEmbeddingConfig(table_name="category", vocab_size=128, dim=512),
++            ],
++        )
++    )
++
++    def __post_init__(self) -> None:
++        if type(self.user_embedding_min_length) is not int or self.user_embedding_min_length < 0:
++            raise ValueError("user_embedding_min_length must be a non-negative integer")
++        embedding_configs = [
++            config if isinstance(config, HSTUEmbeddingConfig) else HSTUEmbeddingConfig(**config)
++            for config in self.embedding_configs or ()
++        ]
++        self.embedding_configs = cast(
++            list[dict[str, Any] | HSTUEmbeddingConfig],
++            embedding_configs,
++        )
++        table_names = [config.table_name for config in embedding_configs]
++        if len(table_names) != len(set(table_names)):
++            raise ValueError("HSTU embedding table names must be unique")
++
++
++class HSTUConfig(PretrainedConfig):
++    """HSTU model geometry and canonical per-table embedding declarations."""
++
++    model_type = "hstu"
++
++    def __init__(
++        self,
++        hidden_size: int = 4096,
++        num_hidden_layers: int = 12,
++        num_attention_heads: int = 16,
++        head_dim: int = 256,
++        num_position_buckets: int = 8192,
++        num_time_buckets: int = 2048,
++        contextual_seq_len: int = 1,
++        preprocessor_hidden_dim: int = 256,
++        action_embedding_dim: int = 8,
++        action_weights: list[int] | None = None,
++        input_item_vocab_size: int | None = None,
++        layernorm_epsilon: float = 1e-7,
++        task_config: dict[str, Any] | RankingConfig | None = None,
++        use_random_model: bool = False,
++        embedding_version: str | None = None,
++        synthetic_tables: list[str] | None = None,
++        **kwargs: Any,
++    ) -> None:
++        if type(contextual_seq_len) is not int or contextual_seq_len != 1:
++            raise ValueError(
++                "HSTU contextual_seq_len must be 1 until the preprocessor supports "
++                "multiple context tokens"
++            )
++        max_seq_len = kwargs.pop("max_seq_len", None)
++        if max_seq_len is not None and "max_position_embeddings" not in kwargs:
++            kwargs["max_position_embeddings"] = max_seq_len
++        for name, value in {
++            "hidden_size": hidden_size,
++            "num_hidden_layers": num_hidden_layers,
++            "num_attention_heads": num_attention_heads,
++            "head_dim": head_dim,
++            "preprocessor_hidden_dim": preprocessor_hidden_dim,
++            "action_embedding_dim": action_embedding_dim,
++            "num_position_buckets": num_position_buckets,
++            "num_time_buckets": num_time_buckets,
++            "max_position_embeddings": kwargs.get("max_position_embeddings"),
++        }.items():
++            if name == "max_position_embeddings" and value is None:
++                continue
++            if type(value) is not int or value <= 0:
++                raise ValueError(f"HSTU {name} must be a positive integer")
++        self.hidden_size = hidden_size
++        self.num_hidden_layers = num_hidden_layers
++        self.num_attention_heads = num_attention_heads
++        self.head_dim = head_dim
++        self.num_position_buckets = num_position_buckets
++        self.num_time_buckets = num_time_buckets
++        self.contextual_seq_len = contextual_seq_len
++        self.preprocessor_hidden_dim = preprocessor_hidden_dim
++        self.action_embedding_dim = action_embedding_dim
++        if action_weights is None:
++            action_weights = [1, 2, 4, 8, 16]
++        if (
++            not isinstance(action_weights, list)
++            or not action_weights
++            or any(type(w) is not int or not 0 < w < 2**63 or w & (w - 1) for w in action_weights)
++            or len(action_weights) != len(set(action_weights))
++        ):
++            raise ValueError("HSTU action_weights must contain distinct positive int64 bits")
++        self.action_weights = list(action_weights)
++        if (
++            type(layernorm_epsilon) not in (float, int)
++            or not math.isfinite(layernorm_epsilon)
++            or layernorm_epsilon <= 0
++        ):
++            raise ValueError("HSTU layernorm_epsilon must be finite and positive")
++        self.layernorm_epsilon = layernorm_epsilon
++        self.task_config = (
++            task_config
++            if isinstance(task_config, RankingConfig)
++            else RankingConfig(**(task_config or {}))
++        )
++        tables = ("item", "user", "category")
++        self.embedding_version = embedding_version
++        for table_name in tables:
++            if self.embedding_config(table_name).version != embedding_version:
++                raise ValueError(f"HSTU {table_name} version does not match embedding_version")
++        if synthetic_tables is None:
++            synthetic_tables = []
++        if (
++            not isinstance(synthetic_tables, list)
++            or any(name not in tables for name in synthetic_tables)
++            or len(set(synthetic_tables)) != len(synthetic_tables)
++        ):
++            raise ValueError("HSTU synthetic_tables must contain unique local table names")
++        self.synthetic_tables = list(synthetic_tables)
++        item_vocab_size = self.embedding_config("item").vocab_size
++        self.input_item_vocab_size = (
++            item_vocab_size if input_item_vocab_size is None else input_item_vocab_size
++        )
++        if type(self.input_item_vocab_size) is not int or self.input_item_vocab_size <= 0:
++            raise ValueError("input_item_vocab_size must be a positive integer")
++        if type(use_random_model) is not bool:
++            raise ValueError("HSTU use_random_model must be a boolean")
++        self.use_random_model = use_random_model
++        super().__init__(**kwargs)
++
++    def embedding_config(self, table_name: str) -> HSTUEmbeddingConfig:
++        """Return the configured lookup table for ``table_name``."""
++        embedding_configs = self.task_config.embedding_configs
++        if embedding_configs is None:
++            raise ValueError("HSTU embedding configurations were not initialized")
++        for config in cast(list[HSTUEmbeddingConfig], embedding_configs):
++            if config.table_name == table_name:
++                return config
++        raise ValueError(f"Missing HSTU embedding configuration for {table_name!r}")
++
++    def to_dict(self) -> dict[str, Any]:
++        config_dict = super().to_dict()
++        task_config = asdict(self.task_config)
++        for table in task_config["embedding_configs"]:
++            if table["version"] is None:
++                del table["version"]
++        config_dict["task_config"] = task_config
++        return config_dict
+diff --git a/vllm_gr/models/embedding/__init__.py b/vllm_gr/models/embedding/__init__.py
+new file mode 100644
+index 00000000..32b15875
+--- /dev/null
++++ b/vllm_gr/models/embedding/__init__.py
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++"""Local embedding providers."""
++
++from vllm_gr.models.embedding.hstu import (
++    EmbeddingProvider,
++    HSTULookupResult,
++    LocalHSTUEmbeddingProvider,
++)
++
++__all__ = ["EmbeddingProvider", "HSTULookupResult", "LocalHSTUEmbeddingProvider"]
+diff --git a/vllm_gr/models/embedding/hstu.py b/vllm_gr/models/embedding/hstu.py
+new file mode 100644
+index 00000000..c87ca521
+--- /dev/null
++++ b/vllm_gr/models/embedding/hstu.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Local HSTU embedding-table provider for the standalone ranking path."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Protocol
++
++import torch
++
++from vllm_gr.models.adapters.hstu import HSTUModelInputs
++from vllm_gr.models.config.hstu import HSTUConfig
++
++
++@dataclass(frozen=True, slots=True)
++class HSTULookupResult:
++    """Item and category tensors have shape [sum(H + C), table_dim].
++
++    Each row contributes its history items followed by its candidates in
++    input order, without action tokens. Users have shape [batch, user_dim].
++    """
++
++    item_embeddings: torch.Tensor
++    category_embeddings: torch.Tensor
++    user_embeddings: torch.Tensor
++
++
++class EmbeddingProvider(Protocol):
++    """Resolve HSTU item and user features against local tables."""
++
++    def lookup(self, inputs: HSTUModelInputs) -> HSTULookupResult: ...
++
++
++class LocalHSTUEmbeddingProvider:
++    """Thin lookup view over the three tables owned by the model."""
++
++    def __init__(
++        self,
++        config: HSTUConfig,
++        *,
++        item_weight: torch.Tensor | None = None,
++        user_weight: torch.Tensor | None = None,
++        category_weight: torch.Tensor | None = None,
++    ) -> None:
++        self.config = config
++        supplied = {"item": item_weight, "user": user_weight, "category": category_weight}
++        self.tables: dict[str, torch.Tensor] = {}
++        for name, weight in supplied.items():
++            table = config.embedding_config(name)
++            if table.version != config.embedding_version:
++                raise ValueError(f"HSTU {name} table version does not match embedding_version")
++            if weight is None:
++                raise ValueError(f"missing local HSTU {name} embedding table")
++            if tuple(weight.shape) != (table.vocab_size, table.dim):
++                raise ValueError(
++                    f"HSTU {name} table shape {tuple(weight.shape)} does not match "
++                    f"({table.vocab_size}, {table.dim})"
++                )
++            if not weight.is_floating_point():
++                raise ValueError(f"HSTU {name} table must be floating point")
++            if item_weight is not None and (
++                weight.dtype != item_weight.dtype or weight.device != item_weight.device
++            ):
++                raise ValueError(f"HSTU {name} table dtype and device must match the item table")
++            self.tables[name] = weight
++
++    def lookup(self, inputs: HSTUModelInputs) -> HSTULookupResult:
++        # Reject missing IDs on the host, before GPU indexing can poison the
++        # device context. Only categories have a modulo mapping.
++        for name, ids in (("item", inputs.item_ids), ("user", inputs.user_ids)):
++            size = self.tables[name].shape[0]
++            if any(type(k) is not int or not 0 <= k < size for k in ids):
++                raise ValueError(f"HSTU {name} ID outside the local table [0, {size})")
++        device = self.tables["item"].device
++        item_ids = torch.tensor(inputs.item_ids, device=device, dtype=torch.long)
++        user_ids = torch.tensor(inputs.user_ids, device=device, dtype=torch.long)
++        category_ids = item_ids.remainder(self.tables["category"].shape[0])
++        return HSTULookupResult(
++            item_embeddings=torch.nn.functional.embedding(item_ids, self.tables["item"]),
++            category_embeddings=torch.nn.functional.embedding(
++                category_ids, self.tables["category"]
++            ),
++            user_embeddings=torch.nn.functional.embedding(user_ids, self.tables["user"]),
++        )
+diff --git a/vllm_gr/models/model/__init__.py b/vllm_gr/models/model/__init__.py
+new file mode 100644
+index 00000000..3e0b3c6c
+--- /dev/null
++++ b/vllm_gr/models/model/__init__.py
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Model implementations registered by vLLM-GR."""
+diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
+new file mode 100644
+index 00000000..f19ed2a9
+--- /dev/null
++++ b/vllm_gr/models/model/hstu.py
+@@ -0,0 +1,455 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Single-device HSTU ranking over packed, explicitly prepared features."""
++
++from __future__ import annotations
++
++import math
++from collections.abc import Iterable
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm_gr.models.adapters.hstu import HSTUModelInputs
++from vllm_gr.models.config.hstu import HSTUConfig
++from vllm_gr.models.embedding.hstu import (
++    EmbeddingProvider,
++    HSTULookupResult,
++    LocalHSTUEmbeddingProvider,
++)
++from vllm_gr.v1.attention.backends.hstu_metadata import (
++    HSTUAttentionMetadata,
++    build_hstu_attention_metadata,
++)
++
++_WEIGHT_CHUNK_ELEMENTS = 1 << 20
++
++
++class _SwishLayerNormMLP(nn.Sequential):
++    """DLRMv3 MLP with x * sigmoid(nn.LayerNorm(x)) between projections."""
++
++    def __init__(
++        self,
++        input_dim: int,
++        hidden_dim: int,
++        output_dim: int,
++        output_norm: bool = True,
++    ) -> None:
++        super().__init__(
++            nn.Linear(input_dim, hidden_dim),
++            nn.LayerNorm(hidden_dim),
++            nn.Linear(hidden_dim, output_dim),
++        )
++        if output_norm:
++            self.append(nn.LayerNorm(output_dim))
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        x = self[0](x)
++        x = x * torch.sigmoid(self[1](x))
++        x = self[2](x)
++        return self[3](x) if len(self) > 3 else x
++
++
++class HSTUEmbedding(nn.Module):
++    def __init__(self, hstu_config: HSTUConfig) -> None:
++        super().__init__()
++        item_config = hstu_config.embedding_config("item")
++        user_config = hstu_config.embedding_config("user")
++        category_config = hstu_config.embedding_config("category")
++        self._item_embedding = nn.Embedding(item_config.vocab_size, item_config.dim)
++        self._user_embedding = nn.Embedding(user_config.vocab_size, user_config.dim)
++        self._category_embedding = nn.Embedding(category_config.vocab_size, category_config.dim)
++
++
++class _MultitaskModule(nn.Module):
++    """Keep the checkpoint's _multitask_module._prediction_module prefix."""
++
++    def __init__(self, hidden_size: int) -> None:
++        super().__init__()
++        self._prediction_module = _SwishLayerNormMLP(hidden_size, 512, 1, False)
++
++    def forward(self, combined: torch.Tensor) -> torch.Tensor:
++        # Keep distinct high logits from rounding to the same FP16/BF16 score.
++        return torch.sigmoid(self._prediction_module(combined).float())
++
++
++class HSTUPredictionHead(nn.Module):
++    def __init__(self, hstu_config: HSTUConfig) -> None:
++        super().__init__()
++        candidate_embedding_dim = (
++            hstu_config.embedding_config("item").dim + hstu_config.embedding_config("category").dim
++        )
++        self._item_embedding_mlp = _SwishLayerNormMLP(
++            candidate_embedding_dim, 512, hstu_config.hidden_size
++        )
++        self._multitask_module = _MultitaskModule(hstu_config.hidden_size)
++
++    def forward(
++        self,
++        user_embeddings: torch.Tensor,
++        item_embeddings: torch.Tensor,
++    ) -> torch.Tensor:
++        item_embeddings = self._item_embedding_mlp(item_embeddings)
++        return self._multitask_module(user_embeddings * item_embeddings)
++
++
++def _attention(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    metadata: HSTUAttentionMetadata,
++    scale: float,
++) -> torch.Tensor:
++    # Import only when HSTU actually executes. Other ranking families do not
++    # need the CUDA extension, FlashAttention, or the native model runner.
++    from vllm_gr.v1.attention.backends.cuda.hstu_attn import cuda_hstu_attention
++
++    return cuda_hstu_attention(query, key, value, metadata, scale)
++
++
++class HSTUInferLayer(nn.Module):
++    """One full-width STU layer. A single device owns all projection shards."""
++
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        self.head_dim = config.head_dim
++        self.heads = config.num_attention_heads
++        width = self.head_dim * self.heads
++        self._linear_uvqk = nn.Linear(config.hidden_size, 4 * width)
++        self._input_layernorm = nn.LayerNorm(config.hidden_size, config.layernorm_epsilon)
++        self._output_layernorm = nn.LayerNorm(width, config.layernorm_epsilon)
++        self._linear_proj = nn.Linear(3 * width, config.hidden_size, bias=False)
++
++    def forward(self, x: torch.Tensor, metadata: HSTUAttentionMetadata) -> torch.Tensor:
++        uvqk = self._linear_uvqk(self._input_layernorm(x))
++        user, value, query, key = uvqk.chunk(4, dim=-1)
++        user = F.silu(user)
++        # Splitting leaves strides across all four projections. The fused
++        # kernel requires packed [tokens, heads, head_dim] inputs.
++        shape = (metadata.packed_tokens, self.heads, self.head_dim)
++        attn = _attention(
++            query.view(shape).contiguous(),
++            key.view(shape).contiguous(),
++            value.view(shape).contiguous(),
++            metadata,
++            1.0 / math.sqrt(self.head_dim),
++        ).flatten(1)
++        output = torch.cat((user, attn, user * self._output_layernorm(attn)), dim=-1)
++        return x + self._linear_proj(output)
++
++
++class _ActionEncoder(nn.Module):
++    _combined_action_weights: torch.Tensor
++
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        action_weights = list(config.action_weights)
++        self.register_buffer("_combined_action_weights", torch.tensor(action_weights))
++        self._action_embedding_table = nn.Parameter(
++            torch.empty(len(action_weights), config.action_embedding_dim)
++        )
++        self._target_action_embedding_table = nn.Parameter(
++            torch.empty(1, len(action_weights) * config.action_embedding_dim)
++        )
++
++    def forward(self, actions: torch.Tensor) -> torch.Tensor:
++        exploded = (actions.unsqueeze(-1) & self._combined_action_weights) > 0
++        return (exploded.unsqueeze(-1) * self._action_embedding_table).flatten(-2, -1)
++
++
++class _InputPreprocessor(nn.Module):
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        hidden_dim = config.preprocessor_hidden_dim
++        embedding_dim = config.hidden_size
++        item_dim = config.embedding_config("item").dim
++        category_dim = config.embedding_config("category").dim
++        user_dim = config.embedding_config("user").dim
++        self._content_embedding_mlp = _SwishLayerNormMLP(item_dim, hidden_dim, embedding_dim)
++        self._additional_embedding_mlp = _SwishLayerNormMLP(category_dim, hidden_dim, embedding_dim)
++        self._action_encoder = _ActionEncoder(config)
++        self._action_embedding_mlp = _SwishLayerNormMLP(
++            len(config.action_weights) * config.action_embedding_dim,
++            hidden_dim,
++            embedding_dim,
++        )
++        self._batched_contextual_linear = nn.Linear(user_dim, embedding_dim)
++        self._user_embedding_min_length = config.task_config.user_embedding_min_length
++
++    def forward(
++        self,
++        features: HSTUModelInputs,
++        embedded: HSTULookupResult,
++        feature_candidates: torch.Tensor,
++        lengths: torch.Tensor,
++        rows: torch.Tensor,
++        columns: torch.Tensor,
++    ) -> torch.Tensor:
++        actions = torch.tensor(features.actions, dtype=torch.long, device=lengths.device)
++        action_vectors = self._action_encoder(actions)
++        target = self._action_encoder._target_action_embedding_table
++        action_vectors.index_copy_(
++            0, feature_candidates, target.expand(len(feature_candidates), -1)
++        )
++        output = self._content_embedding_mlp(embedded.item_embeddings)
++        output = output + self._additional_embedding_mlp(embedded.category_embeddings)
++        output = output + self._action_embedding_mlp(action_vectors)
++
++        # Preserve the checkpoint's user gate on H+C, including candidates.
++        keep_user = (lengths >= self._user_embedding_min_length).unsqueeze(-1)
++        contextual = self._batched_contextual_linear(
++            embedded.user_embeddings.masked_fill(~keep_user, 0)
++        )
++        # Insert exactly one context per row. The remaining tokens refer
++        # to the original packed features without padded columns.
++        flat = torch.arange(len(rows), device=rows.device)
++        indices = torch.where(columns == 0, len(output) + rows, flat - rows - 1)
++        return torch.cat((output, contextual), dim=0).index_select(0, indices)
++
++
++class _PositionalEncoder(nn.Module):
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        embedding_dim = config.hidden_size
++        self.num_position_buckets = config.num_position_buckets
++        self.num_time_buckets = config.num_time_buckets
++        self._position_embeddings_weight = nn.Parameter(
++            torch.empty(self.num_position_buckets, embedding_dim)
++        )
++        self._timestamp_embeddings_weight = nn.Parameter(
++            torch.empty(self.num_time_buckets + 1, embedding_dim)
++        )
++
++    def forward(
++        self,
++        embeddings: torch.Tensor,
++        columns: torch.Tensor,
++        histories: torch.Tensor,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        # Context is position 0. History runs backwards from H+1 to 2.
++        # Every candidate uses position 1 and the last history timestamp.
++        positions = (histories + 1 - columns).clamp_min(0) + 1
++        positions = positions.masked_fill(columns == 0, 0).clamp_max(self.num_position_buckets - 1)
++        query_time = 2 * (histories - 1).clamp_min(0)
++        timestamps = torch.minimum(2 * (columns - 1).clamp_min(0), query_time)
++        time_buckets = (
++            torch.sqrt((query_time - timestamps).clamp_min(1e-6) / 60.0)
++            .int()
++            .clamp(0, self.num_time_buckets)
++        )
++        hidden_states = (
++            embeddings * math.sqrt(embeddings.shape[-1])
++            + self._position_embeddings_weight[positions]
++            + self._timestamp_embeddings_weight[time_buckets]
++        )
++        return hidden_states, timestamps
++
++
++class _OutputPostprocessor(nn.Module):
++    _period_units: torch.Tensor
++    _units_per_period: torch.Tensor
++
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        embedding_dim = config.hidden_size
++        self.register_buffer("_period_units", torch.tensor([[3600, 86400]], dtype=torch.int64))
++        self.register_buffer("_units_per_period", torch.tensor([[24, 7]], dtype=torch.int64))
++        self._time_feature_combiner = nn.Linear(embedding_dim + 4, embedding_dim)
++        self._layer_norm = nn.LayerNorm(embedding_dim, eps=1e-5)
++
++    def forward(
++        self,
++        embeddings: torch.Tensor,
++        timestamps: torch.Tensor,
++    ) -> torch.Tensor:
++        timestamps = timestamps.to(torch.int64)
++        units = torch.div(timestamps[..., None], self._period_units, rounding_mode="floor")
++        remainder = torch.remainder(units, self._units_per_period)
++        elapsed = (
++            remainder.to(torch.float32) / self._units_per_period.to(torch.float32) * 2.0 * math.pi
++        )
++        time_features = (
++            torch.view_as_real(torch.polar(torch.ones_like(elapsed), elapsed))
++            .flatten(-2)
++            .to(embeddings.dtype)
++        )
++        return self._layer_norm(
++            self._time_feature_combiner(torch.cat((embeddings, time_features), dim=-1))
++        )
++
++
++class HSTUDenseModule(nn.Module):
++    """Fuse the batch, run one backbone pass and score both candidate branches."""
++
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        self._input_preprocessor = _InputPreprocessor(config)
++        self._positional_encoder = _PositionalEncoder(config)
++        self.layers = nn.ModuleList(HSTUInferLayer(config) for _ in range(config.num_hidden_layers))
++        self._output_postprocessor = _OutputPostprocessor(config)
++        self._prediction_head = HSTUPredictionHead(config)
++
++    def forward_ranking(
++        self,
++        features: HSTUModelInputs,
++        embedded: HSTULookupResult,
++    ) -> torch.Tensor:
++        device = embedded.item_embeddings.device
++        metadata = build_hstu_attention_metadata(
++            features.folded_lengths,
++            features.candidate_num,
++            context_len=1,
++            device=device,
++            backbone_offsets=features.backbone_offsets,
++        )
++        lengths = torch.tensor(features.folded_lengths, device=device, dtype=torch.long)
++        feature_candidates = torch.tensor(features.feature_candidate_indices, device=device)
++        backbone_candidates = torch.tensor(features.backbone_candidate_indices, device=device)
++        rows = torch.repeat_interleave(
++            torch.arange(len(lengths), device=device),
++            lengths + 1,
++            output_size=metadata.packed_tokens,
++        )
++        columns = torch.arange(metadata.packed_tokens, device=device) - metadata.cu_seqlens_q[rows]
++        histories = (lengths - metadata.num_targets)[rows]
++        hidden = self._input_preprocessor(
++            features, embedded, feature_candidates, lengths, rows, columns
++        )
++        hidden, timestamps = self._positional_encoder(hidden, columns, histories)
++        for layer in self.layers:
++            hidden = layer(hidden, metadata)
++        users = self._output_postprocessor(
++            hidden.index_select(0, backbone_candidates),
++            timestamps.index_select(0, backbone_candidates),
++        )
++        # Item-side MLP consumes the original lookup vectors. Never reuse
++        # the context- and action-conditioned hidden states for this branch.
++        items = torch.cat(
++            (
++                embedded.item_embeddings.index_select(0, feature_candidates),
++                embedded.category_embeddings.index_select(0, feature_candidates),
++            ),
++            dim=-1,
++        )
++        return self._prediction_head(users, items)
++
++
++class HSTUForCausalLM(nn.Module):
++    """Checkpoint-compatible architecture for the standalone ranking worker."""
++
++    def __init__(self, config: HSTUConfig) -> None:
++        super().__init__()
++        self.config = config
++        self._embedding_collection = HSTUEmbedding(config)
++        self.model = HSTUDenseModule(config)
++        self.provider: EmbeddingProvider | None = None
++
++    @torch.inference_mode()
++    def forward_ranking(self, inputs: HSTUModelInputs) -> torch.Tensor:
++        if not isinstance(inputs, HSTUModelInputs):
++            raise ValueError("missing HSTU ranking input metadata")
++        inputs.validate_metadata()
++        if self.provider is None:
++            raise RuntimeError("HSTU model weights have not been loaded")
++        embedded = self.provider.lookup(inputs)
++        return self.model.forward_ranking(inputs, embedded)
++
++    @torch.no_grad()
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        """Stream the converted checkpoint directly into the final tensors.
++
++        Fail closed until every dense tensor, persistent buffer and table
++        has been loaded. No random or partially initialized fallback is used.
++        """
++        self.provider = None
++        if self.config.use_random_model:
++            raise ValueError("HSTU requires an explicit checkpoint, not use_random_model")
++        tensors = self.state_dict()
++        loaded: set[str] = set()
++        for source, weight in weights:
++            name = source
++            if name.startswith("_dense_module."):
++                name = "model._prediction_head." + name.removeprefix("_dense_module.")
++            if name not in tensors:
++                raise ValueError(f"unknown HSTU checkpoint tensor {source!r}")
++            if name in loaded:
++                raise ValueError(f"duplicate HSTU checkpoint tensor {source!r}")
++            target = tensors[name]
++            if target.shape != weight.shape:
++                raise ValueError(
++                    f"HSTU {source} expected shape {tuple(target.shape)}, got {tuple(weight.shape)}"
++                )
++            if target.is_floating_point():
++                if not weight.is_floating_point():
++                    raise ValueError(f"HSTU {source} must be floating point")
++                if "._linear_uvqk." in name:
++                    for dest, shard in zip(target.chunk(4), weight.chunk(4), strict=True):
++                        _copy_float_weight(dest, shard, source)
++                elif name.endswith("._linear_proj.weight"):
++                    _copy_float_weight(target, _repack_stu_output_weight(weight, tp_size=1), source)
++                else:
++                    _copy_float_weight(target, weight, source)
++            else:
++                if name.endswith("._combined_action_weights"):
++                    if weight.tolist() != self.config.action_weights:
++                        raise ValueError("checkpoint action_weights do not match HSTU config")
++                elif not torch.equal(weight, weight.long()) or not bool((weight > 0).all()):
++                    raise ValueError(f"HSTU {source} must contain positive integers")
++                target.copy_(weight)
++            loaded.add(name)
++        missing = tensors.keys() - loaded
++        if missing:
++            raise ValueError(f"missing HSTU checkpoint tensors: {sorted(missing)}")
++        tables = self._embedding_collection
++        self.provider = LocalHSTUEmbeddingProvider(
++            self.config,
++            item_weight=tables._item_embedding.weight,
++            user_weight=tables._user_embedding.weight,
++            category_weight=tables._category_embedding.weight,
++        )
++        return loaded
++
++
++def _copy_float_weight(target: torch.Tensor, weight: torch.Tensor, source: str) -> None:
++    """Bound both the cast and finiteness mask, even for strided checkpoint views."""
++    if weight.numel() > _WEIGHT_CHUNK_ELEMENTS:
++        # Split into views before casting. Flattening a strided table can copy it all.
++        dim = weight.shape.index(max(weight.shape))
++        for dest, chunk in zip(target.chunk(2, dim), weight.chunk(2, dim), strict=True):
++            _copy_float_weight(dest, chunk, source)
++        return
++
++    converted = weight.to(dtype=target.dtype)
++    if not torch.isfinite(converted).all():
++        raise ValueError(f"HSTU {source} must contain finite values in {target.dtype}")
++    target.copy_(converted)
++
++
++def _repack_stu_output_weight(
++    weight: torch.Tensor,
++    tp_size: int,
++) -> torch.Tensor:
++    """Reorder the ``[user | attention | product]`` columns into per-rank blocks.
++
++    The standalone worker loads the full projection with tp_size=1. Keep
++    the original sharded layout conversion for checkpoint compatibility.
++    """
++
++    groups = 3
++    if weight.ndim != 2 or weight.shape[1] % (groups * tp_size):
++        raise ValueError(
++            "HSTU output weight must be a matrix with input width divisible by "
++            f"3 * tp_size ({groups * tp_size}), got shape {tuple(weight.shape)}"
++        )
++    if tp_size == 1:
++        return weight
++    per_group = weight.shape[1] // groups
++    per_rank = per_group // tp_size
++    blocks = []
++    for rank in range(tp_size):
++        for group in range(groups):
++            start = group * per_group + rank * per_rank
++            blocks.append(weight[:, start : start + per_rank])
++    return torch.cat(blocks, dim=1)
+diff --git a/vllm_gr/models/registry.py b/vllm_gr/models/registry.py
+new file mode 100644
+index 00000000..852b649f
+--- /dev/null
++++ b/vllm_gr/models/registry.py
+@@ -0,0 +1,103 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Checkpoint capabilities owned by GR, independent of native vLLM tasks."""
++
++from __future__ import annotations
++
++import json
++from collections.abc import Mapping
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from vllm_gr.models.config.hstu import HSTUConfig
++
++
++@dataclass(frozen=True, slots=True)
++class ModelRegistration:
++    """Import paths use module:attribute and are resolved only after admission."""
++
++    hf_model_type: str
++    architecture: str
++    mode_type: str
++    config_cls: type
++    model_cls: str
++    input_adapter: str | None = None
++    worker_loader: str | None = None
++    required_ops: tuple[str, ...] = ()
++    devices: tuple[str, ...] = ()
++
++
++HSTU_REGISTRATION = ModelRegistration(
++    hf_model_type="hstu",
++    architecture="HSTUForCausalLM",
++    mode_type="ranking",
++    config_cls=HSTUConfig,
++    model_cls="vllm_gr.models.model.hstu:HSTUForCausalLM",
++    input_adapter="vllm_gr.models.adapters.hstu:HSTUInputAdapter",
++    worker_loader="vllm_gr.ranking.hstu_worker:load_hstu_worker",
++    required_ops=("hstu_attn_forward",),
++    devices=("cuda",),
++)
++
++MODEL_REGISTRY: dict[tuple[str, str], ModelRegistration] = {}
++
++
++def _model_config(model: Any) -> Mapping[str, Any]:
++    if isinstance(model, (str, Path)):
++        path = Path(model)
++        if path.is_dir():
++            path /= "config.json"
++        with path.open(encoding="utf-8") as handle:
++            model = json.load(handle)
++        if not isinstance(model, Mapping):
++            raise ValueError("model config.json must contain a JSON object")
++    if isinstance(model, Mapping):
++        return model
++    return {
++        "model_type": getattr(model, "model_type", None),
++        "architectures": getattr(model, "architectures", None),
++    }
++
++
++class GRModelRegistry:
++    """Read capabilities without importing the model or probing hardware."""
++
++    @classmethod
++    def register(cls, profile: ModelRegistration) -> None:
++        key = (profile.hf_model_type, profile.architecture)
++        if not all(isinstance(value, str) and value for value in (*key, profile.mode_type)):
++            raise ValueError("model type, architecture and mode must be non-empty strings")
++        if MODEL_REGISTRY.setdefault(key, profile) != profile:
++            raise ValueError(f"GR model registration conflict for {key[0]}/{key[1]}")
++
++    @classmethod
++    def resolve(cls, model: Any) -> ModelRegistration:
++        config = _model_config(model)
++        family = config.get("model_type")
++        architectures = config.get("architectures")
++        if not isinstance(family, str) or not family:
++            raise ValueError("model config requires a string model_type")
++        if not isinstance(architectures, (tuple, list)) or len(architectures) != 1:
++            raise ValueError("model config requires exactly one entry in architectures")
++        architecture = architectures[0]
++        if not isinstance(architecture, str) or not architecture:
++            raise ValueError("model architecture must be a non-empty string")
++        registration = MODEL_REGISTRY.get((family, architecture))
++        if registration is None:
++            raise ValueError(
++                f"no vLLM-GR registration for model_type={family!r} architecture={architecture!r}"
++            )
++        return registration
++
++    @classmethod
++    def get_supported_tasks(cls, model: Any) -> tuple[str, ...]:
++        """Return the declared modes for a local checkpoint or HF config."""
++        try:
++            return (cls.resolve(model).mode_type,)
++        except (ValueError, OSError):
++            return ()
++
++
++GRModelRegistry.register(HSTU_REGISTRATION)
+diff --git a/vllm_gr/ranking/__init__.py b/vllm_gr/ranking/__init__.py
+new file mode 100644
+index 00000000..cc70d42f
+--- /dev/null
++++ b/vllm_gr/ranking/__init__.py
+@@ -0,0 +1,40 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Independent dense-ranking pipeline contracts."""
++
++from vllm_gr.ranking.contracts import (
++    RankingBatch,
++    RankingBatchResult,
++    RankingBudget,
++    RankingBudgetError,
++    RankingBusyError,
++    RankingError,
++    RankingExecutionError,
++    RankingInputAdapter,
++    RankingOutput,
++    RankingParams,
++    RankingPrepared,
++    RankingRequest,
++    RankingResources,
++    RankingStatus,
++    RankingValidationError,
++)
++
++__all__ = [
++    "RankingBatch",
++    "RankingBatchResult",
++    "RankingBudget",
++    "RankingBudgetError",
++    "RankingBusyError",
++    "RankingError",
++    "RankingExecutionError",
++    "RankingInputAdapter",
++    "RankingOutput",
++    "RankingParams",
++    "RankingPrepared",
++    "RankingRequest",
++    "RankingResources",
++    "RankingStatus",
++    "RankingValidationError",
++]
+diff --git a/vllm_gr/ranking/contracts.py b/vllm_gr/ranking/contracts.py
+new file mode 100644
+index 00000000..49e04069
+--- /dev/null
++++ b/vllm_gr/ranking/contracts.py
+@@ -0,0 +1,186 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Platform-neutral contracts for the independent dense-ranking pipeline."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass, fields
++from enum import Enum
++from typing import Any, Protocol
++
++
++class RankingError(Exception):
++    """Base error for a ranking call."""
++
++
++class RankingValidationError(RankingError, ValueError):
++    """The caller supplied a request that cannot enter a ranking batch."""
++
++
++class RankingBudgetError(RankingValidationError):
++    """The validated batch exceeds the instance budget."""
++
++
++class RankingBusyError(RankingError):
++    """The single in-flight slot is occupied; the caller may retry."""
++
++
++class RankingExecutionError(RankingError):
++    """A submitted batch failed; no partial result is published."""
++
++
++class RankingStatus(str, Enum):
++    OK = "ok"
++    CANCELLED = "cancelled"
++
++
++@dataclass(frozen=True, slots=True)
++class RankingRequest:
++    """One caller-owned ranking request in a fixed batch."""
++
++    request_id: str
++    features: Any
++    candidate_ids: Sequence[int]
++
++    def __post_init__(self) -> None:
++        if not isinstance(self.request_id, str) or not self.request_id:
++            raise RankingValidationError("request_id must be a non-empty string")
++        candidates = self.candidate_ids
++        if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence):
++            raise RankingValidationError("candidate_ids must be a sequence of integers")
++        object.__setattr__(self, "candidate_ids", tuple(candidates))
++
++
++@dataclass(frozen=True, slots=True)
++class RankingParams:
++    """Per-call options. The first version intentionally has no knobs."""
++
++
++@dataclass(frozen=True, slots=True)
++class RankingResources:
++    """Resource shape reported by a model adapter before submission."""
++
++    batch_size: int
++    total_candidates: int
++    total_tokens: int
++    max_request_tokens: int
++    feature_bytes: int = 0
++    workspace_bytes: int = 0
++
++    @property
++    def padded_tokens(self) -> int:
++        return self.batch_size * self.max_request_tokens
++
++    def __post_init__(self) -> None:
++        for field in fields(self):
++            value = getattr(self, field.name)
++            if type(value) is not int or value < 0:
++                raise RankingValidationError(f"invalid resource {field.name}={value!r}")
++        if not self.max_request_tokens <= self.total_tokens <= self.padded_tokens:
++            raise RankingValidationError("inconsistent total_tokens and max_request_tokens")
++
++
++@dataclass(frozen=True, slots=True)
++class RankingBudget:
++    """Optional hard limits for one independent ranking instance."""
++
++    max_batch_size: int | None = None
++    max_total_candidates: int | None = None
++    max_total_tokens: int | None = None
++    max_request_tokens: int | None = None
++    max_padded_tokens: int | None = None
++    max_feature_bytes: int | None = None
++    max_workspace_bytes: int | None = None
++
++    def __post_init__(self) -> None:
++        for field in fields(self):
++            limit = getattr(self, field.name)
++            if limit is not None and (type(limit) is not int or limit < 0):
++                raise RankingBudgetError(f"{field.name} must be a nonnegative integer or None")
++
++    def check(self, resources: RankingResources) -> None:
++        """Reject an over-budget batch; never split it transparently."""
++        checks = (
++            ("batch_size", resources.batch_size, self.max_batch_size),
++            ("total_candidates", resources.total_candidates, self.max_total_candidates),
++            ("total_tokens", resources.total_tokens, self.max_total_tokens),
++            ("max_request_tokens", resources.max_request_tokens, self.max_request_tokens),
++            ("padded_tokens", resources.padded_tokens, self.max_padded_tokens),
++            ("feature_bytes", resources.feature_bytes, self.max_feature_bytes),
++            ("workspace_bytes", resources.workspace_bytes, self.max_workspace_bytes),
++        )
++        for name, value, limit in checks:
++            if limit is not None and value > limit:
++                raise RankingBudgetError(
++                    f"ranking {name}={value} exceeds the configured limit {limit}"
++                )
++
++
++@dataclass(frozen=True, slots=True)
++class RankingPrepared:
++    """Model-specific inputs and resource accounting returned by an adapter."""
++
++    inputs: Any
++    resources: RankingResources
++
++
++@dataclass(frozen=True, slots=True)
++class RankingBatch:
++    """One immutable fixed batch: request order, candidate offsets and inputs."""
++
++    request_ids: tuple[str, ...]
++    candidate_ids: tuple[int, ...]
++    offsets: tuple[int, ...]
++    inputs: Any
++    resources: RankingResources
++
++    @property
++    def candidate_offsets(self) -> tuple[int, ...]:
++        return self.offsets
++
++    @property
++    def num_requests(self) -> int:
++        return len(self.request_ids)
++
++    @property
++    def num_candidates(self) -> int:
++        return len(self.candidate_ids)
++
++
++@dataclass(frozen=True, slots=True)
++class RankingBatchResult:
++    """Scores in the batch candidate order, optionally with cancelled rows."""
++
++    request_ids: tuple[str, ...]
++    candidate_ids: tuple[int, ...]
++    offsets: tuple[int, ...]
++    scores: tuple[float, ...]
++    cancelled_rows: frozenset[int] = frozenset()
++
++
++@dataclass(frozen=True, slots=True)
++class RankingOutput:
++    """Public per-request result. Cancelled rows keep order and carry no scores."""
++
++    request_id: str
++    candidate_ids: tuple[int, ...]
++    scores: tuple[float, ...] | None
++    status: RankingStatus = RankingStatus.OK
++
++
++class RankingInputAdapter(Protocol):
++    """Model-specific validation and prepared-input construction."""
++
++    def validate(self, request: RankingRequest) -> None: ...
++
++    def prepare(self, requests: Sequence[RankingRequest]) -> RankingPrepared: ...
++
++
++class RankingExecutor(Protocol):
++    """Runs one immutable batch and returns its complete score vector."""
++
++    def submit_once(self, batch: RankingBatch) -> Any: ...
++
++    def wait_final(self, session: Any) -> RankingBatchResult: ...
+diff --git a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
+index 08abcf90..e986fe6e 100644
+--- a/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
++++ b/vllm_gr/v1/attention/backends/cuda/hstu_attn.py
+@@ -235,31 +235,54 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
+         value: torch.Tensor,
+         state: HSTUAttentionMetadata,
+     ) -> torch.Tensor:
+-        device = query.device
+-        # FBGEMM dispatches on the current CUDA device, so validate the
+-        # capability of query.device and call the operator in its context.
+-        context = torch.accelerator.device_index(device.index if device.type == "cuda" else None)
+-        with context:
+-            capability = _cuda_capability(device)
+-            _validate_head_size(capability, self.head_size)
+-            _verify_hstu_head_size(device, query.dtype, self.head_size, capability=capability)
+-            # FBGEMM's SM100 kernel divides by max_seqlen_q before casting the
+-            # accumulator to the output dtype. Supply scaling_seqlen as the
+-            # upper bound so the divisor is applied before a low-precision cast.
+-            max_seqlen = _hstu_max_seqlen(capability, state)
+-            return hstu_attn_forward(
+-                query,
+-                key,
+-                value,
+-                state.cu_seqlens_q,
+-                state.cu_seqlens_q,
+-                max_seqlen,
+-                max_seqlen,
+-                state.scaling_seqlen,
+-                self.scale,
+-                None,
+-                state.num_targets,
+-            )
++        if any(t.shape[-1] != self.head_size for t in (query, key, value)):
++            raise ValueError(f"HSTU query, key and value must have head_size={self.head_size}")
++        return cuda_hstu_attention(query, key, value, state, self.scale)
++
++
++def validate_hstu_device(device: torch.device, dtype: torch.dtype, head_size: int) -> None:
++    """Verify the extension on the requested device before allocating model weights."""
++    if device.type != "cuda" or dtype not in (torch.float16, torch.bfloat16):
++        raise ValueError("HSTU requires CUDA and FP16 or BF16")
++    with torch.accelerator.device_index(device.index):
++        capability = _cuda_capability(device)
++        _validate_head_size(capability, head_size)
++        _verify_hstu_head_size(device, dtype, head_size, capability=capability)
++
++
++def cuda_hstu_attention(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    state: HSTUAttentionMetadata,
++    scale: float,
++) -> torch.Tensor:
++    """Run the common packed Q/K/V kernel without a KV cache or a native batch."""
++    device = query.device
++    # FBGEMM dispatches on the current CUDA device, so validate the
++    # capability of query.device and call the operator in its context.
++    context = torch.accelerator.device_index(device.index if device.type == "cuda" else None)
++    with context:
++        capability = _cuda_capability(device)
++        _validate_head_size(capability, query.shape[-1])
++        _verify_hstu_head_size(device, query.dtype, query.shape[-1], capability=capability)
++        # FBGEMM's SM100 kernel divides by max_seqlen_q before casting the
++        # accumulator to the output dtype. Supply scaling_seqlen as the
++        # upper bound so the divisor is applied before a low-precision cast.
++        max_seqlen = _hstu_max_seqlen(capability, state)
++        return hstu_attn_forward(
++            query,
++            key,
++            value,
++            state.cu_seqlens_q,
++            state.cu_seqlens_q,
++            max_seqlen,
++            max_seqlen,
++            state.scaling_seqlen,
++            scale,
++            None,
++            state.num_targets,
++        )
+ 
+ 
+ class CudaHSTUAttentionBackend(HSTUAttentionBackend):
+diff --git a/vllm_gr/v1/attention/backends/hstu_attn.py b/vllm_gr/v1/attention/backends/hstu_attn.py
+index c77db697..6a5554db 100644
+--- a/vllm_gr/v1/attention/backends/hstu_attn.py
++++ b/vllm_gr/v1/attention/backends/hstu_attn.py
+@@ -6,7 +6,6 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Iterator, Mapping, Sequence
+-from dataclasses import dataclass
+ from typing import ClassVar
+ 
+ import torch
+@@ -18,72 +17,25 @@ from vllm.v1.attention.backend import (
+     MultipleOf,
+ )
+ 
+-HSTU_ATTENTION_METADATA_KEY = "hstu_attention"
++from vllm_gr.v1.attention.backends.hstu_metadata import (
++    HSTUAttentionMetadata,
++    build_hstu_attention_metadata,
++)
+ 
++__all__ = [
++    "HSTU_ATTENTION_METADATA_KEY",
++    "HSTUAttentionBackend",
++    "HSTUAttentionImpl",
++    "HSTUAttentionMetadata",
++    "HSTUAttentionMetadataBuilderMixin",
++    "attach_hstu_attention_metadata",
++    "build_hstu_attention_metadata",
++    "find_hstu_attention_metadata",
++    "get_hstu_attention_metadata",
++    "get_query_start_loc",
++]
+ 
+-@dataclass(frozen=True)
+-class HSTUAttentionMetadata:
+-    """HSTU-only fields attached to native attention metadata."""
+-
+-    query_start_loc: torch.Tensor
+-    cu_seqlens_q: torch.Tensor
+-    max_seq_len: int
+-    scaling_seqlen: int
+-    packed_tokens: int
+-    num_targets: torch.Tensor
+-    max_num_targets: int
+-
+-
+-def build_hstu_attention_metadata(
+-    lengths: Sequence[int],
+-    target_counts: Sequence[int],
+-    *,
+-    context_len: int,
+-    device: torch.device,
+-) -> HSTUAttentionMetadata:
+-    """Build folded HSTU metadata from host-side request lengths.
+-
+-    ``lengths`` holds the folded history-plus-candidate length of every
+-    request before the context tokens; ``target_counts`` holds its candidate
+-    count. The caller computes both on the host once, so this builder never
+-    reads a device tensor back to the CPU.
+-    """
+-    if len(lengths) != len(target_counts) or not lengths:
+-        raise ValueError("HSTU attention requires one target count per request")
+-    if context_len < 0:
+-        raise ValueError(f"context_len must be non-negative, got {context_len}")
+-    histories: list[int] = []
+-    folded: list[int] = []
+-    raw_offsets = [0]
+-    for index, (length, target) in enumerate(zip(lengths, target_counts, strict=True)):
+-        length = int(length)
+-        target = int(target)
+-        if length < 0 or target < 0:
+-            raise ValueError(f"HSTU request {index} has a negative length or target count")
+-        history = length - target
+-        if history < 0:
+-            raise ValueError(f"HSTU request {index} length is smaller than its target count")
+-        histories.append(history)
+-        folded.append(length + context_len)
+-        raw_offsets.append(raw_offsets[-1] + 2 * history + target)
+-    offsets = [0]
+-    for length in folded:
+-        offsets.append(offsets[-1] + length)
+-    max_targets = max(int(count) for count in target_counts)
+-    max_history = max(histories)
+-    scaling_seqlen = max_history + max_targets + context_len
+-    query_start_loc = torch.tensor(raw_offsets, dtype=torch.int32, device=device)
+-    cu_seqlens_q = torch.tensor(offsets, dtype=torch.int32, device=device)
+-    target_counts_tensor = torch.tensor(target_counts, dtype=torch.int32, device=device)
+-    return HSTUAttentionMetadata(
+-        query_start_loc=query_start_loc,
+-        cu_seqlens_q=cu_seqlens_q,
+-        max_seq_len=max(folded),
+-        scaling_seqlen=scaling_seqlen,
+-        packed_tokens=offsets[-1],
+-        num_targets=target_counts_tensor,
+-        max_num_targets=max_targets,
+-    )
++HSTU_ATTENTION_METADATA_KEY = "hstu_attention"
+ 
+ 
+ def _attach_hstu_attention_metadata(metadata, state: HSTUAttentionMetadata) -> None:
+diff --git a/vllm_gr/v1/attention/backends/hstu_metadata.py b/vllm_gr/v1/attention/backends/hstu_metadata.py
+new file mode 100644
+index 00000000..acb45a35
+--- /dev/null
++++ b/vllm_gr/v1/attention/backends/hstu_metadata.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Host layouts and packed tensor metadata shared by HSTU execution paths."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass
++
++import torch
++
++
++@dataclass(frozen=True)
++class HSTUAttentionMetadata:
++    """HSTU sequence boundaries and target counts for one packed forward."""
++
++    query_start_loc: torch.Tensor
++    cu_seqlens_q: torch.Tensor
++    max_seq_len: int
++    scaling_seqlen: int
++    packed_tokens: int
++    num_targets: torch.Tensor
++    max_num_targets: int
++
++
++def build_hstu_attention_metadata(
++    lengths: Sequence[int],
++    target_counts: Sequence[int],
++    *,
++    context_len: int,
++    device: torch.device,
++    backbone_offsets: Sequence[int] | None = None,
++) -> HSTUAttentionMetadata:
++    """Build folded HSTU metadata from host-side request lengths.
++
++    ``lengths`` holds the folded history-plus-candidate length of every
++    request before the context tokens; ``target_counts`` holds its candidate
++    count. The caller computes both on the host once, so this builder never
++    reads a device tensor back to the CPU.
++    """
++    if len(lengths) != len(target_counts) or not lengths:
++        raise ValueError("HSTU attention requires one target count per request")
++    if context_len < 0:
++        raise ValueError(f"context_len must be non-negative, got {context_len}")
++    histories: list[int] = []
++    folded: list[int] = []
++    raw_offsets = [0]
++    for index, (length, target) in enumerate(zip(lengths, target_counts, strict=True)):
++        length = int(length)
++        target = int(target)
++        if length < 0 or target < 0:
++            raise ValueError(f"HSTU request {index} has a negative length or target count")
++        history = length - target
++        if history < 0:
++            raise ValueError(f"HSTU request {index} length is smaller than its target count")
++        histories.append(history)
++        folded.append(length + context_len)
++        raw_offsets.append(raw_offsets[-1] + 2 * history + target)
++    if backbone_offsets is None:
++        offsets = [0]
++        for length in folded:
++            offsets.append(offsets[-1] + length)
++    else:
++        offsets = list(backbone_offsets)
++        if (
++            len(offsets) != len(folded) + 1
++            or offsets[0] != 0
++            or any(offsets[i + 1] - offsets[i] != n for i, n in enumerate(folded))
++        ):
++            raise ValueError("HSTU backbone offsets do not match folded lengths")
++    max_targets = max(int(count) for count in target_counts)
++    max_history = max(histories)
++    scaling_seqlen = max_history + max_targets + context_len
++    query_start_loc = torch.tensor(raw_offsets, dtype=torch.int32, device=device)
++    cu_seqlens_q = torch.tensor(offsets, dtype=torch.int32, device=device)
++    target_counts_tensor = torch.tensor(target_counts, dtype=torch.int32, device=device)
++    return HSTUAttentionMetadata(
++        query_start_loc=query_start_loc,
++        cu_seqlens_q=cu_seqlens_q,
++        max_seq_len=max(folded),
++        scaling_seqlen=scaling_seqlen,
++        packed_tokens=offsets[-1],
++        num_targets=target_counts_tensor,
++        max_num_targets=max_targets,
++    )
