@@ -30,6 +30,38 @@ from vllm_gr.ranking.contracts import (
 from vllm_gr.ranking.executor import RankingSession
 
 
+def _batch_size(requests: Sequence[RankingRequest]) -> int:
+    if isinstance(requests, (str, bytes, bytearray)) or not isinstance(requests, Sequence):
+        raise RankingValidationError("requests must be a non-string sequence of RankingRequest")
+    try:
+        return len(requests)
+    except Exception as error:
+        raise RankingValidationError("cannot determine ranking batch size") from error
+
+
+def _snapshot_requests(requests: Sequence[RankingRequest]) -> tuple[RankingRequest, ...]:
+    try:
+        source = tuple(requests)
+    except Exception as error:
+        raise RankingValidationError("cannot read ranking requests") from error
+    # Share the copy memo to preserve aliases across rows in the private snapshot.
+    memo: dict[int, Any] = {}
+    rows = []
+    for index, request in enumerate(source):
+        if not isinstance(request, RankingRequest):
+            raise RankingValidationError(f"row {index} is not a RankingRequest")
+        try:
+            snapshot = deepcopy(request, memo)
+        except Exception as error:
+            raise RankingValidationError(
+                f"row {index} ({request.request_id!r}): cannot snapshot ranking request"
+            ) from error
+        if not isinstance(snapshot, RankingRequest):
+            raise RankingValidationError(f"row {index} snapshot is not a RankingRequest")
+        rows.append(snapshot)
+    return tuple(rows)
+
+
 def _validate_result(batch: RankingBatch, result: RankingBatchResult) -> None:
     """Validate against the submitted snapshot before constructing even one output."""
     if not isinstance(result, RankingBatchResult):
@@ -73,7 +105,7 @@ class RankingPipeline:
         self._condition = threading.Condition()
         self._closed = False
         self._busy = False
-        self._active_session: Any = None
+        self._active: tuple[Any, RankingBatch] | None = None
 
     @property
     def busy(self) -> bool:
@@ -84,11 +116,10 @@ class RankingPipeline:
         """Stop admission. A submitter or waiter must finish before worker teardown."""
         with self._condition:
             self._closed = True
-            self._condition.wait_for(lambda: not self._busy or self._active_session is not None)
-            session = self._active_session
-            self._active_session = None
-        if session is not None:
-            self._release(session)
+            self._condition.wait_for(lambda: not self._busy or self._active is not None)
+            active, self._active = self._active, None
+        if active is not None:
+            self._release(active[0])
 
     def _release(self, session: Any) -> None:
         try:
@@ -103,8 +134,8 @@ class RankingPipeline:
         # Only an unclaimed handle can be discarded directly. A waiter or
         # shutdown that has already claimed it owns the slot until cleanup.
         with self._condition:
-            if session is self._active_session:
-                self._active_session = None
+            if self._active is not None and session is self._active[0]:
+                self._active = None
                 self._busy = False
                 self._condition.notify_all()
 
@@ -114,20 +145,19 @@ class RankingPipeline:
 
     def prepare_request(self, requests: Sequence[RankingRequest]) -> RankingBatch:
         """Take a private snapshot, including mutable features from third-party adapters."""
-        if not requests:
+        size = _batch_size(requests)
+        if size == 0:
             raise RankingValidationError("cannot submit an empty ranking batch")
         limit = self._budget.max_batch_size
-        if limit is not None and len(requests) > limit:
+        if limit is not None and size > limit:
             raise RankingBudgetError(
-                f"ranking batch_size={len(requests)} exceeds the configured limit {limit}"
+                f"ranking batch_size={size} exceeds the configured limit {limit}"
             )
-        rows = deepcopy(tuple(requests))
+        rows = _snapshot_requests(requests)
         ids: dict[str, int] = {}
         candidate_ids: list[int] = []
         offsets = [0]
         for index, request in enumerate(rows):
-            if not isinstance(request, RankingRequest):
-                raise RankingValidationError(f"row {index} is not a RankingRequest")
             key = request.request_id
             if key in ids:
                 raise RankingValidationError(
@@ -186,7 +216,7 @@ class RankingPipeline:
                 self._ensure_open()
                 if isinstance(session, RankingSession):
                     session._on_close = self._discard
-                self._active_session = session
+                self._active = (session, batch)
                 self._condition.notify_all()
                 return session
         except BaseException:
@@ -213,13 +243,14 @@ class RankingPipeline:
     def wait(self, session: Any) -> list[RankingOutput]:
         with self._condition:
             self._ensure_open()
-            if session is None or session is not self._active_session:
+            if self._active is None or session is not self._active[0]:
                 raise RankingExecutionError("not the active ranking session")
-            self._active_session = None
+            _, batch = self._active
+            self._active = None
         try:
             result = self._executor.wait_final(session)
-            _validate_result(session.batch, result)
-            return self.build_output(session.batch, result)
+            _validate_result(batch, result)
+            return self.build_output(batch, result)
         finally:
             self._release(session)
 
@@ -228,7 +259,7 @@ class RankingPipeline:
         requests: Sequence[RankingRequest],
         params: RankingParams | None = None,
     ) -> list[RankingOutput]:
-        if not requests:
+        if _batch_size(requests) == 0:
             with self._condition:
                 self._ensure_open()
             if params is not None and not isinstance(params, RankingParams):

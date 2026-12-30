@@ -35,7 +35,7 @@ from vllm_gr.ranking.contracts import (
 )
 from vllm_gr.ranking.executor import LocalRankingExecutor, RankingSession
 from vllm_gr.ranking.pipeline import RankingPipeline
-from vllm_gr.ranking.worker import RankingWorker, TorchRankingWorker
+from vllm_gr.ranking.worker import RankingWorker, TorchRankingWorker, resolve_worker_device
 
 __all__ = [
     "GRModelRegistry",
@@ -84,6 +84,7 @@ def _load_worker(
     if profile.required_ops:
         raise ValueError(f"{profile.architecture} requires a loader for {profile.required_ops}")
     # Simple models need only a constructor and a forward_ranking method.
+    device = resolve_worker_device(device)
     module = _resolve_qualname(profile.model_cls)(config)
     if isinstance(module, torch.nn.Module):
         if device is not None:
@@ -111,7 +112,6 @@ class Ranker:
             raise TypeError("ranking opt-in flags must be boolean")
         if budget is not None and not isinstance(budget, RankingBudget):
             raise TypeError("budget must be RankingBudget or None")
-        available_bytes = None
         if model is not None:
             profile = GRModelRegistry.resolve(model)
             if profile.mode_type != "ranking":
@@ -139,9 +139,10 @@ class Ranker:
                     adapter = factory(config)
             if worker is None:
                 worker = _load_worker(profile, str(model), config, device, allow_synthetic_tables)
-                available_bytes = getattr(worker, "available_bytes", None)
         if adapter is None or worker is None:
             raise ValueError("Ranker requires model=... or an explicit adapter and worker")
+        # Custom workers can synthesize attributes without reporting a byte count.
+        available_bytes = getattr(worker, "available_bytes", None)
         self._worker = worker
         self._shutdown_lock = threading.Lock()
         self._closed = False
@@ -149,7 +150,7 @@ class Ranker:
             adapter=adapter,
             executor=LocalRankingExecutor(worker),
             budget=budget,
-            available_bytes=available_bytes,
+            available_bytes=available_bytes if isinstance(available_bytes, int) else None,
         )
 
     @property

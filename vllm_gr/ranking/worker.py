@@ -20,6 +20,16 @@ class RankingWorker(Protocol):
     def execute_ranking(self, batch: RankingBatch) -> torch.Tensor: ...
 
 
+def resolve_worker_device(device: torch.device | str | None) -> torch.device | None:
+    """Bind an implicit CUDA index before the caller's current device can change."""
+    if device is None:
+        return None
+    target = torch.device(device)
+    if target.type == "cuda" and target.index is None:
+        return torch.device("cuda", torch.accelerator.current_device_index())
+    return target
+
+
 def _move_to_device(value: Any, device: torch.device) -> Any:
     """Move prepared tensor leaves without mutating the session's host snapshot."""
     if torch.is_tensor(value):
@@ -64,7 +74,7 @@ class TorchRankingWorker:
         device: torch.device | str | None = None,
     ) -> None:
         self._forward: Callable[[Any], torch.Tensor] | None = forward
-        self._device = torch.device(device) if device is not None else None
+        self._device = resolve_worker_device(device)
 
     @torch.inference_mode()
     def execute_ranking(self, batch: RankingBatch) -> torch.Tensor:

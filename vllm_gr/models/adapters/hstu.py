@@ -25,7 +25,9 @@ class HSTUFeatures:
     history: Sequence[tuple[int, int]]
 
     def __post_init__(self) -> None:
-        if isinstance(self.history, (tuple, list)):
+        if isinstance(self.history, Sequence) and not isinstance(
+            self.history, (str, bytes, bytearray)
+        ):
             events = tuple(tuple(e) if isinstance(e, list) else e for e in self.history)
             object.__setattr__(self, "history", events)
 
@@ -172,14 +174,16 @@ class HSTUInputAdapter:
         tokens = inputs.backbone_offsets[-1]
         candidates = inputs.candidate_offsets[-1]
         pair_width = cfg.embedding_config("item").dim + cfg.embedding_config("category").dim
-        vectors = len(inputs.item_ids) * pair_width + batch * cfg.embedding_config("user").dim
+        user_elements = batch * cfg.embedding_config("user").dim
+        vectors = len(inputs.item_ids) * pair_width + user_elements
         actions = len(cfg.action_weights) * cfg.action_embedding_dim
         projection = cfg.head_dim * cfg.num_attention_heads
         encoding = 2 * actions + 4 * cfg.preprocessor_hidden_dim + 6 * cfg.hidden_size
         backbone = 4 * cfg.hidden_size + 14 * projection
         prediction = 2 * pair_width + 4 * cfg.hidden_size + 4 * 512
+        # masked_fill creates a second user tensor alongside the lookup vectors.
+        scratch = user_elements + tokens * (encoding + backbone) + candidates * prediction
         # Allow 16 int64 vectors for packed indices, IDs and time buckets.
-        scratch = tokens * (encoding + backbone) + candidates * prediction
         return RankingResources(
             batch_size=batch,
             total_candidates=candidates,
