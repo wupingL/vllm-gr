@@ -35,7 +35,11 @@ from vllm_gr.ranking.contracts import (
 )
 from vllm_gr.ranking.executor import LocalRankingExecutor, RankingSession
 from vllm_gr.ranking.pipeline import RankingPipeline
-from vllm_gr.ranking.worker import RankingWorker, TorchRankingWorker, resolve_worker_device
+from vllm_gr.ranking.worker import (
+    RankingWorker,
+    TorchRankingWorker,
+    resolve_worker_device,
+)
 
 __all__ = [
     "GRModelRegistry",
