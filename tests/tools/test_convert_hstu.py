@@ -185,6 +185,49 @@ def test_config_failure_preserves_previous_deployment(
         assert not config.exists() and not weights.exists()
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "symlinks",
+    [("config.json", "model.safetensors"), ("config.json",), ("model.safetensors",)],
+    ids=["both", "config-only", "weights-only"],
+)
+def test_config_publish_failure_restores_relative_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlinks: tuple[str, ...]
+) -> None:
+    config = tmp_path / "config.json"
+    weights = tmp_path / "model.safetensors"
+    originals = {config: b"previous config", weights: b"previous weights"}
+    release = Path("releases/v1")
+    (tmp_path / release).mkdir(parents=True)
+    for path, data in originals.items():
+        if path.name in symlinks:
+            (tmp_path / release / path.name).write_bytes(data)
+            try:
+                path.symlink_to(release / path.name)
+            except (OSError, NotImplementedError) as exc:
+                pytest.skip(f"Cannot create relative file symlinks on this host: {exc}")
+        else:
+            path.write_bytes(data)
+
+    replace = Path.replace
+
+    def fail_publish(path: Path, destination: Path) -> Path:
+        if destination == config and path.name == config.name:
+            assert weights.read_bytes() != originals[weights]
+            raise OSError("config publish failed")
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_publish)
+    with pytest.raises(OSError, match="config publish failed"):
+        converter._write_checkpoint(tmp_path, {"weight": torch.ones(1)}, "{}", {})
+
+    for path, data in originals.items():
+        assert path.is_symlink() == (path.name in symlinks)
+        if path.name in symlinks:
+            assert path.readlink() == release / path.name
+        assert path.read_bytes() == data
+
+
 @pytest.mark.l3
 def test_converted_checkpoint_loads_every_model_tensor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
