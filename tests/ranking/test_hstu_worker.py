@@ -4,6 +4,7 @@
 """Host checkpoint and warmup checks. Only CUDA tests run the real attention kernel."""
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -145,6 +146,37 @@ def test_checkpoint_roundtrip_and_one_lookup_per_fixed_batch(
     save_file(weights, tmp_path / "model.safetensors", metadata=metadata)
     with pytest.raises(ValueError, match="missing.*item_embedding"):
         _load_checkpoint(str(tmp_path), config, target, torch.float32, allow_synthetic_tables=True)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_hstu_warmup_disables_and_restores_ambient_cuda_autocast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise real CUDA autocast state, keeping device operations and scores on the host.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda index: nullcontext())
+    memory = Mock(return_value=(2000, 3000))
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", memory)
+    observed = []
+    scores = iter([1.0, float("nan")])
+
+    def forward(inputs: object) -> torch.Tensor:
+        observed.append(torch.is_autocast_enabled("cuda"))
+        return torch.tensor([next(scores)])
+
+    module = Mock(forward_ranking=forward)
+    worker = HSTURankingWorker(module, torch.device("cuda", 0))
+    config = _config([])
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert torch.is_autocast_enabled("cuda")
+        worker.warmup(config)
+        assert torch.is_autocast_enabled("cuda")
+        with pytest.raises(RuntimeError, match="non-finite"):
+            worker.warmup(config)
+        assert torch.is_autocast_enabled("cuda")
+    assert observed == [False, False]
+    memory.assert_called_once()
+    worker.close()
 
 
 @pytest.mark.l2  # type: ignore[misc]

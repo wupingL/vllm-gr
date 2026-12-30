@@ -14,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_gr.entrypoints.ranking import Ranker, RankingParams, RankingRequest
+from vllm_gr.entrypoints.ranking import HSTUFeatures, Ranker, RankingParams, RankingRequest
 from vllm_gr.ranking.contracts import (
     RankingBudget,
     RankingBudgetError,
@@ -27,7 +27,7 @@ from vllm_gr.ranking.contracts import (
 )
 from vllm_gr.ranking.executor import LocalRankingExecutor, RankingSession
 from vllm_gr.ranking.pipeline import RankingPipeline
-from vllm_gr.ranking.worker import TorchRankingWorker
+from vllm_gr.ranking.worker import TorchRankingWorker, resolve_worker_device
 
 pytestmark = pytest.mark.cpu_test
 
@@ -112,6 +112,38 @@ def test_total_workspace_and_features_must_fit_available_memory() -> None:
 
 
 @pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("available_bytes", [39, 40])  # type: ignore[misc]
+def test_ranker_respects_explicit_worker_memory(available_bytes: int) -> None:
+    worker = _worker()
+    worker.available_bytes = available_bytes
+    with Ranker(adapter=Adapter(), worker=worker) as ranker:
+        if available_bytes == 39:
+            with pytest.raises(RankingBudgetError, match="working_bytes=40.*39"):
+                ranker.rank(_rows())
+            worker.execute_ranking.assert_not_called()
+        else:
+            assert ranker.rank(_rows())[1].scores == (3.0,)
+            worker.execute_ranking.assert_called_once()
+        assert not ranker.busy
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_worker_binds_only_unindexed_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    current = Mock(return_value=3)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", current)
+    assert resolve_worker_device("cuda") == torch.device("cuda", 3)
+    current.assert_called_once_with()
+    current.reset_mock()
+    worker = TorchRankingWorker(Mock(), device="cuda")
+    current.return_value = 5
+    assert worker._device == torch.device("cuda", 3)
+    assert resolve_worker_device("cuda:1") == torch.device("cuda", 1)
+    assert resolve_worker_device("meta") == torch.device("meta")
+    assert resolve_worker_device(None) is None
+    current.assert_called_once_with()
+
+
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("device", [None, "meta"])  # type: ignore[misc]
 def test_worker_places_nested_tensors_without_mutating_snapshot(device: str | None) -> None:
     class Entry(NamedTuple):
@@ -182,6 +214,34 @@ def test_rejected_rows_never_submit_and_slot_can_be_reused() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
+def test_only_empty_request_sequences_are_noops() -> None:
+    worker = _worker()
+    with Ranker(adapter=Adapter(), worker=worker) as ranker:
+        invalid_batches: tuple[Any, ...] = (None, False, 0, "", {})
+        for invalid in invalid_batches:
+            with pytest.raises(RankingValidationError, match="sequence"):
+                ranker.pipeline.run(invalid)
+            assert not ranker.busy
+        assert ranker.rank([]) == ranker.rank(()) == []
+        worker.execute_ranking.assert_not_called()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_generator_history_rejects_row_and_releases_slot() -> None:
+    worker = _worker()
+    history = ((item, 1) for item in (11, 18))
+    bad = RankingRequest("A", HSTUFeatures(uid=7, history=history), [42])
+    with Ranker(adapter=Adapter(), worker=worker) as ranker:
+        with pytest.raises(RankingValidationError, match="row 0.*snapshot"):
+            ranker.rank([bad])
+        worker.execute_ranking.assert_not_called()
+        assert not ranker.busy
+        good = replace(bad, features=HSTUFeatures(uid=7, history=[(11, 1)]))
+        assert ranker.rank([good])[0].scores == (0.0,)
+        worker.execute_ranking.assert_called_once()
+
+
+@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("counter", ["batch_size", "total_candidates"])  # type: ignore[misc]
 def test_inconsistent_adapter_accounting_never_reaches_executor(counter: str) -> None:
     adapter = Mock(wraps=Adapter())
@@ -230,6 +290,33 @@ def test_all_live_rows_are_checked_before_build_output(
     build.assert_not_called()
     assert session.closed and not pipeline.busy
     assert pipeline.run(_rows())[1].scores == (3.0,)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+def test_wait_validates_and_builds_against_submitted_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    local = LocalRankingExecutor(_worker())
+    executor = Mock(wraps=local)
+    pipeline = RankingPipeline(Adapter(), executor)
+    build = Mock(wraps=pipeline.build_output)
+    monkeypatch.setattr(pipeline, "build_output", build)
+
+    # The same flat candidates and scores belong to different rows in this session.
+    a, b = _rows()
+    other = pipeline.prepare_request(
+        [replace(a, candidate_ids=[42, 17]), replace(b, candidate_ids=[42, 8])]
+    )
+    executor.submit_once.side_effect = lambda batch: local.submit_once(other)
+    session = pipeline.submit([a, b])
+    with pytest.raises(RankingExecutionError, match="offsets"):
+        pipeline.wait(session)
+    build.assert_not_called()
+    assert session.closed and not pipeline.busy
+
+    # Even an equivalent session snapshot must not replace the submitted batch.
+    executor.submit_once.side_effect = lambda batch: local.submit_once(replace(batch))
+    assert pipeline.run([a, b])[1].scores == (3.0,)
+    build.assert_called_once()
+    assert build.call_args.args[0] is executor.submit_once.call_args.args[0]
 
 
 @pytest.mark.l2  # type: ignore[misc]
@@ -376,33 +463,41 @@ def test_shutdown_retries_failed_worker_close_without_reopening_admission() -> N
 
 
 @pytest.mark.l3  # type: ignore[misc]
-def test_concurrent_shutdown_waits_for_one_worker_close() -> None:
+def test_concurrent_shutdown_waits_for_one_worker_close(monkeypatch: pytest.MonkeyPatch) -> None:
     worker = _worker()
     ranker = Ranker(adapter=Adapter(), worker=worker)
-    entered, release, second_started, closed = Event(), Event(), Event(), Event()
+    entered, release, contended, closed = Event(), Event(), Event(), Event()
+    lock = ranker._shutdown_lock
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if not lock.acquire(blocking=False):
+                contended.set()
+                assert lock.acquire(timeout=5)
+
+        def __exit__(self, *exc: Any) -> None:
+            lock.release()
 
     def close() -> None:
         entered.set()
         assert release.wait(timeout=5)
         closed.set()
 
-    def second_shutdown() -> None:
-        second_started.set()
-        ranker.shutdown()
-        assert closed.is_set()
-
+    monkeypatch.setattr(ranker, "_shutdown_lock", ObservedLock())
     worker.close.side_effect = close
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(ranker.shutdown)
         try:
             assert entered.wait(timeout=5)
-            second = pool.submit(second_shutdown)
-            assert second_started.wait(timeout=5)
+            second = pool.submit(ranker.shutdown)
+            assert contended.wait(timeout=5)
+            assert not closed.is_set()
             assert not first.done() and not second.done()
         finally:
             release.set()
         first.result(timeout=5)
         second.result(timeout=5)
+    assert closed.is_set()
     worker.close.assert_called_once_with()
 
 
@@ -413,7 +508,7 @@ def test_concurrent_admission_and_shutdown_drain_in_flight_call(
 ) -> None:
     adapter, worker = Adapter(), _worker()
     ranker = Ranker(adapter=adapter, worker=worker)
-    entered, release, closing, closed = Event(), Event(), Event(), Event()
+    entered, release, draining, closed = Event(), Event(), Event(), Event()
     target = {
         "prepare": adapter,
         "execute_ranking": worker,
@@ -428,11 +523,18 @@ def test_concurrent_admission_and_shutdown_drain_in_flight_call(
         assert not closed.is_set()
         return original(*args)
 
-    def shutdown() -> None:
-        closing.set()
-        ranker.shutdown()
+    condition = ranker.pipeline._condition
+    wait = condition.wait
+
+    def observe_drain(timeout: float | None = None) -> bool:
+        # Shutdown holds the condition here and has already stopped admission.
+        assert ranker.pipeline._closed
+        draining.set()
+        assert wait(timeout=5 if timeout is None else timeout)
+        return True
 
     worker.close.side_effect = closed.set
+    monkeypatch.setattr(condition, "wait", observe_drain)
     monkeypatch.setattr(target, stage, block)
     with ThreadPoolExecutor(max_workers=2) as pool:
         caller = pool.submit(ranker.rank, _rows())
@@ -440,9 +542,10 @@ def test_concurrent_admission_and_shutdown_drain_in_flight_call(
             assert entered.wait(timeout=5)
             with pytest.raises(RankingBusyError):
                 ranker.submit(_rows())
-            closer = pool.submit(shutdown)
-            assert closing.wait(timeout=5)
-            assert not closed.wait(timeout=0.1)
+            closer = pool.submit(ranker.shutdown)
+            assert draining.wait(timeout=5)
+            assert ranker.pipeline._closed and not closer.done()
+            worker.close.assert_not_called()
         finally:
             release.set()
         if stage in ("prepare", "execute_ranking"):

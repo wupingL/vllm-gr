@@ -30,6 +30,7 @@ from vllm_gr.ranking.contracts import (
     RankingValidationError,
 )
 from vllm_gr.ranking.executor import LocalRankingExecutor, RankingSession
+from vllm_gr.ranking.worker import TorchRankingWorker
 
 pytestmark = pytest.mark.cpu_test
 
@@ -146,6 +147,22 @@ def test_unsupported_checkpoint_never_loads_weights(
     with pytest.raises(ValueError, match="architectures"):
         Ranker(model=tmp_path)
     load.assert_not_called()
+
+
+@pytest.mark.l3  # type: ignore[misc]
+def test_registered_model_and_worker_share_bound_cuda_device(
+    triples: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = Mock(side_effect=[2, 5])
+    move = Mock()
+    monkeypatch.setattr(torch.accelerator, "current_device_index", current)
+    monkeypatch.setattr(TripleModel, "to", move)
+    with Ranker(model=triples, device="cuda") as ranker:
+        move.assert_called_once_with(torch.device("cuda", 2))
+        assert isinstance(ranker._worker, TorchRankingWorker)
+        assert ranker._worker._device == torch.device("cuda", 2)
+        assert ranker.rank([RankingRequest("A", [(1, 2, 3)], [1])])[0].scores == (14.0,)
+    current.assert_called_once_with()
 
 
 @pytest.mark.l3  # type: ignore[misc]

@@ -229,6 +229,17 @@ def test_hstu_repeated_load_and_close_releases_device_allocations(
     model: str, loops: int, record_property: Callable[[str, str], None]
 ) -> None:
     """Measure live allocations separately from cached device reservations."""
+    # Initialize CUDA and the stream's BLAS workspace without loading any model weights.
+    probe = torch.ones((32, 32), device="cuda", dtype=torch.float16)
+    torch.mm(probe, probe)
+    torch.addmm(probe[0], probe, probe)
+    del probe
+    torch.accelerator.synchronize()
+    gc.collect()
+    baseline = torch.accelerator.memory_allocated()
+    record_property("hstu_pre_load_bytes", str(baseline))
+    # Allow up to 1 MiB for small lazy runtime buffers, independent of checkpoint size.
+    runtime_allowance = 1 << 20
     samples = []
     for _ in range(max(3, loops)):
         torch.accelerator.reset_peak_memory_stats()
@@ -243,4 +254,6 @@ def test_hstu_repeated_load_and_close_releases_device_allocations(
         samples.append((warm, peak, torch.accelerator.memory_allocated()))
     record_property("hstu_warm_peak_closed_bytes", json.dumps(samples))
     assert all(closed < warm <= peak for warm, peak, closed in samples)
+    for _, _, closed in samples:
+        assert closed <= baseline + runtime_allowance, (baseline, samples)
     assert samples[-1][2] <= samples[0][2], samples
