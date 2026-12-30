@@ -4,6 +4,7 @@
 
 """Host-side contracts for the standalone HSTU input adapter."""
 
+from collections import UserList
 from collections.abc import Sequence
 from typing import Any
 
@@ -13,12 +14,17 @@ import torch
 from vllm_gr.models.adapters.hstu import HSTUFeatures, HSTUInputAdapter, HSTUModelInputs
 from vllm_gr.models.config.hstu import HSTUConfig
 from vllm_gr.models.embedding.hstu import LocalHSTUEmbeddingProvider
-from vllm_gr.ranking.contracts import RankingRequest, RankingValidationError
+from vllm_gr.ranking.contracts import (
+    RankingBudget,
+    RankingBudgetError,
+    RankingRequest,
+    RankingValidationError,
+)
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-def _config(**overrides: Any) -> HSTUConfig:
+def _config(*, user_dim: int = 4, **overrides: Any) -> HSTUConfig:
     kwargs: dict[str, Any] = {
         "hidden_size": 16,
         "num_hidden_layers": 1,
@@ -35,7 +41,7 @@ def _config(**overrides: Any) -> HSTUConfig:
             "user_embedding_min_length": 2,
             "embedding_configs": [
                 {"table_name": "item", "vocab_size": 64, "dim": 4},
-                {"table_name": "user", "vocab_size": 16, "dim": 4},
+                {"table_name": "user", "vocab_size": 16, "dim": user_dim},
                 {"table_name": "category", "vocab_size": 8, "dim": 4},
             ],
         },
@@ -82,6 +88,35 @@ def test_prepare_builds_host_layout_and_preserves_request_and_candidate_order() 
     assert prepared.resources.workspace_bytes > prepared.resources.feature_bytes
 
 
+def test_workspace_budget_includes_masked_user_embeddings() -> None:
+    user_dim = 8192
+    adapter = HSTUInputAdapter(_config(user_dim=user_dim))
+    requests = [
+        _request("A", HSTUFeatures(uid=7, history=()), [42]),
+        _request("B", HSTUFeatures(uid=9, history=()), [17]),
+    ]
+    resources = adapter.prepare(requests).resources
+    workspace = resources.workspace_bytes
+    assert workspace >= 2 * len(requests) * user_dim
+    with pytest.raises(RankingBudgetError, match="workspace_bytes"):
+        RankingBudget(max_workspace_bytes=workspace - 1).check(resources)
+    RankingBudget(max_workspace_bytes=workspace).check(resources)
+
+
+def test_user_list_history_is_snapshotted_at_construction() -> None:
+    adapter = HSTUInputAdapter(_config())
+    events = ((11, 1), (18, 2))
+    history = UserList(events)
+    features = HSTUFeatures(uid=7, history=history)
+    history.clear()
+
+    assert features.history == events
+    actual = adapter.prepare([_request("A", features, [42])])
+    expected = adapter.prepare([_request("A", HSTUFeatures(uid=7, history=events), [42])])
+    assert actual.inputs == expected.inputs
+    assert actual.resources == expected.resources
+
+
 def _invalid_features(uid: Any, history: Any) -> HSTUFeatures:
     """Supply malformed values through the same boundary used by decoded JSON."""
     return HSTUFeatures(uid=uid, history=history)
@@ -99,6 +134,7 @@ def _invalid_features(uid: Any, history: Any) -> HSTUFeatures:
         (_invalid_features(uid=16, history=()), (1,), "outside the user table"),
         (_invalid_features(uid=7, history=((64, 0),)), (1,), "outside the item table"),
         (_invalid_features(uid=7, history=((1, 8),)), (1,), "action mask"),
+        (_invalid_features(uid=7, history=UserList([(1, 8)])), (1,), "action mask"),
         (_invalid_features(uid=7, history=((1, 0, 0),)), (1,), "pair"),
         (_invalid_features(uid=7, history=((1.0, 0),)), (1,), "item id must be an integer"),
         (_invalid_features(uid=7, history=()), (1.0,), "candidate\\[0\\]"),

@@ -204,6 +204,34 @@ def test_scaling_tracks_batch_composition(
 
 
 @pytest.mark.l2
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("dtype", "logits"),
+    [(torch.bfloat16, (7.0, 8.0)), (torch.float16, (9.0, 10.0))],
+)
+def test_multitask_sigmoid_preserves_high_logit_order(
+    dtype: torch.dtype, logits: tuple[float, float]
+) -> None:
+    module = hstu._MultitaskModule(hidden_size=16).to(dtype=dtype)
+    combined = torch.zeros(1, 16, dtype=dtype)
+    final = module._prediction_module[-1]
+    assert isinstance(final, torch.nn.Linear) and final.bias is not None
+    outputs: list[torch.Tensor] = []
+    with torch.no_grad():
+        final.weight.zero_()
+        for logit in logits:
+            final.bias.fill_(logit)
+            outputs.append(module(combined))
+
+    scores = torch.cat(outputs).squeeze(1)
+    assert scores.dtype == torch.float32
+    assert torch.isfinite(scores).all()
+    assert scores[1] > scores[0]
+    expected = torch.sigmoid(torch.tensor(logits, dtype=torch.float32))
+    torch.testing.assert_close(scores, expected, rtol=0, atol=1e-6)
+
+
+@pytest.mark.l2
 @pytest.mark.gpu_test
 def test_single_layer_cuda_hstu_matches_synthetic_reference(
     tiny_hstu_config: HSTUConfig,
@@ -211,7 +239,8 @@ def test_single_layer_cuda_hstu_matches_synthetic_reference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if not torch.cuda.is_available():
-        pytest.skip("requires CUDA and the HSTU extension")
+        pytest.skip("requires CUDA")
+    pytest.importorskip("hstu", reason="requires the HSTU CUDA extension")
     from vllm_gr.v1.attention.backends.cuda.hstu_attn import validate_hstu_device
 
     device = torch.device("cuda", torch.accelerator.current_device_index())

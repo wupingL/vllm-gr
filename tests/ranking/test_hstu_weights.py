@@ -86,6 +86,55 @@ def test_bad_weight_rejected_before_provider_binding(
     assert model.provider is None
 
 
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [
+        (torch.float16, 70000.0),
+        (torch.float16, float("nan")),
+        (torch.float16, float("inf")),
+        (torch.float16, float("-inf")),
+        (torch.bfloat16, float("nan")),
+        (torch.bfloat16, float("inf")),
+        (torch.bfloat16, float("-inf")),
+    ],
+)
+def test_nonfinite_item_weight_after_cast_rejects_load_and_allows_retry(
+    tiny_hstu_config: HSTUConfig,
+    hstu_checkpoint: dict[str, torch.Tensor],
+    dtype: torch.dtype,
+    value: float,
+) -> None:
+    model = HSTUForCausalLM(tiny_hstu_config).to(dtype=dtype)
+    key = "_embedding_collection._item_embedding.weight"
+    invalid = hstu_checkpoint.copy()
+    invalid[key] = hstu_checkpoint[key].to(dtype=torch.float32, copy=True)
+    invalid[key][0, 0] = value
+
+    with pytest.raises(ValueError, match="finite") as exc:
+        model.load_weights(invalid.items())
+    assert key in str(exc.value)
+    assert str(dtype) in str(exc.value)
+    assert model.provider is None
+
+    model.load_weights(hstu_checkpoint.items())
+    assert isinstance(model.provider, LocalHSTUEmbeddingProvider)
+    assert torch.equal(model.provider.tables["item"], hstu_checkpoint[key].to(dtype))
+
+
+def test_bfloat16_accepts_finite_item_weight_outside_float16_range(
+    tiny_hstu_config: HSTUConfig, hstu_checkpoint: dict[str, torch.Tensor]
+) -> None:
+    model = HSTUForCausalLM(tiny_hstu_config).to(dtype=torch.bfloat16)
+    key = "_embedding_collection._item_embedding.weight"
+    hstu_checkpoint[key] = hstu_checkpoint[key].float()
+    hstu_checkpoint[key][0, 0] = 70000.0
+    model.load_weights(hstu_checkpoint.items())
+    assert isinstance(model.provider, LocalHSTUEmbeddingProvider)
+    actual = model.provider.tables["item"][0, 0]
+    assert torch.isfinite(actual)
+    assert actual == torch.tensor(70000.0, dtype=torch.bfloat16)
+
+
 def test_duplicate_checkpoint_aliases_cannot_overwrite_tensors(
     tiny_hstu_config: HSTUConfig, hstu_checkpoint: dict[str, torch.Tensor]
 ) -> None:
