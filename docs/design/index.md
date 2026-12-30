@@ -14,6 +14,7 @@ settings and supported combinations, see
 
 ### Requests and scheduling
 
+- [Offline HSTU ranking](feature/offline_ranking.md) covers structured features, fixed batches, local lookup and scores in candidate order.
 - [Beam batch execution](feature/beam_batch_execution.md) defines what a frontend submits, what EngineCore admits and what the caller receives.
 - [Asynchronous scheduling](feature/async_scheduling.md) explains batch ownership, native request reservation and the CUDA and Ascend stage handoff.
 
