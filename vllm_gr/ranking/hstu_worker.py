@@ -85,7 +85,10 @@ class HSTURankingWorker(TorchRankingWorker):
         self.available_bytes, _ = torch.accelerator.get_memory_info(self._target)
 
     def execute_ranking(self, batch: RankingBatch) -> torch.Tensor:
-        with torch.accelerator.device_index(self._target.index):
+        with (
+            torch.accelerator.device_index(self._target.index),
+            torch.autocast(device_type=self._target.type, enabled=False),
+        ):
             try:
                 return super().execute_ranking(batch)
             except BaseException:
