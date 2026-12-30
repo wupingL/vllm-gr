@@ -24,6 +24,8 @@ from vllm_gr.v1.attention.backends.hstu_metadata import (
     build_hstu_attention_metadata,
 )
 
+_WEIGHT_CHUNK_ELEMENTS = 1 << 20
+
 
 class _SwishLayerNormMLP(nn.Sequential):
     """DLRMv3 MLP with x * sigmoid(nn.LayerNorm(x)) between projections."""
@@ -382,21 +384,19 @@ class HSTUForCausalLM(nn.Module):
             if target.is_floating_point():
                 if not weight.is_floating_point():
                     raise ValueError(f"HSTU {source} must be floating point")
-                # Check the values we will copy for both non-finite inputs and cast overflow.
-                weight = weight.to(dtype=target.dtype)
-                if not torch.isfinite(weight).all():
-                    raise ValueError(f"HSTU {source} must contain finite values in {target.dtype}")
-            elif name.endswith("._combined_action_weights"):
-                if weight.tolist() != self.config.action_weights:
-                    raise ValueError("checkpoint action_weights do not match HSTU config")
-            elif not torch.equal(weight, weight.long()) or not bool((weight > 0).all()):
-                raise ValueError(f"HSTU {source} must contain positive integers")
-            if "._linear_uvqk." in name:
-                for dest, shard in zip(target.chunk(4), weight.chunk(4), strict=True):
-                    dest.copy_(shard)
-            elif name.endswith("._linear_proj.weight"):
-                target.copy_(_repack_stu_output_weight(weight, tp_size=1))
+                if "._linear_uvqk." in name:
+                    for dest, shard in zip(target.chunk(4), weight.chunk(4), strict=True):
+                        _copy_float_weight(dest, shard, source)
+                elif name.endswith("._linear_proj.weight"):
+                    _copy_float_weight(target, _repack_stu_output_weight(weight, tp_size=1), source)
+                else:
+                    _copy_float_weight(target, weight, source)
             else:
+                if name.endswith("._combined_action_weights"):
+                    if weight.tolist() != self.config.action_weights:
+                        raise ValueError("checkpoint action_weights do not match HSTU config")
+                elif not torch.equal(weight, weight.long()) or not bool((weight > 0).all()):
+                    raise ValueError(f"HSTU {source} must contain positive integers")
                 target.copy_(weight)
             loaded.add(name)
         missing = tensors.keys() - loaded
@@ -410,6 +410,21 @@ class HSTUForCausalLM(nn.Module):
             category_weight=tables._category_embedding.weight,
         )
         return loaded
+
+
+def _copy_float_weight(target: torch.Tensor, weight: torch.Tensor, source: str) -> None:
+    """Bound both the cast and finiteness mask, even for strided checkpoint views."""
+    if weight.numel() > _WEIGHT_CHUNK_ELEMENTS:
+        # Split into views before casting. Flattening a strided table can copy it all.
+        dim = weight.shape.index(max(weight.shape))
+        for dest, chunk in zip(target.chunk(2, dim), weight.chunk(2, dim), strict=True):
+            _copy_float_weight(dest, chunk, source)
+        return
+
+    converted = weight.to(dtype=target.dtype)
+    if not torch.isfinite(converted).all():
+        raise ValueError(f"HSTU {source} must contain finite values in {target.dtype}")
+    target.copy_(converted)
 
 
 def _repack_stu_output_weight(
