@@ -9,6 +9,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -128,6 +129,60 @@ def test_checkpoint_preserves_supplied_tables_and_records_provenance(
             )
             actual = weights.get_tensor(f"_embedding_collection._{name}_embedding.weight")
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.l2
+def test_automatic_version_hashes_the_loaded_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        patch.object(torch, "load", wraps=torch.load) as load,
+        patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
+    ):
+        _convert(tmp_path, monkeypatch, _checkpoint())
+    assert load.call_args.args[0] is digest.call_args.args[0]
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("failure", ["write", "publish"])
+def test_config_failure_preserves_previous_deployment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overwrite: bool, failure: str
+) -> None:
+    checkpoint = _checkpoint()
+    checkpoint["embedding_version"] = "train-15"
+    target = tmp_path / "converted"
+    config = target / "config.json"
+    weights = target / "model.safetensors"
+    if overwrite:
+        _convert(tmp_path, monkeypatch, checkpoint, "--max-seq-len", "128")
+        original = (config.read_bytes(), weights.read_bytes())
+    checkpoint["dense_dict"]["_item_embedding.weight"].fill_(9)
+
+    write_text = Path.write_text
+    replace = Path.replace
+
+    def fail_write(path: Path, *args: Any, **kwargs: Any) -> int:
+        if path.name == "config.json":
+            raise OSError("config write failed")
+        return write_text(path, *args, **kwargs)
+
+    def fail_publish(path: Path, destination: Path) -> Path:
+        if destination == config and path.name == "config.json":
+            assert weights.is_file()
+            raise OSError("config publish failed")
+        return replace(path, destination)
+
+    if failure == "write":
+        monkeypatch.setattr(Path, "write_text", fail_write)
+    else:
+        monkeypatch.setattr(Path, "replace", fail_publish)
+    with pytest.raises(OSError, match=f"config {failure} failed"):
+        _convert(tmp_path, monkeypatch, checkpoint, "--max-seq-len", "256")
+    if overwrite:
+        assert (config.read_bytes(), weights.read_bytes()) == original
+    else:
+        assert not config.exists() and not weights.exists()
 
 
 @pytest.mark.l3

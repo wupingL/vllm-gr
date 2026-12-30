@@ -20,6 +20,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
+import tempfile
+from io import BufferedReader
 from pathlib import Path
 
 import torch
@@ -341,34 +344,70 @@ def _validate_dense_shapes(dense: dict[str, torch.Tensor]) -> None:
         )
 
 
-def _embedding_version(checkpoint: dict, args: argparse.Namespace) -> str:
+def _embedding_version(checkpoint: dict, args: argparse.Namespace, handle: BufferedReader) -> str:
     stored_version = checkpoint.get("embedding_version")
     if stored_version is not None and args.embedding_version is not None:
         if stored_version != args.embedding_version:
             raise ValueError("--embedding-version does not match the checkpoint")
     version = args.embedding_version if args.embedding_version is not None else stored_version
     if version is None:
-        with args.checkpoint.open("rb") as handle:
-            return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+        handle.seek(0)
+        return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
     if not isinstance(version, str) or not version.strip():
         raise ValueError("embedding_version must be a nonempty string")
     return version
 
 
+def _write_checkpoint(
+    directory: Path,
+    weights: dict[str, torch.Tensor],
+    config_json: str,
+    metadata: dict[str, str],
+) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    config = directory / "config.json"
+    model = directory / "model.safetensors"
+    stage = Path(tempfile.mkdtemp(dir=directory, prefix=".hstu-"))
+    old_config = stage / "previous.json"
+    old_model = stage / "previous.safetensors"
+    model_published = False
+    try:
+        (stage / config.name).write_text(config_json, encoding="utf-8")
+        save_file(weights, stage / model.name, metadata=metadata)
+
+        # Withdraw the config first and publish it last so it never describes
+        # the other revision's weights on disk.
+        if config.is_file():
+            config.replace(old_config)
+        if model.is_file():
+            model.replace(old_model)
+        (stage / model.name).replace(model)
+        model_published = True
+        (stage / config.name).replace(config)
+    except BaseException:
+        if old_model.exists():
+            old_model.replace(model)
+        elif model_published:
+            model.unlink()
+        if old_config.exists():
+            old_config.replace(config)
+        # Keep backups available if restoring either file also failed.
+        shutil.rmtree(stage)
+        raise
+    shutil.rmtree(stage)
+
+
 def main() -> None:
     args = parse_args()
-    checkpoint = torch.load(
-        args.checkpoint,
-        map_location="cpu",
-        weights_only=True,
-    )
-    dense = checkpoint.get("dense_dict") if isinstance(checkpoint, dict) else None
-    if not isinstance(dense, dict):
-        raise ValueError("checkpoint does not contain dense_dict")
-    _validate_dense_keys(dense)
-    _validate_dense_shapes(dense)
+    with args.checkpoint.open("rb") as handle:
+        checkpoint = torch.load(handle, map_location="cpu", weights_only=True)
+        dense = checkpoint.get("dense_dict") if isinstance(checkpoint, dict) else None
+        if not isinstance(dense, dict):
+            raise ValueError("checkpoint does not contain dense_dict")
+        _validate_dense_keys(dense)
+        _validate_dense_shapes(dense)
+        version = _embedding_version(checkpoint, args, handle)
 
-    version = _embedding_version(checkpoint, args)
     declared = checkpoint.get("synthetic_tables", [])
     if (
         not isinstance(declared, list)
@@ -428,16 +467,6 @@ def main() -> None:
             std=0.02,
             generator=generator,
         )
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    save_file(
-        weights,
-        args.output_dir / "model.safetensors",
-        metadata={
-            "embedding_version": version,
-            "synthetic_tables": json.dumps(synthetic_tables),
-        },
-    )
-
     config = {
         "architectures": ["HSTUForCausalLM"],
         "model_type": "hstu",
@@ -462,9 +491,14 @@ def main() -> None:
             "embedding_configs": embedding_configs,
         },
     }
-    (args.output_dir / "config.json").write_text(
+    _write_checkpoint(
+        args.output_dir,
+        weights,
         json.dumps(config, indent=2) + "\n",
-        encoding="utf-8",
+        metadata={
+            "embedding_version": version,
+            "synthetic_tables": json.dumps(synthetic_tables),
+        },
     )
     print(f"converted {len(weights)} tensors")
     print(f"embedding_version={version}")

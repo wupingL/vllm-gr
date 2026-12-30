@@ -18,6 +18,7 @@ import json
 import os
 import random
 import time
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from statistics import mean
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from vllm_gr.entrypoints.ranking import RankingOutput, RankingRequest
 
 _DEFAULT_ACTION_BITS = 1 | 2 | 4 | 8 | 16
+_INT32_LIMIT = 2**31
 
 
 def parse_args() -> argparse.Namespace:
@@ -127,27 +129,6 @@ def configure_runtime() -> None:
     os.environ["VLLM_GR_TARGET_DEVICE"] = "cuda"
     os.environ["USE_TF"] = "0"
     os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-
-
-def _vocab_size(config: dict[str, Any], table: str) -> int:
-    task_config = config.get("task_config", {})
-    for embedding in task_config.get("embedding_configs", []):
-        if embedding.get("table_name") == table:
-            vocab_size = embedding.get("vocab_size")
-            if type(vocab_size) is int and vocab_size > 0:
-                return vocab_size
-    raise ValueError(f"task_config.embedding_configs is missing a positive {table} table")
-
-
-def _allowed_action_bits(config: dict[str, Any]) -> int:
-    """Match HSTUInputAdapter even for sparse weights or padded vocabularies."""
-    weights = config.get("action_weights")
-    if not weights:
-        return _DEFAULT_ACTION_BITS
-    bits = 0
-    for weight in weights:
-        bits |= weight
-    return bits
 
 
 def _sequence_file(path: Path) -> Path:
@@ -290,7 +271,11 @@ def load_example_request(
     actions: list[int] = []
     with _sequence_file(dataset).open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        missing = {"user_id", "video_id"} - set(reader.fieldnames or ())
+        columns = Counter(reader.fieldnames or ())
+        duplicates = [name for name, count in columns.items() if count > 1]
+        if duplicates:
+            raise ValueError("sequence CSV has duplicate columns: " + ", ".join(duplicates))
+        missing = {"user_id", "video_id"} - columns.keys()
         if missing:
             raise ValueError(
                 "sequence CSV is missing required columns: " + ", ".join(sorted(missing))
@@ -351,15 +336,18 @@ def load_example_request(
 
 def build_requests(args: argparse.Namespace, config: dict[str, Any]) -> list[RankingRequest]:
     """Repeat the requested users as a unit and assign unique row IDs."""
-    limit = config.get("max_position_embeddings")
-    if limit is None:
-        limit = config.get("max_seq_len") or config.get("num_position_buckets")
+    from vllm_gr.models.config.hstu import HSTUConfig
+
+    model = HSTUConfig.from_dict(config.copy())
+    limit = getattr(model, "max_position_embeddings", None) or model.num_position_buckets
     folded = args.history_length + args.candidate_length
-    if limit is not None and folded > limit:
+    if folded > limit:
         raise ValueError(f"folded length {folded} exceeds model limit {limit}")
-    item_vocab_size = _vocab_size(config, "item")
-    user_vocab_size = _vocab_size(config, "user")
-    bits = _allowed_action_bits(config)
+    item_vocab_size = model.embedding_config("item").vocab_size
+    user_vocab_size = model.embedding_config("user").vocab_size
+    bits = 0
+    for weight in model.action_weights:
+        bits |= weight
     if args.num_users:
         requests = build_synthetic_requests(
             num_users=args.num_users,
@@ -388,6 +376,14 @@ def build_requests(args: argparse.Namespace, config: dict[str, Any]) -> list[Ran
             raise ValueError(
                 f"user id {uid} is outside the model user table of size {user_vocab_size}"
             )
+    batch_rows = len(requests) * args.batch_size
+    backbone_tokens = batch_rows * (1 + folded)
+    packed_tokens = batch_rows * (2 * args.history_length + args.candidate_length)
+    if max(backbone_tokens, packed_tokens) >= _INT32_LIMIT:
+        raise ValueError(
+            f"--batch-size {args.batch_size} produces {batch_rows} rows exceeding the "
+            f"HSTU int32 offset limit (backbone={backbone_tokens}, packed={packed_tokens})"
+        )
     return [
         replace(request, request_id=f"rank-{repeat}-{index}")
         for repeat in range(args.batch_size)
@@ -456,6 +452,8 @@ def benchmark_report(
     ordered = sorted(latencies_ms)
     total_seconds = sum(latencies_ms) / 1000.0
     requests_per_run = len(requests)
+    dtype = str(config.get("dtype") or config.get("torch_dtype") or "bfloat16")
+    dtype = dtype.lower().removeprefix("torch.")
     digest = hashlib.sha256()
     for row in requests:
         data = (row.request_id, row.features.uid, row.features.history, row.candidate_ids)
@@ -465,7 +463,7 @@ def benchmark_report(
         "model_path": str(args.model_path.resolve()),
         "embedding_version": config.get("embedding_version"),
         "synthetic_tables": config.get("synthetic_tables"),
-        "dtype": config.get("dtype", config.get("torch_dtype")),
+        "dtype": {"fp16": "float16", "half": "float16", "bf16": "bfloat16"}.get(dtype, dtype),
         "dataset": str(args.dataset.resolve()) if args.dataset else None,
         "num_users": args.num_users,
         "seed": args.seed,

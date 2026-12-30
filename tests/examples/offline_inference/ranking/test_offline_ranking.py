@@ -9,6 +9,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -38,6 +39,20 @@ def test_csv_keeps_user_boundaries_and_unshifted_actions(tmp_path: Path) -> None
     )
     assert row.features == ranking.HSTUFeatures(uid=7, history=((11, 1), (12, 0), (18, 3)))
     assert row.candidate_ids == (42, 17, 42)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("column", "value"), [("user_id", "9"), ("video_id", "[3,4]"), ("action_weights", "[2]")]
+)
+def test_csv_rejects_duplicate_headers(tmp_path: Path, column: str, value: str) -> None:
+    path = tmp_path / "users.csv"
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["user_id", "video_id", "action_weights", column])
+        writer.writerow(["7", "[1,2]", "[1]", value])
+    with pytest.raises(ValueError, match=f"duplicate.*{column}"):
+        example.load_example_request(path, history_length=1, candidate_length=1, item_vocab_size=50)
 
 
 @pytest.mark.l2
@@ -114,8 +129,8 @@ def _cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *options: str) -> None
         "synthetic_tables": ["user"],
         "task_config": {
             "embedding_configs": [
-                {"table_name": "item", "vocab_size": 50},
-                {"table_name": "user", "vocab_size": 10},
+                {"table_name": name, "vocab_size": size, "dim": 512, "version": "fixture-3"}
+                for name, size in (("item", 50), ("user", 10), ("category", 5))
             ]
         },
     }
@@ -173,6 +188,103 @@ def test_synthetic_users_do_not_permit_synthetic_tables(
     monkeypatch.setattr(ranking, "Ranker", lambda **kwargs: pytest.fail("unexpected worker"))
     with pytest.raises(ValueError, match="allow-synthetic-tables"):
         example.main()
+
+
+@pytest.mark.l2
+def test_legacy_tables_do_not_enable_development_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cli(tmp_path, monkeypatch, "--num-users", "1")
+    (tmp_path / "config.json").write_text('{"model_type":"hstu"}', encoding="utf-8")
+    ranker = Mock(side_effect=ValueError("unversioned tables"))
+    monkeypatch.setattr(ranking, "Ranker", ranker)
+    with pytest.raises(ValueError, match="unversioned tables"):
+        example.main()
+    assert ranker.call_args.kwargs["allow_synthetic_tables"] is False
+
+
+@pytest.mark.l2
+def test_legacy_tables_use_default_vocabularies_with_explicit_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write_rows(tmp_path / "users.csv", [(1023, [1, 2, 3, 4, 4095], [])])
+    _cli(tmp_path, monkeypatch, "--dataset", str(path), "--allow-synthetic-tables")
+    (tmp_path / "config.json").write_text('{"model_type":"hstu"}', encoding="utf-8")
+    ranker = Mock()
+    ranker.return_value.rank.side_effect = lambda requests, params: [
+        ranking.RankingOutput(row.request_id, row.candidate_ids, (0.1, 0.2, 0.3))
+        for row in requests
+    ]
+    monkeypatch.setattr(ranking, "Ranker", ranker)
+    example.main()
+    assert ranker.call_args.kwargs["allow_synthetic_tables"] is True
+    row = ranker.return_value.rank.call_args.args[0][0]
+    assert row.features.uid == 1023 and row.candidate_ids == (3, 4, 4095)
+
+    _write_rows(path, [(1024, [1, 2, 3, 4, 4095], [])])
+    with pytest.raises(ValueError, match="user table of size 1024"):
+        example.main()
+    _write_rows(path, [(1023, [1, 2, 3, 4, 4096], [])])
+    with pytest.raises(ValueError, match="item table of size 4096"):
+        example.main()
+    ranker.assert_called_once()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(("history", "largest_offset"), [(0, 16), (2, 28)])
+def test_repeated_batch_checks_both_offsets_before_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: int, largest_offset: int
+) -> None:
+    _cli(
+        tmp_path,
+        monkeypatch,
+        "--num-users",
+        "2",
+        "--history-length",
+        str(history),
+        "--allow-synthetic-tables",
+    )
+    args = example.parse_args()
+    config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(example, "_INT32_LIMIT", largest_offset + 1)
+    assert len(example.build_requests(args, config)) == 4
+
+    ranker = Mock()
+    monkeypatch.setattr(ranking, "Ranker", ranker)
+    monkeypatch.setattr(example, "replace", lambda *a, **kw: pytest.fail("expanded batch"))
+    for limit in (largest_offset, largest_offset - 1):
+        monkeypatch.setattr(example, "_INT32_LIMIT", limit)
+        with pytest.raises(ValueError, match="int32 offset"):
+            example.main()
+    ranker.assert_not_called()
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({}, "bfloat16"),
+        ({"dtype": None, "torch_dtype": None}, "bfloat16"),
+        ({"dtype": None, "torch_dtype": "float16"}, "float16"),
+        ({"dtype": "float16", "torch_dtype": "bfloat16"}, "float16"),
+        ({"dtype": "torch.bfloat16"}, "bfloat16"),
+        ({"torch_dtype": "FP16"}, "float16"),
+        ({"dtype": "BF16"}, "bfloat16"),
+        ({"dtype": "half"}, "float16"),
+    ],
+)
+def test_report_effective_dtype(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: dict[str, Any], expected: str
+) -> None:
+    _cli(tmp_path, monkeypatch, "--num-users", "1")
+    report = example.benchmark_report(
+        example.parse_args(),
+        config=config,
+        requests=[],
+        latencies_ms=[1.0],
+        returned_candidates=[0],
+    )
+    assert report["dtype"] == expected
 
 
 @pytest.mark.l2
