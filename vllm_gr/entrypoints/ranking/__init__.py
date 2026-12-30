@@ -150,7 +150,7 @@ class Ranker:
             adapter=adapter,
             executor=LocalRankingExecutor(worker),
             budget=budget,
-            available_bytes=available_bytes if isinstance(available_bytes, int) else None,
+            available_bytes=available_bytes if type(available_bytes) is int else None,
         )
 
     @property
