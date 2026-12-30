@@ -14,7 +14,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_gr.entrypoints.ranking import HSTUFeatures, Ranker, RankingParams, RankingRequest
+from vllm_gr.entrypoints.ranking import (
+    HSTUFeatures,
+    Ranker,
+    RankingParams,
+    RankingRequest,
+)
 from vllm_gr.ranking.contracts import (
     RankingBudget,
     RankingBudgetError,
