@@ -12,6 +12,7 @@ import torch
 from vllm_gr.models.adapters.hstu import HSTUFeatures, HSTUInputAdapter
 from vllm_gr.models.config.hstu import HSTUConfig
 from vllm_gr.models.embedding.hstu import LocalHSTUEmbeddingProvider
+from vllm_gr.models.model import hstu
 from vllm_gr.models.model.hstu import HSTUForCausalLM, _repack_stu_output_weight
 from vllm_gr.ranking.contracts import RankingRequest
 
@@ -36,6 +37,37 @@ def test_meta_load_binds_existing_tables_and_preserves_uvqk_order(
         key = f"_embedding_collection._{table}_embedding.weight"
         assert model.provider.tables[table].data_ptr() == state[key].data_ptr()
     assert state["model.layers.0._linear_uvqk.weight"].shape == (4 * 2 * 64, 16)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_strided_weight_validation_uses_bounded_chunks(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    limit = 32
+    monkeypatch.setattr(hstu, "_WEIGHT_CHUNK_ELEMENTS", limit)
+    weight = torch.linspace(-0.25, 0.25, 7 * 19, dtype=torch.float32).view(7, 19).t()
+    assert not weight.is_contiguous() and weight.numel() > limit
+    target = torch.empty(weight.shape, dtype=dtype)
+    checked: list[int] = []
+    isfinite = torch.isfinite
+
+    def record_isfinite(chunk: torch.Tensor) -> torch.Tensor:
+        checked.append(chunk.numel())
+        assert chunk.dtype == dtype
+        storage = chunk.untyped_storage()
+        if dtype == weight.dtype:
+            # Flattening the transposed table would allocate new storage.
+            assert storage.data_ptr() == weight.untyped_storage().data_ptr()
+        else:
+            # Small slices of a full-table cast would still share its allocation.
+            assert storage.nbytes() <= limit * chunk.element_size()
+        return isfinite(chunk)
+
+    monkeypatch.setattr(torch, "isfinite", record_isfinite)
+    hstu._copy_float_weight(target, weight, "_embedding_collection._item_embedding.weight")
+    assert sum(checked) == weight.numel()
+    assert max(checked) <= limit
+    assert torch.equal(target, weight.to(dtype))
 
 
 @pytest.mark.parametrize("table", ["item", "user", "category"])
@@ -104,11 +136,34 @@ def test_nonfinite_item_weight_after_cast_rejects_load_and_allows_retry(
     dtype: torch.dtype,
     value: float,
 ) -> None:
+    _check_item_weight_rejection_and_retry(tiny_hstu_config, hstu_checkpoint, dtype, value, (0, 0))
+
+
+def test_float16_overflow_in_final_item_chunk_rejects_load_and_allows_retry(
+    tiny_hstu_config: HSTUConfig,
+    hstu_checkpoint: dict[str, torch.Tensor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hstu, "_WEIGHT_CHUNK_ELEMENTS", 32)
+    item = hstu_checkpoint["_embedding_collection._item_embedding.weight"]
+    assert item.numel() > hstu._WEIGHT_CHUNK_ELEMENTS
+    _check_item_weight_rejection_and_retry(
+        tiny_hstu_config, hstu_checkpoint, torch.float16, 70000.0, (-1, -1)
+    )
+
+
+def _check_item_weight_rejection_and_retry(
+    tiny_hstu_config: HSTUConfig,
+    hstu_checkpoint: dict[str, torch.Tensor],
+    dtype: torch.dtype,
+    value: float,
+    index: tuple[int, int],
+) -> None:
     model = HSTUForCausalLM(tiny_hstu_config).to(dtype=dtype)
     key = "_embedding_collection._item_embedding.weight"
     invalid = hstu_checkpoint.copy()
     invalid[key] = hstu_checkpoint[key].to(dtype=torch.float32, copy=True)
-    invalid[key][0, 0] = value
+    invalid[key][index] = value
 
     with pytest.raises(ValueError, match="finite") as exc:
         model.load_weights(invalid.items())
