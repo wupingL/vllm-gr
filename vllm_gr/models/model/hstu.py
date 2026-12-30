@@ -69,7 +69,8 @@ class _MultitaskModule(nn.Module):
         self._prediction_module = _SwishLayerNormMLP(hidden_size, 512, 1, False)
 
     def forward(self, combined: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self._prediction_module(combined))
+        # Keep distinct high logits from rounding to the same FP16/BF16 score.
+        return torch.sigmoid(self._prediction_module(combined).float())
 
 
 class HSTUPredictionHead(nn.Module):
@@ -381,6 +382,10 @@ class HSTUForCausalLM(nn.Module):
             if target.is_floating_point():
                 if not weight.is_floating_point():
                     raise ValueError(f"HSTU {source} must be floating point")
+                # Check the values we will copy for both non-finite inputs and cast overflow.
+                weight = weight.to(dtype=target.dtype)
+                if not torch.isfinite(weight).all():
+                    raise ValueError(f"HSTU {source} must contain finite values in {target.dtype}")
             elif name.endswith("._combined_action_weights"):
                 if weight.tolist() != self.config.action_weights:
                     raise ValueError("checkpoint action_weights do not match HSTU config")
