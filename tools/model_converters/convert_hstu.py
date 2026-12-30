@@ -368,10 +368,11 @@ def _write_checkpoint(
     config = directory / "config.json"
     model = directory / "model.safetensors"
     stage = Path(tempfile.mkdtemp(dir=directory, prefix=".hstu-"))
-    # A relative symlink may be dangling in staging. Record successful moves
-    # so rollback never needs to resolve a backup's target.
-    old_config: Path | None = None
-    old_model: Path | None = None
+    # A relative symlink may be dangling in staging. Precompute both backup
+    # paths and discover them without following link targets so a completed
+    # rename is recovered even if an interruption prevents the assignment.
+    old_config = stage / "previous.json"
+    old_model = stage / "previous.safetensors"
     model_published = False
     try:
         (stage / config.name).write_text(config_json, encoding="utf-8")
@@ -380,18 +381,18 @@ def _write_checkpoint(
         # Withdraw the config first and publish it last so it never describes
         # the other revision's weights on disk.
         if config.is_symlink() or config.is_file():
-            old_config = config.replace(stage / "previous.json")
+            config.replace(old_config)
         if model.is_symlink() or model.is_file():
-            old_model = model.replace(stage / "previous.safetensors")
+            model.replace(old_model)
         (stage / model.name).replace(model)
         model_published = True
         (stage / config.name).replace(config)
     except BaseException:
-        if old_model is not None:
+        if old_model.is_symlink() or old_model.exists():
             old_model.replace(model)
         elif model_published:
             model.unlink()
-        if old_config is not None:
+        if old_config.is_symlink() or old_config.exists():
             old_config.replace(config)
         # Keep backups available if restoring either file also failed.
         shutil.rmtree(stage)

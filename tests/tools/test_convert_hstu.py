@@ -228,6 +228,50 @@ def test_config_publish_failure_restores_relative_symlinks(
         assert path.read_bytes() == data
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("backup_name", ["previous.json", "previous.safetensors"])
+@pytest.mark.parametrize("symlink_backed", [False, True], ids=["files", "symlinks"])
+def test_interrupted_backup_rename_restores_previous_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_name: str,
+    symlink_backed: bool,
+) -> None:
+    config = tmp_path / "config.json"
+    weights = tmp_path / "model.safetensors"
+    originals = {config: b"previous config", weights: b"previous weights"}
+    release = Path("releases/v1")
+    if symlink_backed:
+        (tmp_path / release).mkdir(parents=True)
+    for path, data in originals.items():
+        if symlink_backed:
+            (tmp_path / release / path.name).write_bytes(data)
+            try:
+                path.symlink_to(release / path.name)
+            except (OSError, NotImplementedError) as exc:
+                pytest.skip(f"Cannot create relative file symlinks on this host: {exc}")
+        else:
+            path.write_bytes(data)
+
+    replace = Path.replace
+
+    def interrupt_after_backup(path: Path, destination: Path) -> Path:
+        result = replace(path, destination)
+        if destination.name == backup_name:
+            raise KeyboardInterrupt("interrupted after backup rename")
+        return result
+
+    monkeypatch.setattr(Path, "replace", interrupt_after_backup)
+    with pytest.raises(KeyboardInterrupt, match="interrupted after backup rename"):
+        converter._write_checkpoint(tmp_path, {"weight": torch.ones(1)}, "{}", {})
+
+    for path, data in originals.items():
+        assert path.is_symlink() == symlink_backed
+        if symlink_backed:
+            assert path.readlink() == release / path.name
+        assert path.read_bytes() == data
+
+
 @pytest.mark.l3
 def test_converted_checkpoint_loads_every_model_tensor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
