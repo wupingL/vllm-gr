@@ -112,13 +112,25 @@ def test_total_workspace_and_features_must_fit_available_memory() -> None:
 
 
 @pytest.mark.l2  # type: ignore[misc]
-@pytest.mark.parametrize("available_bytes", [39, 40])  # type: ignore[misc]
-def test_ranker_respects_explicit_worker_memory(available_bytes: int) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("available_bytes", "should_reject"),
+    [
+        (False, False),
+        (True, False),
+        (None, False),
+        (0, True),
+        (39, True),
+        (40, False),
+    ],
+)
+def test_ranker_respects_explicit_worker_memory(
+    available_bytes: int | None, should_reject: bool
+) -> None:
     worker = _worker()
     worker.available_bytes = available_bytes
     with Ranker(adapter=Adapter(), worker=worker) as ranker:
-        if available_bytes == 39:
-            with pytest.raises(RankingBudgetError, match="working_bytes=40.*39"):
+        if should_reject:
+            with pytest.raises(RankingBudgetError, match=rf"working_bytes=40.* {available_bytes}$"):
                 ranker.rank(_rows())
             worker.execute_ranking.assert_not_called()
         else:
