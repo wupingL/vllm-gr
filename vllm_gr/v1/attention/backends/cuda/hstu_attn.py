@@ -235,31 +235,54 @@ class CudaHSTUAttentionImpl(HSTUAttentionImpl):
         value: torch.Tensor,
         state: HSTUAttentionMetadata,
     ) -> torch.Tensor:
-        device = query.device
-        # FBGEMM dispatches on the current CUDA device, so validate the
-        # capability of query.device and call the operator in its context.
-        context = torch.accelerator.device_index(device.index if device.type == "cuda" else None)
-        with context:
-            capability = _cuda_capability(device)
-            _validate_head_size(capability, self.head_size)
-            _verify_hstu_head_size(device, query.dtype, self.head_size, capability=capability)
-            # FBGEMM's SM100 kernel divides by max_seqlen_q before casting the
-            # accumulator to the output dtype. Supply scaling_seqlen as the
-            # upper bound so the divisor is applied before a low-precision cast.
-            max_seqlen = _hstu_max_seqlen(capability, state)
-            return hstu_attn_forward(
-                query,
-                key,
-                value,
-                state.cu_seqlens_q,
-                state.cu_seqlens_q,
-                max_seqlen,
-                max_seqlen,
-                state.scaling_seqlen,
-                self.scale,
-                None,
-                state.num_targets,
-            )
+        if any(t.shape[-1] != self.head_size for t in (query, key, value)):
+            raise ValueError(f"HSTU query, key and value must have head_size={self.head_size}")
+        return cuda_hstu_attention(query, key, value, state, self.scale)
+
+
+def validate_hstu_device(device: torch.device, dtype: torch.dtype, head_size: int) -> None:
+    """Verify the extension on the requested device before allocating model weights."""
+    if device.type != "cuda" or dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("HSTU requires CUDA and FP16 or BF16")
+    with torch.accelerator.device_index(device.index):
+        capability = _cuda_capability(device)
+        _validate_head_size(capability, head_size)
+        _verify_hstu_head_size(device, dtype, head_size, capability=capability)
+
+
+def cuda_hstu_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    state: HSTUAttentionMetadata,
+    scale: float,
+) -> torch.Tensor:
+    """Run the common packed Q/K/V kernel without a KV cache or a native batch."""
+    device = query.device
+    # FBGEMM dispatches on the current CUDA device, so validate the
+    # capability of query.device and call the operator in its context.
+    context = torch.accelerator.device_index(device.index if device.type == "cuda" else None)
+    with context:
+        capability = _cuda_capability(device)
+        _validate_head_size(capability, query.shape[-1])
+        _verify_hstu_head_size(device, query.dtype, query.shape[-1], capability=capability)
+        # FBGEMM's SM100 kernel divides by max_seqlen_q before casting the
+        # accumulator to the output dtype. Supply scaling_seqlen as the
+        # upper bound so the divisor is applied before a low-precision cast.
+        max_seqlen = _hstu_max_seqlen(capability, state)
+        return hstu_attn_forward(
+            query,
+            key,
+            value,
+            state.cu_seqlens_q,
+            state.cu_seqlens_q,
+            max_seqlen,
+            max_seqlen,
+            state.scaling_seqlen,
+            scale,
+            None,
+            state.num_targets,
+        )
 
 
 class CudaHSTUAttentionBackend(HSTUAttentionBackend):

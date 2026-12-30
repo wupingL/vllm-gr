@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
@@ -18,72 +17,25 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 
+from vllm_gr.v1.attention.backends.hstu_metadata import (
+    HSTUAttentionMetadata,
+    build_hstu_attention_metadata,
+)
+
+__all__ = [
+    "HSTU_ATTENTION_METADATA_KEY",
+    "HSTUAttentionBackend",
+    "HSTUAttentionImpl",
+    "HSTUAttentionMetadata",
+    "HSTUAttentionMetadataBuilderMixin",
+    "attach_hstu_attention_metadata",
+    "build_hstu_attention_metadata",
+    "find_hstu_attention_metadata",
+    "get_hstu_attention_metadata",
+    "get_query_start_loc",
+]
+
 HSTU_ATTENTION_METADATA_KEY = "hstu_attention"
-
-
-@dataclass(frozen=True)
-class HSTUAttentionMetadata:
-    """HSTU-only fields attached to native attention metadata."""
-
-    query_start_loc: torch.Tensor
-    cu_seqlens_q: torch.Tensor
-    max_seq_len: int
-    scaling_seqlen: int
-    packed_tokens: int
-    num_targets: torch.Tensor
-    max_num_targets: int
-
-
-def build_hstu_attention_metadata(
-    lengths: Sequence[int],
-    target_counts: Sequence[int],
-    *,
-    context_len: int,
-    device: torch.device,
-) -> HSTUAttentionMetadata:
-    """Build folded HSTU metadata from host-side request lengths.
-
-    ``lengths`` holds the folded history-plus-candidate length of every
-    request before the context tokens; ``target_counts`` holds its candidate
-    count. The caller computes both on the host once, so this builder never
-    reads a device tensor back to the CPU.
-    """
-    if len(lengths) != len(target_counts) or not lengths:
-        raise ValueError("HSTU attention requires one target count per request")
-    if context_len < 0:
-        raise ValueError(f"context_len must be non-negative, got {context_len}")
-    histories: list[int] = []
-    folded: list[int] = []
-    raw_offsets = [0]
-    for index, (length, target) in enumerate(zip(lengths, target_counts, strict=True)):
-        length = int(length)
-        target = int(target)
-        if length < 0 or target < 0:
-            raise ValueError(f"HSTU request {index} has a negative length or target count")
-        history = length - target
-        if history < 0:
-            raise ValueError(f"HSTU request {index} length is smaller than its target count")
-        histories.append(history)
-        folded.append(length + context_len)
-        raw_offsets.append(raw_offsets[-1] + 2 * history + target)
-    offsets = [0]
-    for length in folded:
-        offsets.append(offsets[-1] + length)
-    max_targets = max(int(count) for count in target_counts)
-    max_history = max(histories)
-    scaling_seqlen = max_history + max_targets + context_len
-    query_start_loc = torch.tensor(raw_offsets, dtype=torch.int32, device=device)
-    cu_seqlens_q = torch.tensor(offsets, dtype=torch.int32, device=device)
-    target_counts_tensor = torch.tensor(target_counts, dtype=torch.int32, device=device)
-    return HSTUAttentionMetadata(
-        query_start_loc=query_start_loc,
-        cu_seqlens_q=cu_seqlens_q,
-        max_seq_len=max(folded),
-        scaling_seqlen=scaling_seqlen,
-        packed_tokens=offsets[-1],
-        num_targets=target_counts_tensor,
-        max_num_targets=max_targets,
-    )
 
 
 def _attach_hstu_attention_metadata(metadata, state: HSTUAttentionMetadata) -> None:
