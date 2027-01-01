@@ -1,0 +1,433 @@
+diff --git a/.buildkite/test-cuda-merge.yml b/.buildkite/test-cuda-merge.yml
+index 77c1aa728bf3188d2fb66c7fb9fcfffed76ee4b3..b7531983cf350d5245fe0a8741a1312b8309bc50 100644
+--- a/.buildkite/test-cuda-merge.yml
++++ b/.buildkite/test-cuda-merge.yml
+@@ -12,6 +12,17 @@ steps:
+       -n 4 --durations=10 -sv
+       -m '(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)' tests
+
++  - label: "Ranking host integration"
++    key: l3-cpu-ranking
++    depends_on: upload-merge-pipeline
++    timeout_in_minutes: 15
++    mirror_hardwares: l4_1
++    command: >-
++      pytest --strict-test-levels -sv
++      -m 'l3 and cpu_test and not gpu_test and not npu_test and not mlu_test'
++      tests/entrypoints/test_ranking_pipeline.py
++      tests/engine/test_ranking_providers.py
++
+   - label: "Kernels Test"
+     key: l3-gpu-kernels
+     depends_on: upload-merge-pipeline
+diff --git a/.buildkite/test-cuda-ready.yml b/.buildkite/test-cuda-ready.yml
+index 79456a4809a21285abe826a9dddced341d16bb41..2178368d43be880d21bbfbd536ef66c002a90687 100644
+--- a/.buildkite/test-cuda-ready.yml
++++ b/.buildkite/test-cuda-ready.yml
+@@ -48,6 +48,16 @@ steps:
+       -n 4 --durations=10 -sv
+       -m '(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)' tests
+
++  - label: "Ranking host components"
++    key: l2-cpu-ranking
++    depends_on: upload-ready-pipeline
++    timeout_in_minutes: 15
++    mirror_hardwares: l4_1
++    command: >-
++      pytest --strict-test-levels -sv
++      -m 'l2 and cpu_test and not gpu_test and not npu_test and not mlu_test'
++      tests/v1/engine/test_ranking_pooling_scheduler.py
++
+   - label: "Kernels Test"
+     key: l2-gpu-kernels
+     depends_on: upload-ready-pipeline
+diff --git a/tests/entrypoints/test_ranking_pipeline.py b/tests/entrypoints/test_ranking_pipeline.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..24d73a1900fd7cbda0c5655a6df091ff3a6401dd
+--- /dev/null
++++ b/tests/entrypoints/test_ranking_pipeline.py
+@@ -0,0 +1,217 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""A second ranking model using vLLM's built-in BERT token classifier."""
++
++from __future__ import annotations
++
++import sys
++from collections.abc import Sequence
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import Mock
++
++import pytest
++import torch
++from transformers import BertConfig
++
++from vllm_gr.entrypoints.ranking import (
++    GRModelRouter,
++    Ranker,
++    RankingBudget,
++    RankingBudgetError,
++    RankingRequest,
++)
++from vllm_gr.ranking_contracts import (
++    GRModelRegistry,
++    ModelRoute,
++    RankingPrompt,
++    RankingResources,
++)
++
++
++class BertRankingAdapter:
++    """Interleave candidate and context IDs. Select even positions from native logits."""
++
++    def __init__(self, model: Path, kwargs: dict[str, Any]) -> None:
++        self.config = BertConfig.from_pretrained(str(model), local_files_only=True)
++        self.label = kwargs.pop("label", 0)
++        kwargs.update(
++            enforce_eager=True,
++            dtype="float16",
++            max_num_seqs=2,
++            max_num_batched_tokens=64,
++            enable_chunked_prefill=False,
++            enable_prefix_caching=False,
++        )
++
++    def validate_model(self, hf_config: Any) -> None:
++        if not isinstance(hf_config, BertConfig) or hf_config.vocab_size != self.config.vocab_size:
++            raise ValueError("wrong BERT model")
++
++    def estimate(self, rows: Sequence[RankingRequest]) -> RankingResources:
++        sizes = [2 * len(row.candidate_ids) for row in rows]
++        return RankingResources(sum(sizes), max(sizes))
++
++    def encode(self, request: RankingRequest, max_model_len: int) -> RankingPrompt:
++        tokens = [t for item in request.candidate_ids for t in (item, request.features)]
++        if any(type(t) is not int or not 0 <= t < self.config.vocab_size for t in tokens):
++            raise ValueError("invalid BERT item or context")
++        return RankingPrompt(tokens)
++
++    def decode(self, request: RankingRequest, data: torch.Tensor) -> torch.Tensor:
++        assert data.shape == (2 * len(request.candidate_ids), self.config.num_labels)
++        return data[::2, self.label]
++
++
++def _checkpoint(path: Path) -> Any:
++    from transformers import BertForTokenClassification
++
++    config = BertConfig(
++        vocab_size=64,
++        hidden_size=64,
++        num_hidden_layers=1,
++        num_attention_heads=1,
++        intermediate_size=64,
++        max_position_embeddings=32,
++        num_labels=2,
++    )
++    with torch.random.fork_rng(devices=[]):
++        torch.random.default_generator.manual_seed(123)
++        model = BertForTokenClassification(config).eval()
++    model.save_pretrained(path)
++    return model
++
++
++@pytest.fixture
++def bert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
++    monkeypatch.setattr(GRModelRegistry, "_routes", GRModelRegistry._routes.copy())
++    GRModelRegistry.register(
++        "bert",
++        "BertForTokenClassification",
++        ModelRoute("ranking", input_adapter=BertRankingAdapter, pooling_task="token_classify"),
++    )
++    return _checkpoint(tmp_path)
++
++
++def _compare(path: Path, model: Any, atol: float) -> None:
++    rows = [RankingRequest("B", 4, [11, 21, 11]), RankingRequest("A", 9, [17])]
++    with torch.inference_mode():
++        expected = {
++            "B": model(input_ids=torch.tensor([[11, 4, 21, 4, 11, 4]]))
++            .logits[0, [0, 2, 4], 1]
++            .tolist(),
++            "A": model(input_ids=torch.tensor([[17, 9]])).logits[0, [0], 1].tolist(),
++        }
++    with GRModelRouter(
++        path,
++        model_type="bert",
++        mode_type="ranking",
++        label=1,
++        budget=RankingBudget(max_total_candidates=4),
++    ) as router:
++        assert router.is_ranking and router.mode_type == "ranking"
++        with pytest.raises(RankingBudgetError):
++            router.dispatch([*rows, RankingRequest("C", 9, [17])])
++        for order in (rows, rows[::-1]):
++            outputs = router.dispatch(order, mode_type="ranking", model_type="bert")
++            assert len(outputs) == 2
++            for request, out in zip(order, outputs, strict=True):
++                assert out.request_id == request.request_id
++                assert out.candidate_ids == request.candidate_ids
++                assert out.scores == pytest.approx(expected[request.request_id], abs=atol)
++
++
++@pytest.mark.l3
++@pytest.mark.cpu_test
++def test_bert_contract_with_real_logits_and_offline_api_double(
++    tmp_path: Path,
++    bert: Any,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    """Execute real transformer weights. Only the native engine boundary is simulated."""
++
++    def encode(prompts: list[dict[str, list[int]]], **kwargs: Any) -> list[Any]:
++        assert kwargs["pooling_task"] == "token_classify"
++        params = kwargs["pooling_params"]
++        assert len(params) == len(prompts) == 2
++        assert all(p.extra_kwargs is None and not p.use_activation for p in params)
++        result = []
++        with torch.inference_mode():
++            for i, prompt in enumerate(prompts):
++                tokens = prompt["prompt_token_ids"]
++                logits = bert(input_ids=torch.tensor([tokens])).logits[0]
++                result.append(
++                    SimpleNamespace(
++                        request_id=str(i),
++                        finished=True,
++                        error=None,
++                        prompt_token_ids=tokens,
++                        outputs=SimpleNamespace(data=logits),
++                    )
++                )
++        return result
++
++    llm = Mock()
++    llm.encode.side_effect = encode
++    llm.model_config = SimpleNamespace(hf_config=bert.config, max_model_len=32)
++    create = Mock(return_value=llm)
++    shutdown = Mock()
++    monkeypatch.setitem(sys.modules, "vllm_gr.plugin", SimpleNamespace(initialize_runtime=Mock()))
++    monkeypatch.setitem(sys.modules, "vllm.entrypoints.llm", SimpleNamespace(LLM=create))
++    monkeypatch.setitem(
++        sys.modules, "vllm.pooling_params", SimpleNamespace(PoolingParams=SimpleNamespace)
++    )
++    monkeypatch.setitem(
++        sys.modules,
++        "vllm_gr.entrypoints.common.lifecycle",
++        SimpleNamespace(shutdown_sync_engine=shutdown),
++    )
++    _compare(tmp_path, bert, atol=1e-6)
++    create.assert_called_once()
++    options = create.call_args.kwargs
++    assert options["runner"] == "pooling"
++    assert not {
++        "hf_overrides",
++        "model_class_overrides",
++        "label",
++        "load_format",
++        "block_size",
++    }.intersection(options)
++    assert llm.encode.call_count == 2
++    llm.generate.assert_not_called()
++    shutdown.assert_called_once_with(llm.llm_engine)
++    with Ranker(tmp_path, budget=RankingBudget(max_workspace_bytes=1)) as ranker:
++        with pytest.raises(RankingBudgetError, match="estimate"):
++            ranker.rank([RankingRequest("A", 4, [3])])
++    assert llm.encode.call_count == 2
++
++
++@pytest.mark.l3
++@pytest.mark.gpu_test
++def test_bert_native_pooling_matches_transformers(tmp_path: Path, bert: Any) -> None:
++    """Exercise the actual offline engine, default ModelState and built-in BERT pooler."""
++    if not torch.cuda.is_available():
++        pytest.skip("requires CUDA")
++    _compare(tmp_path, bert, atol=0.003)
++
++
++@pytest.mark.l1
++@pytest.mark.cpu_test
++def test_native_architecture_keeps_default_route(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(GRModelRegistry, "_routes", GRModelRegistry._routes.copy())
++    route = ModelRoute("ranking", input_adapter=BertRankingAdapter, pooling_task="token_classify")
++    GRModelRegistry.register("bert", "BertForTokenClassification", route)
++    GRModelRegistry.register("bert", "BertForTokenClassification", route)
++    native = GRModelRegistry.resolve({"model_type": "bert", "architectures": ["BertModel"]})
++    assert native.mode_type == "generation"
++    with pytest.raises(ValueError, match="conflicting route"):
++        GRModelRegistry.register("bert", "BertForTokenClassification", native)
++    with pytest.raises(ValueError, match="input_adapter"):
++        ModelRoute("ranking")
++    with pytest.raises(ValueError, match="model_type"):
++        GRModelRegistry.resolve(
++            {"model_type": "wrong", "architectures": ["BertForTokenClassification"]}
++        )
+diff --git a/tests/patch/test_patch_initialization.py b/tests/patch/test_patch_initialization.py
+index aca59d58d4a36763c302741d4d6e181e42392c09..8537d268101dd78a44d703e2b0345fbec3a028a8 100644
+--- a/tests/patch/test_patch_initialization.py
++++ b/tests/patch/test_patch_initialization.py
+@@ -474,7 +474,9 @@ def test_client_validator_rejects_missing_client_patch(
+ @pytest.mark.parametrize(
+     ("class_name", "method_name"),
+     [
++        ("PoolingIOProcessor", "get_request_factory_offline"),
+         ("AsyncLLM", "submit_gr_session"),
++        ("AsyncLLM", "add_request"),
+         ("AsyncLLM", "_add_request"),
+         ("LLMEngine", "add_request"),
+     ],
+@@ -482,6 +484,7 @@ def test_client_validator_rejects_missing_client_patch(
+ def test_async_llm_validator_rejects_missing_merged_submission(
+     monkeypatch: pytest.MonkeyPatch, class_name: str, method_name: str
+ ) -> None:
++    from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
+     from vllm.v1.engine.async_llm import AsyncLLM
+     from vllm.v1.engine.llm_engine import LLMEngine
+
+@@ -492,7 +495,11 @@ def test_async_llm_validator_rejects_missing_merged_submission(
+
+     apply_async_llm_patches()
+     assert validate_async_llm_patch() is None
+-    owner = {"AsyncLLM": AsyncLLM, "LLMEngine": LLMEngine}[class_name]
++    owner = {
++        "PoolingIOProcessor": PoolingIOProcessor,
++        "AsyncLLM": AsyncLLM,
++        "LLMEngine": LLMEngine,
++    }[class_name]
+     monkeypatch.delattr(owner, method_name)
+     assert validate_async_llm_patch() == "GR frontend lifecycle methods are not fully installed"
+
+diff --git a/tests/v1/engine/test_ranking_pooling_scheduler.py b/tests/v1/engine/test_ranking_pooling_scheduler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7711a1a25aaba4ee80a21071abf40e4fb545e5af
+--- /dev/null
++++ b/tests/v1/engine/test_ranking_pooling_scheduler.py
+@@ -0,0 +1,126 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disallow_untyped_decorators=False
++
++"""Check registration, admission and completion for a single-step ranking provider."""
++
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++from vllm_gr import ranking_contracts
++from vllm_gr.engine import ranking
++from vllm_gr.engine.ranking import (
++    check_ranking_step,
++    select_ranking_scheduler,
++    validate_ranking_submission,
++)
++from vllm_gr.ranking_contracts import (
++    GRModelRegistry,
++    ModelRegistration,
++    ModelRoute,
++    RankingModelMixin,
++    register_ranking_model,
++)
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
++
++
++class Config:
++    model_type = "test_ranking"
++
++
++@pytest.fixture(autouse=True)
++def isolated_provider(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(ranking_contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(GRModelRegistry, "_routes", {})
++    monkeypatch.setattr(ranking_contracts, "_install_native_models", Mock())
++
++
++def _register(**options: Any) -> None:
++    register_ranking_model(
++        Config.model_type,
++        registration=ModelRegistration(Config, {"TestScorer": "tests:TestScorer"}, **options),
++        route=ModelRoute(
++            "ranking",
++            input_adapter=lambda *_: pytest.fail("unexpected frontend"),
++            pooling_task="token_classify",
++        ),
++    )
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++def test_only_registered_complete_steps_install_local_checks(
++    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
++    monkeypatch.setattr(ranking, "load_ranking_model_state", lambda: Mock)
++    _register(single_step_pooling=True)
++    native = SimpleNamespace(scheduler_cls=None, async_scheduling=asynchronous)
++    model = SimpleNamespace(runner_type="pooling", architecture="TestScorer", hf_config=Config())
++    config = SimpleNamespace(model_config=model, scheduler_config=native)
++    select_ranking_scheduler(config)
++    assert RankingModelMixin.get_model_state_cls() is Mock
++    expected = "RankingAsyncScheduler" if asynchronous else "RankingScheduler"
++    assert config.scheduler_config.scheduler_cls.endswith("." + expected)
++    assert native.scheduler_cls is None
++    config.scheduler_config = native
++    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
++    for mode, arch in (("generate", "TestScorer"), ("pooling", "BertModel")):
++        model.runner_type, model.architecture = mode, arch
++        select_ranking_scheduler(config)
++        assert config.scheduler_config is native
++        with pytest.raises(RuntimeError, match="not registered"):
++            RankingModelMixin.get_model_state_cls()
++    model.architecture = "TestScorer"
++    native.scheduler_cls = "vendor.Custom"
++    select_ranking_scheduler(config)
++    assert config.scheduler_config is native
++    assert RankingModelMixin.get_model_state_cls() is Mock
++
++
++def test_preflight_uses_returned_ids_and_skips_cancelled_rows() -> None:
++    live = SimpleNamespace(is_finished=lambda: False)
++    requests = {"a": live, "b": live, "done": SimpleNamespace(is_finished=lambda: True)}
++    step = SimpleNamespace(num_scheduled_tokens=dict.fromkeys(["a", "b", "done", "gone"], 1))
++    output = SimpleNamespace(req_ids=["b", "a"], pooler_output=[None, torch.tensor([float("nan")])])
++    with pytest.raises(RuntimeError, match="missing ranking scores.*b"):
++        check_ranking_step(requests, step, output)
++    output.pooler_output[0] = torch.ones(1)
++    assert check_ranking_step(requests, step, output) == ["a"]
++    output.req_ids.append("a")
++    with pytest.raises(RuntimeError, match="ambiguous"):
++        check_ranking_step(requests, step, output)
++
++
++@pytest.mark.parametrize("with_validator", [False, True])
++def test_registration_controls_admission(with_validator: bool) -> None:
++    model = SimpleNamespace(hf_config=Config(), architecture="TestScorer", runner_type="pooling")
++    original = SimpleNamespace(scheduler_cls="custom.Scheduler", async_scheduling=True)
++    config = SimpleNamespace(model_config=model, scheduler_config=original)
++    # Native, unregistered models keep their scheduling choices.
++    validate_ranking_submission(config, {}, None)
++    assert config.scheduler_config is original
++
++    def validate(hf_config: Any, prompt: Any, params: Any) -> None:
++        assert hf_config is model.hf_config
++        if not params:
++            raise ValueError("missing segment")
++        assert params["segment"] == "a"
++
++    _register(validate_request=validate if with_validator else None)
++    if not with_validator:
++        validate_ranking_submission(config, {}, None)
++        assert config.scheduler_config is original
++        assert original.async_scheduling and original.scheduler_cls == "custom.Scheduler"
++        return
++    validate_ranking_submission(config, {}, {"segment": "a"})
++    with pytest.raises(ValueError, match="missing segment"):
++        validate_ranking_submission(config, {}, None)
++    model.runner_type = "generate"
++    validate_ranking_submission(config, {}, None)
++    assert config.scheduler_config is original

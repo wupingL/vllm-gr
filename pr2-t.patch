@@ -1,0 +1,4294 @@
+diff --git a/.buildkite/test-cuda-merge.yml b/.buildkite/test-cuda-merge.yml
+index 77c1aa728bf3188d2fb66c7fb9fcfffed76ee4b3..8e85cc68bc180d6a5678f752b3ff733feaa618bd 100644
+--- a/.buildkite/test-cuda-merge.yml
++++ b/.buildkite/test-cuda-merge.yml
+@@ -48,6 +48,26 @@ steps:
+           tests/e2e/test_onerec_scheduler_gpu.py
+         artifact_paths: "results/onerec-v1-scheduler/**/*.json"
+
++  - label: "HSTU host integration"
++    key: l3-cpu-hstu
++    depends_on: upload-merge-pipeline
++    timeout_in_minutes: 15
++    mirror_hardwares: l4_1
++    command: >-
++      pytest --strict-test-levels -sv
++      -m 'l3 and cpu_test and not gpu_test and not npu_test and not mlu_test'
++      tests/v1/worker/test_hstu_ranking.py
++
++  - label: "HSTU native pooling and recovery"
++    key: l3-gpu-hstu
++    depends_on: upload-merge-pipeline
++    timeout_in_minutes: 30
++    mirror_hardwares: l4_1
++    command: >-
++      python -c 'from hstu import hstu_attn_varlen_func; assert callable(hstu_attn_varlen_func)' &&
++      pytest --run-slow --strict-test-levels -sv -m 'l3 and gpu_test'
++      tests/v1/engine/test_hstu_multiprocess.py
++
+   - label: "Entrypoints Test"
+     key: l3-gpu-entrypoints
+     depends_on: upload-merge-pipeline
+diff --git a/.buildkite/test-cuda-nightly.yml b/.buildkite/test-cuda-nightly.yml
+index 93cac9a8011cb8acf48d5e21ffecc08ef89618b2..8fdf0bfa2f1b27bf5ca5d1b909d75ef7a033dc8f 100644
+--- a/.buildkite/test-cuda-nightly.yml
++++ b/.buildkite/test-cuda-nightly.yml
+@@ -2,6 +2,23 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+ steps:
++  # Set both paths on the scheduled build to worker-visible artifacts.
++  # The reference must contain independent A, B and C training scores.
++  - label: "HSTU training score and Top-K parity"
++    key: l4-gpu-hstu-accuracy
++    depends_on: upload-cuda-nightly-pipeline
++    timeout_in_minutes: 45
++    mirror_hardwares: l4_1
++    if: 'build.env("HSTU_MODEL_PATH") != null || build.env("VLLM_GR_HSTU_REFERENCE") != null'
++    env:
++      HSTU_MODEL_PATH: "${HSTU_MODEL_PATH:-}"
++      VLLM_GR_HSTU_REFERENCE: "${VLLM_GR_HSTU_REFERENCE:-}"
++    command: >-
++      test -f "$$HSTU_MODEL_PATH/model.safetensors" &&
++      test -f "$$VLLM_GR_HSTU_REFERENCE" &&
++      pytest --run-slow --strict-test-levels -sv -m 'l4 and gpu_test and model_test'
++      tests/v1/worker/test_hstu_pooling_accuracy.py
++
+   - label: "Kernels Test"
+     key: l4-gpu-kernels
+     depends_on: upload-cuda-nightly-pipeline
+diff --git a/.buildkite/test-cuda-ready.yml b/.buildkite/test-cuda-ready.yml
+index 79456a4809a21285abe826a9dddced341d16bb41..4e08c6886e992fd992610803a74d29d0539c2fbf 100644
+--- a/.buildkite/test-cuda-ready.yml
++++ b/.buildkite/test-cuda-ready.yml
+@@ -86,6 +86,22 @@ steps:
+       --durations=10 -sv -m 'l2 and gpu_test'
+       tests/constraints
+
++  - label: "HSTU host components"
++    key: l2-cpu-hstu
++    depends_on: upload-ready-pipeline
++    timeout_in_minutes: 15
++    mirror_hardwares: l4_1
++    command: >-
++      pytest --strict-test-levels -sv
++      -m 'l2 and cpu_test and not gpu_test and not npu_test and not mlu_test'
++      tests/entrypoints/test_hstu_ranking_api.py
++      tests/v1/engine/test_hstu_pooling_scheduler.py
++      tests/v1/worker/test_hstu_ranking.py
++      tests/v1/worker/test_ranking_v2.py
++      tests/v1/worker/test_hstu_pooling_accuracy.py
++      tests/models/test_hstu_model.py
++      tests/models/test_hstu_weights.py
++
+   - label: "Engine Test"
+     key: l2-gpu-engine
+     depends_on: upload-ready-pipeline
+diff --git a/docker/Dockerfile.ci b/docker/Dockerfile.ci
+index f8d41037d6e2b449db63f79a48dfdb5ba8e1e965..3ca9c622313aa61a502340896eef85ff3c97a855 100644
+--- a/docker/Dockerfile.ci
++++ b/docker/Dockerfile.ci
+@@ -23,6 +23,30 @@ RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc
+     && flashinfer download-kernels \
+     && python3 -m pip check
+
++# The HSTU CUDA backend uses the standalone FBGEMM HSTU extension. Pin the
++# revision documented by the model contract and enable the FP16/head-128 kernels
++# required by the L4 native-pooling job.
++RUN git clone --filter=blob:none https://github.com/pytorch/FBGEMM.git /tmp/FBGEMM \
++    && git -C /tmp/FBGEMM fetch --depth 1 origin d6249db5f885da62ef43d9d0b31e14e72972f264 \
++    && git -C /tmp/FBGEMM checkout --detach FETCH_HEAD \
++    && git -C /tmp/FBGEMM submodule update --init --recursive \
++    && python3 -m pip install --no-cache-dir -r /tmp/FBGEMM/fbgemm_gpu/requirements.txt \
++    && cd /tmp/FBGEMM/fbgemm_gpu/experimental/hstu \
++    && HSTU_DISABLE_BACKWARD=FALSE HSTU_DISABLE_LOCAL=FALSE \
++       HSTU_DISABLE_CAUSAL=FALSE HSTU_DISABLE_CONTEXT=FALSE \
++       HSTU_DISABLE_TARGET=FALSE HSTU_DISABLE_ARBITRARY=FALSE \
++       HSTU_ARBITRARY_NFUNC=3 HSTU_DISABLE_RAB=FALSE \
++       HSTU_DISABLE_DRAB=FALSE HSTU_DISABLE_BF16=FALSE \
++       HSTU_DISABLE_FP16=FALSE HSTU_DISABLE_FP8=FALSE \
++       HSTU_USE_E5M2_BWD=FALSE HSTU_DISABLE_HDIM32=FALSE \
++       HSTU_DISABLE_HDIM64=FALSE HSTU_DISABLE_HDIM128=FALSE \
++       HSTU_DISABLE_HDIM256=FALSE HSTU_DISABLE_DETERMINISTIC=TRUE \
++       HSTU_DISABLE_86OR89=TRUE HSTU_ARCH_LIST="8.0 9.0 10.0" \
++       python3 setup.py install \
++    && cd /tmp \
++    && python3 -c "from hstu import hstu_attn_varlen_func; assert callable(hstu_attn_varlen_func)" \
++    && rm -rf /tmp/FBGEMM
++
+ # Keep plotting dependencies, including NumPy, outside the inference environment.
+ # Use the distro interpreter matching python3-venv, independent of inference PATH.
+ RUN /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
+diff --git a/docker/Dockerfile.ci.candidate b/docker/Dockerfile.ci.candidate
+index 6f8e6369660e449f1cb64066344edb842c013259..2ce7a3f4cc6a130c07315f48073cc6843535ee94 100644
+--- a/docker/Dockerfile.ci.candidate
++++ b/docker/Dockerfile.ci.candidate
+@@ -40,6 +40,30 @@ RUN python3 -m pip install --no-cache-dir \
+         -r requirements/cuda.txt -r /tmp/gr-ci-extras.txt \
+     && flashinfer download-kernels
+
++# The HSTU CUDA backend uses the standalone FBGEMM HSTU extension. Pin the
++# revision documented by the model contract and enable the FP16/head-128 kernels
++# required by the L4 native-pooling job.
++RUN git clone --filter=blob:none https://github.com/pytorch/FBGEMM.git /tmp/FBGEMM \
++    && git -C /tmp/FBGEMM fetch --depth 1 origin d6249db5f885da62ef43d9d0b31e14e72972f264 \
++    && git -C /tmp/FBGEMM checkout --detach FETCH_HEAD \
++    && git -C /tmp/FBGEMM submodule update --init --recursive \
++    && python3 -m pip install --no-cache-dir -r /tmp/FBGEMM/fbgemm_gpu/requirements.txt \
++    && cd /tmp/FBGEMM/fbgemm_gpu/experimental/hstu \
++    && HSTU_DISABLE_BACKWARD=FALSE HSTU_DISABLE_LOCAL=FALSE \
++       HSTU_DISABLE_CAUSAL=FALSE HSTU_DISABLE_CONTEXT=FALSE \
++       HSTU_DISABLE_TARGET=FALSE HSTU_DISABLE_ARBITRARY=FALSE \
++       HSTU_ARBITRARY_NFUNC=3 HSTU_DISABLE_RAB=FALSE \
++       HSTU_DISABLE_DRAB=FALSE HSTU_DISABLE_BF16=FALSE \
++       HSTU_DISABLE_FP16=FALSE HSTU_DISABLE_FP8=FALSE \
++       HSTU_USE_E5M2_BWD=FALSE HSTU_DISABLE_HDIM32=FALSE \
++       HSTU_DISABLE_HDIM64=FALSE HSTU_DISABLE_HDIM128=FALSE \
++       HSTU_DISABLE_HDIM256=FALSE HSTU_DISABLE_DETERMINISTIC=TRUE \
++       HSTU_DISABLE_86OR89=TRUE HSTU_ARCH_LIST="8.0 9.0 10.0" \
++       python3 setup.py install \
++    && cd /tmp \
++    && python3 -c "from hstu import hstu_attn_varlen_func; assert callable(hstu_attn_varlen_func)" \
++    && rm -rf /tmp/FBGEMM
++
+ # Keep plotting dependencies, including NumPy, outside the inference environment.
+ # Use the distro interpreter matching python3-venv, independent of inference PATH.
+ RUN /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
+diff --git a/tests/config/test_hstu.py b/tests/config/test_hstu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478aee5e6cd
+--- /dev/null
++++ b/tests/config/test_hstu.py
+@@ -0,0 +1,303 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
++"""HSTU config parsing and registry classification without device imports."""
++
++from types import SimpleNamespace
++
++import pytest
++
++from vllm_gr.models.config.hstu import HSTUConfig, HSTUEmbeddingConfig, RankingConfig
++from vllm_gr.ranking_contracts import (
++    model_registration,
++    ranking_gr_model,
++    ranking_model_registration,
++    ranking_model_requested_from_config,
++)
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++def test_config_round_trip() -> None:
++    cfg = HSTUConfig(max_seq_len=120, input_item_vocab_size=100)
++    assert cfg.max_position_embeddings == 120
++    assert cfg.action_weights == [1, 2, 4, 8, 16]
++    data = cfg.to_dict()
++    assert data["model_type"] == "hstu"
++    tables = data["task_config"]["embedding_configs"]
++    assert [(t["table_name"], t["vocab_size"], t["dim"]) for t in tables] == [
++        ("item", 4096, 512),
++        ("user", 1024, 512),
++        ("category", 128, 512),
++    ]
++    restored = HSTUConfig.from_dict(data)
++    assert restored.task_config == cfg.task_config
++    assert restored.input_item_vocab_size == 100
++    assert HSTUConfig(max_seq_len=1, max_position_embeddings=32).max_position_embeddings == 32
++    assert HSTUConfig().input_item_vocab_size == 4096
++
++
++def test_single_task_config_accepts_legacy_and_explicit_values() -> None:
++    assert HSTUConfig().num_tasks == 1
++    cfg = HSTUConfig.from_dict({"num_tasks": 1})
++    assert HSTUConfig.from_dict(cfg.to_dict()).num_tasks == 1
++
++
++@pytest.mark.parametrize("value", [0, -1, 2, True, False, 1.0, "1", None])
++def test_reject_invalid_num_tasks(value: object) -> None:
++    with pytest.raises(ValueError, match="num_tasks must be 1"):
++        HSTUConfig.from_dict({"num_tasks": value})
++    with pytest.raises(ValueError, match="num_tasks must be 1"):
++        HSTUConfig.from_dict({}, num_tasks=value)
++
++
++def _versioned_config() -> dict:
++    data = HSTUConfig().to_dict()
++    data["embedding_version"] = "training-a"
++    for table in data["task_config"]["embedding_configs"]:
++        table["version"] = "training-a"
++    data["synthetic_tables"] = ["category"]
++    return data
++
++
++def test_versioned_config_round_trip() -> None:
++    data = _versioned_config()
++    # A saved item-only v3 config must also admit the v4 action tokens.
++    data["vocab_size"] = 4096
++    cfg = HSTUConfig.from_dict(data)
++    assert cfg.vocab_size == 4096 + 32
++    assert cfg.embedding_version == "training-a"
++    assert cfg.synthetic_tables == ["category"]
++    updated = cfg.to_dict()
++    assert updated["task_config"] == data["task_config"]
++    assert HSTUConfig.from_dict(updated).to_dict() == updated
++
++
++@pytest.mark.parametrize("bad", [None, 3, "", " ", "training-b"])
++def test_reject_invalid_table_version(bad) -> None:
++    config = _versioned_config()
++    config["task_config"]["embedding_configs"][0]["version"] = bad
++    with pytest.raises(ValueError, match="version"):
++        HSTUConfig.from_dict(config)
++
++
++@pytest.mark.parametrize("names", ["user", ["brand"], ["item", "item"], [1]])
++def test_synthetic_tables_refer_to_unique_embedding_names(names) -> None:
++    with pytest.raises(ValueError, match="synthetic_tables"):
++        HSTUConfig(synthetic_tables=names)
++
++
++@pytest.mark.parametrize("bits", [[], [1, 1], [1, 3], [True], [0], [-1], [1.5], "12", 12])
++def test_action_weights_must_be_distinct_positive_bits(bits) -> None:
++    with pytest.raises(ValueError, match="action_weights"):
++        HSTUConfig(action_weights=bits)
++
++
++def test_action_token_ids_fit_in_native_int32() -> None:
++    bit = 1 << 30
++    cfg = HSTUConfig(input_item_vocab_size=bit - 1, action_weights=[bit])
++    assert cfg.vocab_size == 2**31
++    with pytest.raises(ValueError, match="vocab_size"):
++        HSTUConfig(input_item_vocab_size=bit, action_weights=[bit])
++    with pytest.raises(ValueError, match="vocab_size"):
++        HSTUConfig(action_weights=[1 << 31])
++    bits = [1, 8]
++    cfg = HSTUConfig(action_weights=bits)
++    bits.append(16)
++    assert cfg.action_weights == [1, 8]
++
++
++@pytest.mark.parametrize(
++    "key,value",
++    [
++        ("use_random_model", "false"),
++        ("num_hidden_layers", 0),
++        ("head_dim", True),
++        ("layernorm_epsilon", float("nan")),
++        ("layernorm_epsilon", 0),
++    ],
++)
++def test_invalid_model_config(key, value) -> None:
++    with pytest.raises(ValueError, match=key):
++        HSTUConfig(**{key: value})
++
++
++def test_native_limits_cover_all_item_and_action_tokens() -> None:
++    cfg = HSTUConfig(num_position_buckets=512, action_weights=[1, 4, 16])
++    largest_action_token = cfg.input_item_vocab_size + (1 | 4 | 16)
++    assert cfg.vocab_size == largest_action_token + 1
++    assert cfg.max_position_embeddings == 512
++    assert HSTUConfig(input_item_vocab_size=100).vocab_size == 4096
++    # A larger checkpoint vocabulary may include reserved token IDs.
++    explicit = HSTUConfig(vocab_size=8192)
++    assert HSTUConfig.from_dict(explicit.to_dict()).vocab_size == 8192
++
++
++@pytest.mark.parametrize(
++    "item_offset,vocab_size",
++    [(4096, 4096 + 31), (100, 4095)],
++    ids=["missing-max-action", "missing-max-item"],
++)
++def test_native_limits_reject_truncated_vocabularies(item_offset, vocab_size) -> None:
++    with pytest.raises(ValueError, match="vocab_size"):
++        HSTUConfig(input_item_vocab_size=item_offset, vocab_size=vocab_size)
++
++
++@pytest.mark.parametrize("bad", [True, 0, -2, "2", 1.5])
++def test_embedding_dimensions_are_positive_integers(bad) -> None:
++    with pytest.raises(ValueError, match="vocab_size"):
++        HSTUEmbeddingConfig("item", bad, 16)
++    with pytest.raises(ValueError, match="dim"):
++        HSTUEmbeddingConfig("user", 16, bad)
++    with pytest.raises(ValueError, match="input_item_vocab_size"):
++        HSTUConfig(input_item_vocab_size=bad)
++
++
++def test_required_embedding_tables() -> None:
++    with pytest.raises(ValueError, match="non-empty"):
++        HSTUEmbeddingConfig("", 1, 2)
++    item = HSTUEmbeddingConfig("item", 1, 2)
++    with pytest.raises(ValueError, match="unique"):
++        RankingConfig(embedding_configs=[item, item])
++    for missing in ("item", "user", "category"):
++        tables = [
++            table for table in RankingConfig().embedding_configs if table.table_name != missing
++        ]
++        with pytest.raises(ValueError, match=missing):
++            HSTUConfig(task_config=RankingConfig(embedding_configs=tables))
++
++
++@pytest.mark.parametrize("bad", [True, -1, "20", 1.5, 2**31, 2**32, 2**64])
++def test_user_embedding_threshold_must_fit_non_negative_int32(bad) -> None:
++    with pytest.raises(ValueError, match="user_embedding_min_length"):
++        RankingConfig(user_embedding_min_length=bad)
++
++
++@pytest.mark.parametrize("bad", [0, 2, True, "1", 1.0])
++def test_contextual_seq_len_must_be_one(bad) -> None:
++    with pytest.raises(ValueError, match="contextual_seq_len"):
++        HSTUConfig(contextual_seq_len=bad)
++
++
++def test_embedding_mixed_declarations() -> None:
++    """Dicts and dataclasses mix, an extra table survives, order is kept."""
++    brand = HSTUEmbeddingConfig(table_name="brand", vocab_size=9, dim=2)
++    cfg = HSTUConfig(
++        task_config={
++            "embedding_configs": [
++                {"table_name": "user", "vocab_size": 4, "dim": 2},
++                brand,
++                {"table_name": "item", "vocab_size": 10, "dim": 2},
++                {"table_name": "category", "vocab_size": 3, "dim": 2},
++            ]
++        }
++    )
++    assert [t.table_name for t in cfg.task_config.embedding_configs] == [
++        "user",
++        "brand",
++        "item",
++        "category",
++    ]
++    assert cfg.embedding_config("brand") == brand
++    assert cfg.embedding_config("item").vocab_size == 10
++    assert cfg.input_item_vocab_size == 10
++
++    data = cfg.to_dict()
++    assert data["task_config"]["embedding_configs"][1] == {
++        "table_name": "brand",
++        "vocab_size": 9,
++        "dim": 2,
++    }
++    restored = HSTUConfig.from_dict(data)
++    assert [t.table_name for t in restored.task_config.embedding_configs] == [
++        "user",
++        "brand",
++        "item",
++        "category",
++    ]
++    assert restored.embedding_config("brand") == brand
++
++    with pytest.raises(ValueError, match="'device'"):
++        cfg.embedding_config("device")
++    # An extra table does not relax the duplicate-name rule.
++    with pytest.raises(ValueError, match="unique"):
++        HSTUConfig(
++            task_config={
++                "embedding_configs": [
++                    {"table_name": "item", "vocab_size": 1, "dim": 2},
++                    {"table_name": "user", "vocab_size": 1, "dim": 2},
++                    {"table_name": "category", "vocab_size": 1, "dim": 2},
++                    brand,
++                    brand,
++                ]
++            }
++        )
++
++
++def test_registry_scope(hstu_provider) -> None:
++    hf_config = HSTUConfig(architectures=["HSTUForCausalLM"])
++    cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
++    entry = model_registration(cfg)
++    assert entry is hstu_provider
++    assert entry.config_cls is HSTUConfig
++    assert ranking_model_registration(cfg) is entry
++    assert ranking_gr_model(cfg)
++    assert set(entry.architectures) == {"HSTUForCausalLM"}
++    module, target = entry.architectures["HSTUForCausalLM"].split(":")
++    assert module.startswith("vllm_gr.") and target.isidentifier()
++    assert entry.single_step_pooling and callable(entry.validate_request)
++    assert entry.attention_backends["cuda"].endswith(".CudaHSTUAttentionBackend")
++
++    direct_architecture = SimpleNamespace(
++        model_config=SimpleNamespace(
++            architecture="HSTUForCausalLM",
++            hf_config=HSTUConfig(),
++        )
++    )
++    assert ranking_model_registration(direct_architecture) is entry
++
++    other_architecture = SimpleNamespace(
++        model_config=SimpleNamespace(
++            hf_config=HSTUConfig(architectures=["OtherForCausalLM"]),
++        )
++    )
++    assert model_registration(other_architecture) is entry
++    assert ranking_model_registration(other_architecture) is None
++    assert not ranking_gr_model(other_architecture)
++
++    other_model = SimpleNamespace(
++        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="other"))
++    )
++    assert model_registration(other_model) is None
++    assert ranking_model_registration(other_model) is None
++    assert ranking_model_registration(None) is None
++
++
++@pytest.mark.usefixtures("hstu_provider")
++def test_raw_ranking_config_classification() -> None:
++    assert ranking_model_requested_from_config(
++        {"model_type": "hstu", "architectures": ["HSTUForCausalLM"]}
++    )
++    assert not ranking_model_requested_from_config(
++        {"model_type": "other", "architectures": ["OtherForCausalLM"]}
++    )
++    assert not ranking_model_requested_from_config({})
++
++
++@pytest.mark.parametrize(
++    "config",
++    [
++        {"model_type": "hstu"},
++        {"model_type": "hstu", "architectures": []},
++        {"model_type": "hstu", "architectures": "HSTUForCausalLM"},
++        {"model_type": "hstu", "architectures": ["OtherForCausalLM"]},
++        {"model_type": "hstu", "architectures": ["HSTUForCausalLM", "OtherForCausalLM"]},
++        {"model_type": "other", "architectures": ["HSTUForCausalLM"]},
++        {"architectures": ["HSTUForCausalLM"]},
++    ],
++)
++@pytest.mark.usefixtures("hstu_provider")
++def test_raw_ranking_config_rejects_ambiguous_model_identity(config) -> None:
++    with pytest.raises(ValueError):
++        ranking_model_requested_from_config(config)
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 05cfa1475012b203ff713ce9724328d791034f51..f69d0c8a28480a7944320bb0af5d859af8c20c7c 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -54,3 +54,31 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
+ @pytest.fixture  # type: ignore
+ def loops(request: pytest.FixtureRequest) -> int:
+     return int(request.config.getoption("--loops"))
++
++
++@pytest.fixture
++def hstu_provider(monkeypatch):
++    """Discover the checkout's provider without requiring an editable install."""
++    import tomllib
++    from importlib.metadata import EntryPoint
++    from pathlib import Path
++    from types import SimpleNamespace
++    from unittest.mock import Mock
++
++    from vllm_gr import ranking_contracts as contracts
++    from vllm_gr import ranking_providers as providers
++
++    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text("utf-8"))
++    group = "vllm_gr.ranking_providers"
++    entry = EntryPoint("hstu", project["project"]["entry-points"][group]["hstu"], group)
++    monkeypatch.setattr(
++        providers,
++        "metadata",
++        SimpleNamespace(entry_points=lambda **kw: [entry] if kw.get("group") == group else []),
++    )
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    # Native registry writes have separate conflict and idempotence coverage.
++    monkeypatch.setattr(contracts, "_install_native_models", Mock())
++    providers.ensure_ranking_provider({"model_type": "hstu", "architectures": ["HSTUForCausalLM"]})
++    return contracts.MODEL_REGISTRY["hstu"]
+diff --git a/tests/engine/test_hstu_config.py b/tests/engine/test_hstu_config.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb6631791b69cca7cfbf3785bfb7c6101385e4d8
+--- /dev/null
++++ b/tests/engine/test_hstu_config.py
+@@ -0,0 +1,270 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""Checkpoint and resolved engine settings required for native HSTU pooling."""
++
++import json
++from pathlib import Path
++from types import SimpleNamespace as NS
++from typing import Any
++
++import pytest
++import torch
++from safetensors.torch import save_file
++
++from vllm_gr.models.adapters.hstu import (
++    HSTUInputAdapter,
++    check_checkpoint,
++    validate_pooling_config,
++)
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.fixture(autouse=True)
++def host_checkpoint_checks(monkeypatch: pytest.MonkeyPatch) -> None:
++    # Checkpoint validation does not require vLLM device detection.
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: None)
++
++
++def _checkpoint(
++    path: Path,
++    *,
++    version: str | None = "training-a",
++    synthetic: tuple[str, ...] = (),
++    metadata: dict[str, str] | None = None,
++    vocab_size: int | None = None,
++) -> HSTUConfig:
++    tables = {"item": 4096, "user": 4, "category": 3}
++    hf = HSTUConfig(
++        max_seq_len=64,
++        num_attention_heads=4,
++        head_dim=128,
++        architectures=["HSTUForCausalLM"],
++        embedding_version=version,
++        synthetic_tables=list(synthetic),
++        task_config={
++            "embedding_configs": [
++                {"table_name": name, "vocab_size": size, "dim": 2, "version": version}
++                for name, size in tables.items()
++            ]
++        },
++    )
++    data = hf.to_dict()
++    if version is None:
++        del data["embedding_version"]
++    if vocab_size is not None:
++        data["vocab_size"] = vocab_size
++    path.mkdir(exist_ok=True)
++    (path / "config.json").write_text(json.dumps(data), encoding="utf-8")
++    if metadata is None and version is not None:
++        metadata = {"embedding_version": version, "synthetic_tables": json.dumps(synthetic)}
++    weights = {
++        f"_embedding_collection._{name}_embedding.weight": torch.ones(size, 2)
++        for name, size in tables.items()
++    }
++    save_file(weights, path / "model.safetensors", metadata=metadata)
++    return hf
++
++
++def _config(path: Path, **checkpoint_options: Any) -> NS:
++    return NS(
++        model_config=NS(
++            model=str(path),
++            hf_config=_checkpoint(path, **checkpoint_options),
++            runner_type="pooling",
++            attn_type="decoder",
++            max_model_len=64,
++            enforce_eager=True,
++        ),
++        load_config=NS(load_format="safetensors"),
++        parallel_config=NS(
++            pipeline_parallel_size=1,
++            prefill_context_parallel_size=1,
++            decode_context_parallel_size=1,
++        ),
++        scheduler_config=NS(
++            enable_chunked_prefill=False,
++            max_num_batched_tokens=64,
++            long_prefill_token_threshold=0,
++        ),
++        kernel_config=NS(enable_jit_warmup=False),
++        cache_config=NS(enable_prefix_caching=False, enable_extensible_kv_cache=False),
++        kv_transfer_config=None,
++        speculative_config=None,
++        additional_config={},
++    )
++
++
++def test_registered_checkpoint_uses_native_pooling(tmp_path: Path, hstu_provider: Any) -> None:
++    assert hstu_provider.architectures == {
++        "HSTUForCausalLM": "vllm_gr.models.model.hstu:HSTUForPooling"
++    }
++    config = _config(tmp_path)
++    config.model_config.hf_config.update(
++        {"contextual_seq_len": 1, "input_item_vocab_size": 4096, "action_weights": [1, 2, 4, 8, 16]}
++    )
++    validate_pooling_config(config)
++    HSTUInputAdapter(tmp_path, {}).validate_model(config.model_config.hf_config)
++    assert not hasattr(config.model_config, "max_logprobs")
++
++
++def test_checkpoint_rejects_glob_metacharacters(tmp_path: Path) -> None:
++    _checkpoint(tmp_path / "model1")
++    config = _config(tmp_path / "model[1]")
++    with pytest.raises(ValueError, match="glob metacharacters"):
++        HSTUInputAdapter(tmp_path / "model[1]", {})
++    with pytest.raises(ValueError, match="glob metacharacters"):
++        validate_pooling_config(config)
++
++
++def test_legacy_item_only_vocab_requires_opt_in(tmp_path: Path) -> None:
++    config = _config(tmp_path, version=None, vocab_size=4096)
++    with pytest.raises(ValueError, match="allow_synthetic_tables"):
++        HSTUInputAdapter(tmp_path, {})
++    with pytest.raises(ValueError, match="allow_synthetic_tables"):
++        validate_pooling_config(config)
++
++    options: dict[str, Any] = {"allow_synthetic_tables": True}
++    adapter = HSTUInputAdapter(tmp_path, options)
++    assert adapter.config.vocab_size == 4096 + 32
++    assert options["additional_config"] == {"hstu_allow_synthetic_tables": True}
++    config.additional_config = options["additional_config"]
++    validate_pooling_config(config)
++
++
++@pytest.mark.parametrize("vocab_size", [4095, 4097, 4096 + 31])
++def test_legacy_opt_in_cannot_repair_truncated_vocab(tmp_path: Path, vocab_size: int) -> None:
++    _checkpoint(tmp_path, version=None, vocab_size=vocab_size)
++    with pytest.raises(ValueError, match="vocab_size"):
++        check_checkpoint(tmp_path, allow_synthetic_tables=True)
++
++
++def test_native_synthetic_tables_require_explicit_authorization(tmp_path: Path) -> None:
++    config = _config(tmp_path, synthetic=("category",))
++    with pytest.raises(ValueError, match="allow_synthetic_tables"):
++        validate_pooling_config(config)
++    config.additional_config = {"hstu_allow_synthetic_tables": True}
++    validate_pooling_config(config)
++
++
++@pytest.mark.parametrize(
++    "metadata,reason",
++    [
++        ({"embedding_version": "training-b", "synthetic_tables": "[]"}, "embedding_version"),
++        ({"embedding_version": "training-a"}, "missing synthetic_tables"),
++        (
++            {"embedding_version": "training-a", "synthetic_tables": '["user"]'},
++            "synthetic_tables differs",
++        ),
++    ],
++)
++def test_native_opt_in_cannot_waive_metadata_conflicts(
++    tmp_path: Path, metadata: dict[str, str], reason: str
++) -> None:
++    config = _config(tmp_path, metadata=metadata)
++    config.additional_config = {"hstu_allow_synthetic_tables": True}
++    with pytest.raises(ValueError, match=reason):
++        validate_pooling_config(config)
++
++
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        {"action_weights": [1, 2]},
++        {"action_weights": [1.0, 2.0, 4.0, 8.0, 16.0]},
++        {"input_item_vocab_size": 4096.0},
++        {"num_attention_heads": 4.0},
++        {"head_dim": 128.0},
++        {"num_attention_heads": 8, "head_dim": 64},
++        {"layernorm_epsilon": 1e-5},
++        {"contextual_seq_len": 0},
++        {"contextual_seq_len": 2},
++        {"contextual_seq_len": True},
++        {"contextual_seq_len": 1.0},
++    ],
++    ids=[
++        "actions",
++        "float-actions",
++        "float-item-vocab",
++        "float-head-count",
++        "float-head-dim",
++        "same-projection-width",
++        "layernorm",
++        "no-context",
++        "two-contexts",
++        "bool-context",
++        "float-context",
++    ],
++)
++def test_native_resolved_config_must_match_checkpoint(
++    tmp_path: Path, overrides: dict[str, Any]
++) -> None:
++    config = _config(tmp_path)
++    validate_pooling_config(config)
++    config.model_config.hf_config.update(overrides)
++    with pytest.raises(ValueError, match="does not match"):
++        validate_pooling_config(config)
++    with pytest.raises(ValueError, match="does not match"):
++        HSTUInputAdapter(tmp_path, {}).validate_model(config.model_config.hf_config)
++
++
++@pytest.mark.parametrize(
++    "owner,key,value,reason",
++    [
++        ("load_config", "load_format", "dummy", "load_format='safetensors'"),
++        ("model_config", "runner_type", "generate", "pooling"),
++        ("model_config", "attn_type", "encoder_only", "decoder attention"),
++        ("model_config", "enforce_eager", False, "eager execution"),
++        ("kernel_config", "enable_jit_warmup", True, "JIT warmup"),
++        ("cache_config", "enable_extensible_kv_cache", True, "extensible_kv_cache"),
++        ("cache_config", "enable_prefix_caching", True, "prefix caching"),
++        ("scheduler_config", "enable_chunked_prefill", True, "chunked prefill"),
++        ("scheduler_config", "long_prefill_token_threshold", 4, "partial long"),
++        ("scheduler_config", "max_num_batched_tokens", 63, "max_num_batched_tokens"),
++        ("parallel_config", "pipeline_parallel_size", 2, "pipeline parallelism"),
++        ("parallel_config", "decode_context_parallel_size", 2, "complete prompts"),
++        ("parallel_config", "prefill_context_parallel_size", 2, "complete prompts"),
++    ],
++)
++def test_incompatible_engine_settings(
++    tmp_path: Path, owner: str, key: str, value: object, reason: str
++) -> None:
++    config = _config(tmp_path)
++    setattr(getattr(config, owner), key, value)
++    with pytest.raises(ValueError, match=reason):
++        validate_pooling_config(config)
++
++
++def test_resolved_model_length_cannot_exceed_position_buffer(tmp_path: Path) -> None:
++    config = _config(tmp_path)
++    config.model_config.hf_config.max_position_embeddings = 63
++    with pytest.raises(ValueError, match="max_position_embeddings"):
++        validate_pooling_config(config)
++
++
++def test_native_model_rejects_random_scoring(tmp_path: Path) -> None:
++    config = _config(tmp_path)
++    config.additional_config = {"hstu_allow_synthetic_tables": True}
++    config.model_config.hf_config.use_random_model = True
++    with pytest.raises(ValueError, match="use_random_model"):
++        validate_pooling_config(config)
++
++
++def test_speculation_cannot_inject_tokens(tmp_path: Path) -> None:
++    config = _config(tmp_path)
++    config.speculative_config = NS()
++    with pytest.raises(ValueError, match="speculative"):
++        validate_pooling_config(config)
++
++
++def test_beam_profile_cannot_enter_pooling(tmp_path: Path) -> None:
++    from vllm_gr.config import load_gr_config
++
++    config = _config(tmp_path)
++    config._vllm_gr_parsed_config = load_gr_config()
++    assert config._vllm_gr_parsed_config.beam_max_width is not None
++    with pytest.raises(ValueError, match="Beam"):
++        validate_pooling_config(config)
+diff --git a/tests/entrypoints/test_hstu_ranking_api.py b/tests/entrypoints/test_hstu_ranking_api.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9da068107fae22084d8ba71cfaf0659bc6a0141
+--- /dev/null
++++ b/tests/entrypoints/test_hstu_ranking_api.py
+@@ -0,0 +1,805 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""Exercise the GR frontend and request boundaries without launching GPU workers."""
++
++import asyncio
++import hashlib
++import json
++import sys
++from collections.abc import Iterator
++from concurrent.futures import ThreadPoolExecutor
++from dataclasses import replace
++from pathlib import Path
++from threading import Event, Lock
++from types import ModuleType, SimpleNamespace
++from typing import Any
++from unittest.mock import Mock
++
++import pytest
++import torch
++from safetensors.torch import save_file
++
++from vllm_gr.engine.ranking import validate_ranking_submission
++from vllm_gr.entrypoints.ranking import (
++    GRModelRouter,
++    Ranker,
++    RankingBudget,
++    RankingBudgetError,
++    RankingRequest,
++)
++from vllm_gr.models.adapters.hstu import (
++    CheckpointIdentity,
++    HSTUFeatures,
++    validate_pooling_config,
++)
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l2, pytest.mark.usefixtures("hstu_provider")]
++
++
++def _module(monkeypatch: pytest.MonkeyPatch, path: str, **attrs: object) -> None:
++    module = ModuleType(path)
++    vars(module).update(attrs)
++    monkeypatch.setitem(sys.modules, path, module)
++
++
++def _response(tokens: list[int], *scores: float, key: str = "0") -> SimpleNamespace:
++    return SimpleNamespace(
++        request_id=key,
++        finished=True,
++        error=None,
++        prompt_token_ids=tokens,
++        outputs=SimpleNamespace(data=torch.tensor(scores).reshape(-1, 1)),
++    )
++
++
++def _checkpoint(
++    path: Path,
++    *,
++    version: str | None = "revision-1",
++    synthetic: tuple[str, ...] = (),
++    metadata: dict[str, str] | None = None,
++) -> HSTUConfig:
++    tables = {"item": 4096, "user": 1024, "category": 128}
++    cfg = HSTUConfig(
++        architectures=["HSTUForCausalLM"],
++        input_item_vocab_size=5000,
++        max_seq_len=8,
++        embedding_version=version,
++        synthetic_tables=list(synthetic),
++        task_config={
++            "embedding_configs": [
++                {"table_name": name, "vocab_size": size, "dim": 2, "version": version}
++                for name, size in tables.items()
++            ]
++        },
++    )
++    (path / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
++    if metadata is None and version is not None:
++        metadata = {"embedding_version": version, "synthetic_tables": json.dumps(synthetic)}
++    save_file(
++        {
++            f"_embedding_collection._{name}_embedding.weight": torch.zeros(size, 2)
++            for name, size in tables.items()
++        },
++        path / "model.safetensors",
++        metadata=metadata,
++    )
++    return cfg
++
++
++@pytest.fixture
++def native(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
++    api = Mock()
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: None)
++    api.llm.return_value.model_config = SimpleNamespace(
++        model=str(tmp_path), hf_config=_checkpoint(tmp_path), max_model_len=8
++    )
++    _module(monkeypatch, "vllm_gr.plugin", initialize_runtime=api.initialize)
++    _module(monkeypatch, "vllm.entrypoints.llm", LLM=api.llm)
++    _module(monkeypatch, "vllm.pooling_params", PoolingParams=SimpleNamespace)
++    _module(monkeypatch, "vllm_gr.entrypoints.common.lifecycle", shutdown_sync_engine=api.shutdown)
++    return api
++
++
++def test_encode_submits_mixed_rows_once_and_restores_each_candidate(
++    native: Mock, tmp_path: Path
++) -> None:
++    # A and B have equal folded length but distinct (history, candidate) shapes.
++    # A and C have identical prompts. Only their UID metadata differs.
++    tokens = [11, 5003, 42, 17, 42]
++    other = [4, 5001, 2, 5000, 8, 6]
++    encode = native.llm.return_value.encode
++    encode.return_value = [
++        _response(tokens, 0.5, 0.75, 0.5),
++        _response(other, 0.125, 0.25, key="1"),
++        _response(tokens, 0.25, 0.5, 0.25, key="2"),
++    ]
++    candidates = [42, 17, 42]
++    history = [(11, 3)]
++    rows = [
++        RankingRequest("a", HSTUFeatures(7, history), candidates),
++        RankingRequest("b", HSTUFeatures(2, [(4, 1), (2, 0)]), [8, 6]),
++        RankingRequest("c", HSTUFeatures(5, history), candidates),
++    ]
++    candidates.clear()
++    history.clear()
++    with GRModelRouter(tmp_path, model_type="hstu", mode_type="ranking", max_num_seqs=3) as router:
++        assert router.mode_type == "ranking"
++        with pytest.raises(ValueError, match="mode_type"):
++            router.dispatch(rows, mode_type="generation")
++        assert router.model_type == "hstu" and router.is_ranking
++        with pytest.raises(ValueError, match="model_type"):
++            router.dispatch(rows, model_type="other")
++        with pytest.raises(ValueError, match="task"):
++            router.dispatch(rows, task="generate")
++        assert router.dispatch([]) == []
++        encode.assert_not_called()
++        results = router.dispatch(rows, mode_type="ranking", task="ranking", use_tqdm=True)
++    native.initialize.assert_called_once_with()
++    native.llm.assert_called_once_with(
++        model=str(tmp_path),
++        runner="pooling",
++        load_format="safetensors",
++        convert="none",
++        skip_tokenizer_init=True,
++        enforce_eager=True,
++        enable_prefix_caching=False,
++        enable_chunked_prefill=False,
++        enable_extensible_kv_cache=False,
++        max_num_seqs=3,
++        block_size=32,
++    )
++    encode.assert_called_once()
++    assert encode.call_args.args == (
++        [{"prompt_token_ids": row} for row in (tokens, other, tokens)],
++    )
++    assert encode.call_args.kwargs["pooling_task"] == "token_classify"
++    assert encode.call_args.kwargs["use_tqdm"] is True
++    params = encode.call_args.kwargs["pooling_params"]
++    assert all(param.use_activation is False for param in params)
++    assert [param.extra_kwargs for param in params] == [
++        {"uid": 7, "candidate_count": 3},
++        {"uid": 2, "candidate_count": 2},
++        {"uid": 5, "candidate_count": 3},
++    ]
++    assert [(row.request_id, row.candidate_ids, row.scores) for row in results] == [
++        ("a", (42, 17, 42), (0.5, 0.75, 0.5)),
++        ("b", (8, 6), (0.125, 0.25)),
++        ("c", (42, 17, 42), (0.25, 0.5, 0.25)),
++    ]
++    router.shutdown()
++    native.shutdown.assert_called_once_with(native.llm.return_value.llm_engine)
++    with pytest.raises(RuntimeError, match="closed"):
++        router.dispatch(rows)
++
++
++@pytest.mark.parametrize(
++    ("option", "value"),
++    [
++        ("runner", "generate"),
++        ("load_format", "dummy"),
++        ("convert", "embed"),
++        ("hf_overrides", {"use_random_model": True}),
++        ("hf_config_path", "other"),
++        ("model_class_overrides", {"HSTUForCausalLM": "Other"}),
++        ("model_loader_extra_config", {"pattern": "*.pt"}),
++        ("enforce_eager", False),
++        ("enable_chunked_prefill", True),
++        ("enable_prefix_caching", True),
++        ("enable_extensible_kv_cache", True),
++        ("skip_tokenizer_init", False),
++    ],
++)
++def test_reject_incompatible_engine_settings(
++    native: Mock, tmp_path: Path, option: str, value: object
++) -> None:
++    with pytest.raises(ValueError, match=option):
++        Ranker(tmp_path, **{option: value})
++    native.llm.assert_not_called()
++
++
++def test_invalid_last_request_prevents_any_execution(native: Mock, tmp_path: Path) -> None:
++    valid = RankingRequest("a", HSTUFeatures(1, []), [3])
++    with Ranker(tmp_path) as ranker:
++        for invalid in (
++            valid,
++            RankingRequest("b", object(), [6]),
++            RankingRequest("b", HSTUFeatures(-1, []), [6]),
++            RankingRequest("b", HSTUFeatures(1, []), []),
++            RankingRequest("b", HSTUFeatures(1, []), [4096]),
++            RankingRequest("b", HSTUFeatures(1, [(1, 32)]), [6]),
++            RankingRequest("b", HSTUFeatures(1, [(1, 0)] * 4), [6]),
++        ):
++            with pytest.raises(ValueError):
++                ranker.rank([valid, invalid])
++        with pytest.raises(ValueError, match="action"):
++            HSTUFeatures(1, [(2, True)])
++        encode = native.llm.return_value.encode
++        encode.assert_not_called()
++        encode.return_value = [_response([3], 0.75)]
++        assert ranker.rank([valid])[0].scores == (0.75,)
++        native.llm.assert_called_once()
++        encode.assert_called_once()
++
++
++@pytest.mark.parametrize("bad_score", [float("nan"), float("inf"), -float("inf"), None])
++def test_invalid_second_score_does_not_poison_next_call(
++    native: Mock, tmp_path: Path, bad_score: float | None
++) -> None:
++    rows = [
++        RankingRequest("a", HSTUFeatures(1, []), [3]),
++        RankingRequest("b", HSTUFeatures(2, []), [4]),
++    ]
++    bad = _response([4], 0.5, key="1")
++    if bad_score is None:
++        bad.outputs.data = None
++    else:
++        bad.outputs.data.fill_(bad_score)
++    native.llm.return_value.encode.side_effect = [
++        [_response([3], 0.125), bad],
++        [_response([4], 0.25, key="2"), _response([3], 0.75, key="3")],
++    ]
++    with Ranker(tmp_path) as ranker:
++        if bad_score is None:
++            with pytest.raises(RuntimeError, match="host tensor"):
++                ranker.rank(rows)
++        else:
++            good, failed = ranker.rank(rows)
++            assert good.scores == (0.125,) and good.error is None
++            assert failed.request_id == "b" and failed.candidate_ids == (4,)
++            assert failed.scores == () and failed.error == "non_finite_scores"
++        outputs = ranker.rank(rows[::-1])
++        assert [(r.request_id, r.candidate_ids, r.scores) for r in outputs] == [
++            ("b", (4,), (0.25,)),
++            ("a", (3,), (0.75,)),
++        ]
++
++
++@pytest.mark.parametrize("explicit_error", [True, False])
++def test_rejected_score_column_preserves_other_rows(
++    native: Mock, tmp_path: Path, explicit_error: bool
++) -> None:
++    rows = [
++        RankingRequest("b", HSTUFeatures(2, []), [4, 4]),
++        RankingRequest("a", HSTUFeatures(1, []), [3]),
++    ]
++    failed = _response([4, 4], 0.0)
++    failed.outputs.data = torch.empty((0, 1))
++    if explicit_error:
++        failed.error = SimpleNamespace(code="non_finite_scores")
++    native.llm.return_value.encode.return_value = [failed, _response([3], 0.25, key="1")]
++    with Ranker(tmp_path) as ranker:
++        first, second = ranker.rank(rows)
++    assert first.request_id == "b" and first.candidate_ids == (4, 4)
++    assert first.error == "non_finite_scores" and first.scores == ()
++    assert second.request_id == "a" and second.scores == (0.25,) and second.error is None
++
++
++def test_all_non_finite_rows_keep_request_identity(native: Mock, tmp_path: Path) -> None:
++    rows = [RankingRequest("only", HSTUFeatures(1, []), [3])]
++    native.llm.return_value.encode.return_value = [_response([3], float("nan"))]
++    with Ranker(tmp_path) as ranker:
++        (result,) = ranker.rank(rows)
++    assert result.request_id == "only" and result.candidate_ids == (3,)
++    assert result.scores == () and result.error == "non_finite_scores"
++
++
++def test_invalid_native_replies_do_not_escape_as_scores(native: Mock, tmp_path: Path) -> None:
++    row = RankingRequest("a", HSTUFeatures(1, []), [3])
++    failed = _response([3], 0.5)
++    failed.error = "request failed"
++    low_precision = _response([3], 0.5)
++    low_precision.outputs.data = low_precision.outputs.data.bfloat16()
++    device_result = _response([3], 0.5)
++    device_result.outputs.data = torch.empty(1, 1, device="meta")
++    with Ranker(tmp_path) as ranker:
++        for outputs in (
++            [low_precision],
++            [device_result],
++            [],
++            [failed],
++            [_response([4], 0.5)],
++            [_response([3], 0.5, 0.5)],
++        ):
++            native.llm.return_value.encode.return_value = outputs
++            with pytest.raises(RuntimeError):
++                ranker.rank([row])
++
++
++def test_shutdown_waits_for_active_native_call(
++    native: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    entered, release, contended = Event(), Event(), Event()
++    lock = Lock()
++
++    class ObservedLock:
++        def __enter__(self) -> None:
++            if not lock.acquire(blocking=False):
++                contended.set()
++                assert lock.acquire(timeout=10)
++
++        def __exit__(self, *exc: object) -> None:
++            lock.release()
++
++    def first_encode(*args: object, **kwargs: object) -> list[SimpleNamespace]:
++        entered.set()
++        assert release.wait(timeout=10)
++        return [_response([3], 0.5)]
++
++    row = RankingRequest("a", HSTUFeatures(1, []), [3])
++    encode = native.llm.return_value.encode
++    encode.side_effect = first_encode
++    with Ranker(tmp_path) as ranker, ThreadPoolExecutor(max_workers=2) as workers:
++        monkeypatch.setattr(ranker, "_lock", ObservedLock())
++        future = workers.submit(ranker.rank, [row])
++        try:
++            assert entered.wait(timeout=10)
++            done = workers.submit(ranker.shutdown)
++            assert contended.wait(timeout=5)
++            assert not done.done()
++            native.shutdown.assert_not_called()
++        finally:
++            release.set()
++        assert future.result(timeout=10)[0].scores == (0.5,)
++        done.result(timeout=10)
++        with pytest.raises(RuntimeError, match="closed"):
++            ranker.rank([])
++    native.shutdown.assert_called_once()
++
++
++@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, asyncio.CancelledError])
++def test_interrupted_admission_retires_native_client(
++    native: Mock, tmp_path: Path, interrupt: type[BaseException]
++) -> None:
++    llm = native.llm.return_value
++    pending: list[list[int]] = []
++
++    def encode(prompts: list[dict[str, list[int]]], **kwargs: object) -> None:
++        pending.extend(p["prompt_token_ids"] for p in prompts)
++        raise interrupt()
++
++    llm.encode.side_effect = encode
++    with Ranker(tmp_path) as ranker:
++        with pytest.raises(interrupt):
++            ranker.rank([RankingRequest("first", HSTUFeatures(1, []), [3])])
++        assert pending == [[3]]
++        native.shutdown.assert_called_once_with(llm.llm_engine)
++        with pytest.raises(RuntimeError, match="closed"):
++            ranker.rank([RankingRequest("next", HSTUFeatures(2, []), [4, 5])])
++        llm.encode.assert_called_once()
++        ranker.shutdown()
++    native.shutdown.assert_called_once()
++
++
++def test_one_token_budget_preserves_one_empty_history_row(native: Mock, tmp_path: Path) -> None:
++    native.llm.return_value.model_config.max_model_len = 1
++    native.llm.return_value.encode.return_value = [_response([0], 0.25)]
++    with Ranker(tmp_path, max_num_batched_tokens=1) as ranker:
++        output = ranker.rank([RankingRequest("single", HSTUFeatures(0, []), [0])])
++    assert native.llm.call_args.kwargs["max_num_seqs"] == 1
++    assert output[0].scores == (0.25,)
++
++
++def test_route_cannot_downgrade_or_override_model(
++    native: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    llm = Mock()
++    _module(monkeypatch, "vllm_gr.entrypoints.llm", GRLLM=llm)
++    with pytest.raises(ValueError, match="model_type"):
++        GRModelRouter(tmp_path, model_type="other")
++    with pytest.raises(ValueError, match="mode_type"):
++        GRModelRouter(tmp_path, mode_type="generation")
++    for family, architecture in (("hstu", "Other"), ("other", "HSTUForCausalLM")):
++        (tmp_path / "config.json").write_text(
++            json.dumps({"model_type": family, "architectures": [architecture]}),
++            encoding="utf-8",
++        )
++        with pytest.raises(ValueError):
++            GRModelRouter(tmp_path)
++    llm.assert_not_called()
++    native.llm.assert_not_called()
++    (tmp_path / "config.json").write_text('{"model_type":"other"}', encoding="utf-8")
++    with pytest.raises(ValueError, match="mode_type"):
++        GRModelRouter(tmp_path, mode_type="ranking")
++    with pytest.raises(ValueError, match="ranking checkpoint"):
++        Ranker(tmp_path)
++    llm.assert_not_called()
++    with GRModelRouter(tmp_path, mode_type="generation") as router:
++        assert not router.is_ranking and router.mode_type == "generation"
++        with pytest.raises(ValueError, match="mode_type"):
++            router.dispatch("item", mode_type="ranking")
++        router.dispatch("hello")
++        router.dispatch("item", task="embed")
++        with pytest.raises(ValueError, match="task"):
++            router.dispatch("item", task="ranking")
++    llm.return_value.generate.assert_called_once_with("hello")
++    llm.return_value.embed.assert_called_once_with("item")
++    llm.return_value.shutdown.assert_called_once()
++
++
++def test_decimal_boundary_keeps_scores_with_uid(native: Mock, tmp_path: Path) -> None:
++    rows = [RankingRequest(str(i), HSTUFeatures(i, []), [3]) for i in (1, 2)]
++    encode = native.llm.return_value.encode
++    encode.return_value = [_response([3], 0.5, key="9"), _response([3], 0.25, key="10")]
++    with Ranker(tmp_path) as ranker:
++        assert [(r.request_id, r.scores) for r in ranker.rank(rows)] == [
++            ("1", (0.5,)),
++            ("2", (0.25,)),
++        ]
++    assert [p.extra_kwargs["uid"] for p in encode.call_args.kwargs["pooling_params"]] == [1, 2]
++
++
++@pytest.mark.parametrize("keys", [("10", "9"), ("9", "8"), ("5", "5"), ("bad", "1")])
++def test_same_prompt_different_uid_requires_numeric_native_order(
++    native: Mock, tmp_path: Path, keys: tuple[str, str]
++) -> None:
++    rows = [RankingRequest(str(i), HSTUFeatures(i, []), [3]) for i in (1, 2)]
++    native.llm.return_value.encode.return_value = [
++        _response([3], 0.5, key=keys[0]),
++        _response([3], 0.25, key=keys[1]),
++    ]
++    with Ranker(tmp_path) as ranker, pytest.raises(RuntimeError, match="response order"):
++        ranker.rank(rows)
++
++
++def _budget_rows() -> list[RankingRequest]:
++    return [
++        RankingRequest("a", HSTUFeatures(1, [(1, 1), (3, 1)]), [4]),
++        RankingRequest("b", HSTUFeatures(2, []), [1, 2]),
++    ]
++
++
++# The fixture has 2-wide tables, five 8-wide action embeddings, a 256-wide
++# preprocessor and 4096-wide hidden and attention projections. Count bytes for
++# 2 user vectors, 8 padded positions, 3 candidates and 7 output scores.
++_ENCODER_ELEMENTS = 4 + 2 * 40 + 4 * 256 + 6 * 4096
++_BACKBONE_ELEMENTS = (4 + 14) * 4096
++_HEAD_ELEMENTS = 8 + 4 * 4096 + 4 * 512
++_WORKSPACE = (
++    2 * (4 + 8 * (_ENCODER_ELEMENTS + _BACKBONE_ELEMENTS) + 3 * _HEAD_ELEMENTS)
++    + 8 * (16 * 8 + 5 * 9)
++    + 7 * 4
++)
++
++
++@pytest.mark.parametrize(
++    "field,required",
++    [
++        ("max_batch_size", 2),
++        ("max_total_candidates", 3),
++        ("max_total_tokens", 7),
++        ("max_request_tokens", 5),
++        ("max_padded_tokens", 8),
++        ("max_feature_bytes", 80),
++        ("max_workspace_bytes", _WORKSPACE),
++    ],
++)
++def test_call_budget_applies_before_mixed_submission(
++    native: Mock,
++    tmp_path: Path,
++    field: str,
++    required: int,
++) -> None:
++    budget = RankingBudget(**{field: required - 1})
++    native.llm.return_value.encode.side_effect = AssertionError("submitted over-budget call")
++    with Ranker(tmp_path, budget=budget) as ranker:
++        with pytest.raises(
++            RankingBudgetError,
++            match=f"{field}={required - 1} exceeded by call requiring {required}$",
++        ):
++            ranker.rank(_budget_rows())
++    native.llm.return_value.encode.assert_not_called()
++
++
++def test_call_budget_is_inclusive_and_independent_of_step_limits(
++    native: Mock, tmp_path: Path
++) -> None:
++    # 7 raw tokens, 8 padded positions (6 items and 2 contexts), 3 candidates.
++    # FP16/BF16 lookup vectors include the second lookup for candidate scoring.
++    budget = RankingBudget(
++        max_batch_size=2,
++        max_total_candidates=3,
++        max_total_tokens=7,
++        max_request_tokens=5,
++        max_padded_tokens=8,
++        max_feature_bytes=80,
++        max_workspace_bytes=_WORKSPACE,
++    )
++    native.llm.return_value.encode.return_value = [
++        _response([1, 5001, 3, 5001, 4], 0.5),
++        _response([1, 2], 0.25, 0.5, key="1"),
++    ]
++    with Ranker(tmp_path, budget=budget, max_num_seqs=1) as ranker:
++        assert [out.scores for out in ranker.rank(_budget_rows())] == [(0.5,), (0.25, 0.5)]
++    assert "budget" not in native.llm.call_args.kwargs
++
++
++def test_empty_histories_charge_context_only_to_padded_budget(native: Mock, tmp_path: Path) -> None:
++    rows = [RankingRequest(str(i), HSTUFeatures(i, []), [i]) for i in (1, 2)]
++    budget = RankingBudget(max_total_tokens=2, max_padded_tokens=4)
++    encode = native.llm.return_value.encode
++    encode.return_value = [_response([1], 0.25), _response([2], 0.5, key="1")]
++    with Ranker(tmp_path, budget=replace(budget, max_padded_tokens=3)) as ranker:
++        with pytest.raises(
++            RankingBudgetError, match="max_padded_tokens=3 exceeded by call requiring 4"
++        ):
++            ranker.rank(rows)
++    encode.assert_not_called()
++    with Ranker(tmp_path, budget=budget) as ranker:
++        assert [r.scores for r in ranker.rank(rows)] == [(0.25,), (0.5,)]
++
++
++@pytest.mark.parametrize("limit", [-1, True])
++def test_bad_budget_values(limit: int) -> None:
++    with pytest.raises(RankingBudgetError, match="max_total_tokens"):
++        RankingBudget(max_total_tokens=limit)
++
++
++@pytest.mark.parametrize("version,synthetic", [(None, ()), ("v3", ("user",))])
++def test_development_tables_require_explicit_opt_in(
++    native: Mock, tmp_path: Path, version: str | None, synthetic: tuple[str, ...]
++) -> None:
++    native.llm.return_value.model_config.hf_config = _checkpoint(
++        tmp_path, version=version, synthetic=synthetic
++    )
++    with pytest.raises(ValueError, match="allow_synthetic_tables"):
++        Ranker(tmp_path)
++    native.initialize.assert_not_called()
++    with Ranker(tmp_path, allow_synthetic_tables=True) as ranker:
++        assert ranker.rank([]) == []
++    assert "allow_synthetic_tables" not in native.llm.call_args.kwargs
++    assert native.llm.call_args.kwargs["additional_config"] == {"hstu_allow_synthetic_tables": True}
++
++
++def test_redirect_to_another_checkpoint_closes_engine(native: Mock, tmp_path: Path) -> None:
++    other = tmp_path / "redirect"
++    other.mkdir()
++    _checkpoint(other, metadata={"embedding_version": "other", "synthetic_tables": "[]"})
++    llm = native.llm.return_value
++    llm.model_config.model = str(other)
++    with pytest.raises(ValueError, match="checkpoint redirection"):
++        Ranker(tmp_path)
++    llm.encode.assert_not_called()
++    native.shutdown.assert_called_once_with(llm.llm_engine)
++
++
++def test_ranker_binds_resolved_checkpoint_before_native_client(
++    native: Mock, tmp_path: Path
++) -> None:
++    target = tmp_path / "target"
++    target.mkdir()
++    config = _checkpoint(target)
++    alias = tmp_path / "current"
++    try:
++        alias.symlink_to(target, target_is_directory=True)
++    except OSError as exc:
++        pytest.skip(f"cannot create directory symlink: {exc}")
++    native.llm.return_value.model_config = SimpleNamespace(
++        model=str(target), hf_config=config, max_model_len=8
++    )
++    with Ranker(alias) as ranker:
++        assert ranker.rank([]) == []
++    assert native.llm.call_args.kwargs["model"] == str(target.resolve())
++
++
++@pytest.mark.parametrize("filename", ["config.json", "model.safetensors"])
++def test_checkpoint_replaced_during_native_startup(
++    native: Mock, tmp_path: Path, filename: str, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    other = tmp_path / "replacement"
++    other.mkdir()
++    _checkpoint(other, synthetic=("user",))
++    path = tmp_path / filename
++    capture = CheckpointIdentity.capture
++    identity = capture(tmp_path, hash_files=True)
++    assert identity.digests == tuple(
++        hashlib.sha256((tmp_path / name).read_bytes()).digest()
++        for name in ("config.json", "model.safetensors")
++    )
++    identity.verify()
++
++    # Simulate stable filesystem metadata so that only the frontend digest
++    # can catch the change. Workers independently check stamps without hashes.
++    def stable_stamps(model: Path, *, hash_files: bool) -> CheckpointIdentity:
++        return replace(capture(model, hash_files=hash_files), stamps=identity.stamps)
++
++    monkeypatch.setattr(CheckpointIdentity, "capture", staticmethod(stable_stamps))
++
++    def load(**kwargs: object) -> Any:
++        (other / filename).replace(path)
++        return native.llm.return_value
++
++    native.llm.side_effect = load
++    with pytest.raises(ValueError, match="checkpoint changed during startup"):
++        Ranker(tmp_path)
++    native.shutdown.assert_called_once_with(native.llm.return_value.llm_engine)
++    native.llm.return_value.encode.assert_not_called()
++
++
++def _worker_config(path: Path, config: HSTUConfig) -> Any:
++    return SimpleNamespace(
++        model_config=SimpleNamespace(
++            model=str(path),
++            hf_config=config,
++            runner_type="pooling",
++            attn_type="decoder",
++            enforce_eager=True,
++            max_model_len=8,
++        ),
++        scheduler_config=SimpleNamespace(
++            enable_chunked_prefill=False,
++            long_prefill_token_threshold=0,
++            max_num_batched_tokens=8,
++            scheduler_cls=None,
++            async_scheduling=False,
++        ),
++        cache_config=SimpleNamespace(enable_extensible_kv_cache=False, enable_prefix_caching=False),
++        kernel_config=SimpleNamespace(enable_jit_warmup=False),
++        parallel_config=SimpleNamespace(
++            pipeline_parallel_size=1,
++            decode_context_parallel_size=1,
++            prefill_context_parallel_size=1,
++        ),
++        load_config=SimpleNamespace(load_format="safetensors"),
++        additional_config={},
++        speculative_config=None,
++        kv_transfer_config=None,
++    )
++
++
++@pytest.mark.parametrize(
++    "scheduler_cls,asynchronous", [(None, False), (None, True), ("other.Scheduler", False)]
++)
++def test_worker_preserves_native_scheduler_options(
++    tmp_path: Path, scheduler_cls: str | None, asynchronous: bool
++) -> None:
++    config = _worker_config(tmp_path, _checkpoint(tmp_path))
++    config.scheduler_config.scheduler_cls = scheduler_cls
++    config.scheduler_config.async_scheduling = asynchronous
++    validate_pooling_config(config)
++    assert config.scheduler_config.scheduler_cls == scheduler_cls
++    assert config.scheduler_config.async_scheduling is asynchronous
++
++
++def test_kv_transfer_rejected_for_complete_prompts(tmp_path: Path) -> None:
++    config = _worker_config(tmp_path, _checkpoint(tmp_path))
++    config.kv_transfer_config = SimpleNamespace()
++    with pytest.raises(ValueError, match="KV transfer"):
++        validate_pooling_config(config)
++
++
++@pytest.mark.parametrize("async_frontend", [False, True])
++def test_native_validation_precedes_registration(tmp_path: Path, async_frontend: bool) -> None:
++    config = _worker_config(tmp_path, _checkpoint(tmp_path))
++    params = SimpleNamespace(task="token_classify", extra_kwargs={"uid": 1, "candidate_count": 1})
++
++    def submit() -> None:
++        if async_frontend:
++            request = SimpleNamespace(prompt_token_ids=[3], pooling_params=params)
++            validate_ranking_submission(config, request)
++        else:
++            validate_ranking_submission(config, {"prompt_token_ids": [3]}, params)
++
++    submit()
++    params.extra_kwargs["uid"] = -1
++    with pytest.raises(ValueError, match="uid"):
++        submit()
++
++
++def test_native_checkpoint_rechecked_without_frontend(tmp_path: Path) -> None:
++    config = _worker_config(tmp_path, _checkpoint(tmp_path))
++    identity = validate_pooling_config(config)
++    assert identity == CheckpointIdentity.capture(tmp_path, hash_files=False)
++    identity.verify()
++    _checkpoint(tmp_path, metadata={"embedding_version": "other", "synthetic_tables": "[]"})
++    with pytest.raises(ValueError, match="embedding_version"):
++        validate_pooling_config(config)
++    config.model_config.hf_config = _checkpoint(tmp_path, synthetic=("user",))
++    with pytest.raises(ValueError, match="allow_synthetic_tables"):
++        validate_pooling_config(config)
++    config.additional_config["hstu_allow_synthetic_tables"] = True
++    validate_pooling_config(config).verify()
++
++
++def test_worker_checks_identity_after_consuming_weights(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    pytest.importorskip("vllm")
++    from safetensors.torch import load_file
++
++    from vllm_gr.models.model import hstu
++
++    config = _worker_config(tmp_path, _checkpoint(tmp_path))
++    other = tmp_path / "other"
++    other.mkdir()
++    _checkpoint(other, synthetic=("user",))
++
++    # Construct only the three CPU tables. Exercise the production weight
++    # iterator, shape checks and post-load identity check.
++    def init(self: Any, **kwargs: object) -> None:
++        torch.nn.Module.__init__(self)
++        self.config = config.model_config.hf_config
++        self._embedding_collection = hstu.HSTUEmbedding(self.config)
++
++    path = tmp_path / "model.safetensors"
++
++    def swapped_weights() -> Iterator[tuple[str, torch.Tensor]]:
++        (other / path.name).replace(path)
++        yield from load_file(path).items()
++
++    monkeypatch.setattr(hstu.HSTUForCausalLM, "__init__", init)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    model = hstu.HSTUForPooling(vllm_config=config)
++    weights = load_file(path)
++    assert model.load_weights(weights.items()) == set(weights)
++    del weights
++    with pytest.raises(ValueError, match="checkpoint changed during startup"):
++        model.load_weights(swapped_weights())
++
++
++@pytest.mark.parametrize(
++    "metadata,reason",
++    [
++        ({"embedding_version": "wrong", "synthetic_tables": "[]"}, "embedding_version"),
++        ({"embedding_version": "revision-1"}, "missing synthetic_tables"),
++        ({"embedding_version": "revision-1", "synthetic_tables": '["item"]'}, "synthetic_tables"),
++    ],
++)
++def test_table_metadata_mismatch_cannot_be_overridden(
++    native: Mock, tmp_path: Path, metadata: dict[str, str], reason: str
++) -> None:
++    _checkpoint(tmp_path, metadata=metadata)
++    with pytest.raises(ValueError, match=reason):
++        Ranker(tmp_path, allow_synthetic_tables=True)
++    native.initialize.assert_not_called()
++
++
++@pytest.mark.parametrize("bad_shape", [True, False])
++def test_required_tables_must_exist_and_match_before_engine_start(
++    native: Mock, tmp_path: Path, bad_shape: bool
++) -> None:
++    save_file(
++        {"_embedding_collection._item_embedding.weight": torch.zeros(1, 2)} if bad_shape else {},
++        tmp_path / "model.safetensors",
++        metadata={"embedding_version": "revision-1", "synthetic_tables": "[]"},
++    )
++    with pytest.raises(ValueError, match="shape" if bad_shape else "missing HSTU item"):
++        Ranker(tmp_path, allow_synthetic_tables=True)
++    native.llm.assert_not_called()
++
++
++@pytest.mark.parametrize("filename", ["model.safetensors.index.json", "other.safetensors"])
++def test_reject_ambiguous_weight_files(native: Mock, tmp_path: Path, filename: str) -> None:
++    (tmp_path / filename).touch()
++    with pytest.raises(ValueError, match="single model.safetensors"):
++        Ranker(tmp_path)
++    native.initialize.assert_not_called()
++
++
++def test_reject_random_weights_and_changed_runtime_config(native: Mock, tmp_path: Path) -> None:
++    cfg = native.llm.return_value.model_config.hf_config
++    cfg.use_random_model = True
++    with pytest.raises(ValueError, match="does not match"):
++        Ranker(tmp_path)
++    native.shutdown.assert_called_once()
++    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
++    with pytest.raises(ValueError, match="use_random_model"):
++        Ranker(tmp_path, allow_synthetic_tables=True)
++    assert native.llm.call_count == 1
++
++
++@pytest.mark.parametrize("mode", ["generation", "unknown", None])
++def test_checkpoint_mode_cannot_override_registration(
++    native: Mock, tmp_path: Path, mode: str | None
++) -> None:
++    path = tmp_path / "config.json"
++    config = json.loads(path.read_text(encoding="utf-8"))
++    config["mode_type"] = mode
++    path.write_text(json.dumps(config), encoding="utf-8")
++    with pytest.raises(ValueError, match="mode_type"):
++        GRModelRouter(tmp_path)
++    native.initialize.assert_not_called()
++    native.llm.assert_not_called()
+diff --git a/tests/helpers/hstu.py b/tests/helpers/hstu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c6531a855
+--- /dev/null
++++ b/tests/helpers/hstu.py
+@@ -0,0 +1,97 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++
++"""Single-layer HSTU checkpoint shared by CUDA and Ascend integration tests."""
++
++import json
++from pathlib import Path
++
++import torch
++from safetensors.torch import save_file
++
++from vllm_gr.models.config.hstu import HSTUConfig
++
++
++def write_hstu_checkpoint(path: Path, *, heads: int = 1) -> None:
++    # Single attention layer. Build the checkpoint on the host before vLLM
++    # initializes the device and distributed model-parallel groups.
++    tables = {"item": 64, "user": 16, "category": 8}
++    version = "synthetic-1"
++    cfg = HSTUConfig(
++        architectures=["HSTUForCausalLM"],
++        hidden_size=128,
++        num_hidden_layers=1,
++        num_attention_heads=heads,
++        head_dim=128 // heads,
++        num_position_buckets=32,
++        num_time_buckets=8,
++        preprocessor_hidden_dim=32,
++        action_embedding_dim=8,
++        action_weights=[1, 2],
++        embedding_version=version,
++        synthetic_tables=list(tables),
++        task_config={
++            "user_embedding_min_length": 1,
++            "embedding_configs": [
++                {"table_name": name, "vocab_size": size, "dim": 16, "version": version}
++                for name, size in tables.items()
++            ],
++        },
++    )
++    (path / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
++    rng = torch.Generator().manual_seed(91)
++
++    def tensor(*shape: int) -> torch.Tensor:
++        return torch.empty(shape).uniform_(-0.125, 0.125, generator=rng)
++
++    weights = {
++        f"_embedding_collection._{name}_embedding.weight": tensor(size, 16)
++        for name, size in tables.items()
++    }
++
++    def linear(key: str, inputs: int, outputs: int) -> None:
++        weights[key + ".weight"] = tensor(outputs, inputs)
++        weights[key + ".bias"] = tensor(outputs)
++
++    def norm(key: str, width: int) -> None:
++        weights[key + ".weight"] = torch.ones(width)
++        weights[key + ".bias"] = torch.zeros(width)
++
++    def mlp(key: str, inputs: int, hidden: int, outputs: int = 128) -> None:
++        linear(key + ".0", inputs, hidden)
++        norm(key + ".1", hidden)
++        linear(key + ".2", hidden, outputs)
++        if outputs != 1:
++            norm(key + ".3", outputs)
++
++    pre = "model._input_preprocessor."
++    for name in ("content", "additional", "action"):
++        mlp(pre + f"_{name}_embedding_mlp", 16, 32)
++    action = pre + "_action_encoder."
++    weights[action + "_action_embedding_table"] = tensor(2, 8)
++    weights[action + "_target_action_embedding_table"] = tensor(1, 16)
++    weights[action + "_combined_action_weights"] = torch.tensor(cfg.action_weights)
++    linear(pre + "_batched_contextual_linear", 16, 128)
++    weights["model._positional_encoder._position_embeddings_weight"] = tensor(32, 128)
++    weights["model._positional_encoder._timestamp_embeddings_weight"] = tensor(9, 128)
++    layer = "model.layers.0."
++    linear(layer + "_linear_uvqk", 128, 512)
++    weights[layer + "_linear_proj.weight"] = tensor(128, 384)
++    norm(layer + "_input_layernorm", 128)
++    norm(layer + "_output_layernorm", 128)
++    post = "model._output_postprocessor."
++    weights[post + "_period_units"] = torch.tensor([[3600, 86400]])
++    weights[post + "_units_per_period"] = torch.tensor([[24, 7]])
++    linear(post + "_time_feature_combiner", 132, 128)
++    norm(post + "_layer_norm", 128)
++    mlp("_dense_module._item_embedding_mlp", 32, 512)
++    mlp("_dense_module._multitask_module._prediction_module", 128, 512, 1)
++    save_file(
++        weights,
++        path / "model.safetensors",
++        metadata={
++            "embedding_version": version,
++            "synthetic_tables": json.dumps(list(tables)),
++        },
++    )
+diff --git a/tests/models/test_hstu_model.py b/tests/models/test_hstu_model.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0779608ee67d31b74556a11c8a573449f55afec4
+--- /dev/null
++++ b/tests/models/test_hstu_model.py
+@@ -0,0 +1,350 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
++"""HSTU model preprocessing, forward dispatch, and memory-profiling contracts."""
++
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.fixture
++def hstu():
++    pytest.importorskip("vllm")
++    from vllm_gr.models.model import hstu
++
++    return hstu
++
++
++def _config(*, item_vocab=4096, category_vocab=128, threshold=20):
++    from vllm_gr.models.config.hstu import HSTUConfig
++
++    return HSTUConfig(
++        hidden_size=2,
++        input_item_vocab_size=4096,
++        task_config={
++            "user_embedding_min_length": threshold,
++            "embedding_configs": [
++                {"table_name": "item", "vocab_size": item_vocab, "dim": 2},
++                {"table_name": "user", "vocab_size": 1024, "dim": 2},
++                {"table_name": "category", "vocab_size": category_vocab, "dim": 2},
++            ],
++        },
++    )
++
++
++def _preprocess(hstu, user_ids, *, config=None):
++    if config is None:
++        config = _config()
++    input_ids = torch.tensor([2000, 4096, 10, 11], dtype=torch.long)
++    return hstu.preprocess_ranking_batch(
++        input_ids,
++        torch.arange(input_ids.numel()),
++        [0, input_ids.numel()],
++        [2],
++        user_ids,
++        config=config,
++        context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
++        device=torch.device("cpu"),
++    )
++
++
++class _RecordingPreprocessor(torch.nn.Module):
++    def __init__(self) -> None:
++        super().__init__()
++        self.user_embeddings: torch.Tensor | None = None
++
++    def forward(self, item, category, actions, user_embeddings, lengths, num_targets):
++        del category, actions, lengths, num_targets
++        batch, width = item.shape[:2]
++        self.user_embeddings = user_embeddings.detach().clone()
++        return torch.zeros((batch, width + 1, 3))
++
++
++class _PassthroughPositionalEncoder(torch.nn.Module):
++    def forward(self, embeddings, lengths, timestamps, num_targets):
++        del lengths, timestamps, num_targets
++        return embeddings
++
++
++def test_prediction_head_preserves_close_bfloat16_scores(hstu):
++    head = hstu.HSTUPredictionHead.__new__(hstu.HSTUPredictionHead)
++    torch.nn.Module.__init__(head)
++    head._item_embedding_mlp = torch.nn.Identity()
++    head._multitask_module = torch.nn.Module()
++    head._multitask_module._prediction_module = torch.nn.Identity()
++    logits = torch.tensor([[1.0078125], [1.015625]], dtype=torch.bfloat16)
++    scores = head(logits, torch.ones_like(logits))
++    assert scores.dtype == torch.float32
++    assert torch.equal(scores, logits.float().sigmoid())
++    assert scores[0] < scores[1]
++
++
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++def test_prediction_head_projects_close_logits_in_fp32(hstu, monkeypatch, dtype):
++    monkeypatch.setattr(hstu, "LayerNorm", torch.nn.LayerNorm)
++    previous = torch.get_default_dtype()
++    try:
++        torch.set_default_dtype(dtype)
++        head = hstu.HSTUPredictionHead(_config())
++    finally:
++        torch.set_default_dtype(previous)
++
++    head._item_embedding_mlp = torch.nn.Identity()
++    first, _, projection = head._multitask_module._prediction_module
++    assert first.weight.dtype == dtype
++    assert projection.weight.dtype == torch.float32
++    # A zero normalization output makes the sigmoid gate exactly one half.
++    with torch.no_grad():
++        for param in head.parameters():
++            param.zero_()
++        first.weight[0, 0] = 2
++        projection.weight[0, 0] = 2**-13
++        projection.bias.fill_(1)
++
++    items = torch.tensor([[0, 1], [1, 1]], dtype=dtype)
++    logits = torch.tensor([[1.0], [1.0 + 2**-13]], dtype=torch.float32)
++    assert logits.to(dtype).unique().numel() == 1
++    with torch.autocast("cpu", dtype=dtype):
++        scores = head(torch.ones_like(items), items)
++    assert scores.dtype == torch.float32
++    assert torch.equal(scores, logits.sigmoid())
++    assert scores[0] < scores[1]
++
++
++@pytest.mark.parametrize("category_vocab", [2**31 - 1, 2**31, 2**31 + 1])
++def test_int32_category_ids_match_python_remainder(hstu, category_vocab):
++    config = _config(item_vocab=2**31, category_vocab=category_vocab)
++    items = [7, 2**31 - 1, 42]
++    ids = torch.tensor([items[0], 4097, *items[1:]], dtype=torch.int32)
++    features = hstu.preprocess_ranking_batch(
++        ids,
++        torch.arange(4),
++        [0, 4],
++        [2],
++        (0,),
++        config=config,
++        context_timestamps=torch.zeros(1, dtype=torch.long),
++        device=ids.device,
++    )
++    expected = [item % category_vocab for item in items]
++    assert features.category_ids.tolist() == [expected]
++    # Expose the actual lookup indices without allocating either large table.
++    embedding = hstu.HSTUEmbedding.__new__(hstu.HSTUEmbedding)
++    torch.nn.Module.__init__(embedding)
++    embedding.config = config
++    embedding.embed_items = lambda indices: indices[:, None]
++    embedding.embed_categories = lambda indices: indices[:, None]
++    candidates = embedding.embed_candidates(features.candidate_ids)
++    assert candidates[:, 0].tolist() == items[1:]
++    assert candidates[:, 1].tolist() == expected[1:]
++
++
++@pytest.mark.parametrize("threshold,keep", [(3, True), (4, False), (2**31 - 1, False)])
++def test_user_threshold_uses_int32_folded_length(hstu, monkeypatch, threshold, keep):
++    monkeypatch.setattr(hstu, "LayerNorm", torch.nn.LayerNorm)
++    monkeypatch.setattr(hstu, "ReplicatedLinear", torch.nn.Identity)
++    config = _config(threshold=threshold)
++    preprocessor = hstu._InputPreprocessor(config)
++    features = _preprocess(hstu, (0,), config=config)
++    assert features.lengths.dtype == torch.int32
++    assert features.lengths.tolist() == [3]  # One history pair and two candidates.
++    user = torch.tensor([[1.0, 2.0]])
++    output = preprocessor(
++        torch.zeros(1, 3, 2),
++        torch.zeros(1, 3, 2),
++        features.actions,
++        user,
++        features.lengths,
++        features.target_counts,
++    )
++    assert torch.equal(output[:, 0], user if keep else torch.zeros_like(user))
++
++
++def test_hstu_rejects_cpu_before_reading_config(hstu, monkeypatch):
++    monkeypatch.setattr(hstu, "current_platform", SimpleNamespace(device_type="cpu"))
++    with pytest.raises(RuntimeError, match="CUDA"):
++        hstu.HSTUForCausalLM(vllm_config=SimpleNamespace())
++
++
++def test_missing_user_ids_use_safe_lookup_and_mask_user_feature(hstu):
++    config = _config()
++    features = _preprocess(hstu, None)
++    assert features.user_ids.tolist() == [0]
++    assert features.has_user_ids is False
++
++    embedding = hstu.HSTUEmbedding(config)
++    rows = torch.arange(1024 * 2, dtype=torch.float32).reshape(1024, 2)
++    with torch.no_grad():
++        embedding._user_embedding.weight.copy_(rows)
++    recorder = _RecordingPreprocessor()
++    encoder = hstu.HSTUFeatureEncoder(embedding, recorder, _PassthroughPositionalEncoder())
++    packed, _ = encoder(features)
++    assert recorder.user_embeddings is not None
++    assert recorder.user_embeddings.count_nonzero() == 0
++    assert packed.shape[0] == features.token_index.numel()
++
++
++@pytest.mark.parametrize("uid", [0, 1023])
++def test_supplied_user_id_stays_in_use(hstu, uid):
++    config = _config()
++    features = _preprocess(hstu, (uid,))
++    assert features.user_ids.tolist() == [uid]
++    assert features.has_user_ids is True
++
++    embedding = hstu.HSTUEmbedding(config)
++    rows = torch.arange(1, 1024 * 2 + 1, dtype=torch.float32).reshape(1024, 2)
++    with torch.no_grad():
++        embedding._user_embedding.weight.copy_(rows)
++    recorder = _RecordingPreprocessor()
++    encoder = hstu.HSTUFeatureEncoder(embedding, recorder, _PassthroughPositionalEncoder())
++    encoder(features)
++    assert recorder.user_embeddings is not None
++    assert torch.equal(recorder.user_embeddings, rows[uid : uid + 1])
++
++
++@pytest.mark.parametrize("user_ids", [(2000,), (-1,), (True,), (1, 2)])
++def test_invalid_user_ids_are_rejected(hstu, user_ids):
++    with pytest.raises(ValueError, match="HSTU"):
++        _preprocess(hstu, user_ids)
++
++
++def _profile_shapes(hstu, num_tokens, token_limit, max_rows, max_length):
++    model = object.__new__(hstu.HSTUForCausalLM)
++    scheduler = SimpleNamespace(max_num_seqs=max_rows, max_num_batched_tokens=token_limit)
++    model.vllm_config = SimpleNamespace(scheduler_config=scheduler)
++    model.model_config = SimpleNamespace(max_model_len=max_length)
++    model.config = SimpleNamespace(contextual_seq_len=1)
++
++    for offsets, counts in model._profile_ranking_geometries(num_tokens):
++        rows = len(counts)
++        assert 1 <= rows <= max_rows
++        assert all(1 <= k <= max_length for k in counts)
++        assert offsets[0] == 0 and offsets[-1] <= min(num_tokens, token_limit)
++        assert [end - start for start, end in zip(offsets[:-1], offsets[1:], strict=True)] == counts
++        yield rows, max(counts), sum(counts)
++
++
++@pytest.mark.parametrize(
++    "num_tokens,token_limit,max_rows,max_length",
++    [
++        (10, 10, 2, 10),
++        (10, 10, 10, 10),
++        (40, 40, 4, 5),
++        (17, 15, 8, 4),
++        (7, 16, 12, 8),
++    ],
++)
++def test_profile_covers_mixed_extremes(hstu, num_tokens, token_limit, max_rows, max_length):
++    shapes = list(_profile_shapes(hstu, num_tokens, token_limit, max_rows, max_length))
++    budget = min(num_tokens, token_limit)
++    # Enumerate the longest row. Other rows each consume at least one token.
++    legal = [
++        (batch, history + candidates)
++        for batch in range(1, max_rows + 1)
++        for history in range(max_length // 2 + 1)
++        for candidates in range(1, max_length - 2 * history + 1)
++        if 2 * history + candidates + batch - 1 <= budget
++    ]
++    assert max(b * (w + 1) for b, w, _ in shapes) == max(b * (w + 1) for b, w in legal)
++    assert max(total for _, _, total in shapes) == min(budget, max_rows * max_length)
++    assert max(b for b, _, _ in shapes) == min(max_rows, budget)
++    assert max(w for _, w, _ in shapes) == min(budget, max_length)
++
++
++def test_profile_large_batch_bounds_padded_positions(hstu):
++    shapes = list(_profile_shapes(hstu, 8192, 8192, 256, 8192))
++    assert (256, 8192 - 255, 8192) in shapes
++    assert max(rows * (width + 1) for rows, width, _ in shapes) == 256 * (8192 - 255 + 1)
++
++
++def test_profile_respects_effective_scheduler_limits(hstu):
++    model = object.__new__(hstu.HSTUForCausalLM)
++    model.vllm_config = SimpleNamespace(
++        scheduler_config=SimpleNamespace(
++            max_num_seqs=8,
++            max_num_active_seqs=1,
++            max_num_batched_tokens=8192,
++            max_num_scheduled_tokens=1024,
++        )
++    )
++    model.model_config = SimpleNamespace(max_model_len=1024)
++    model.config = SimpleNamespace(contextual_seq_len=1)
++    shapes = list(model._profile_ranking_geometries(8192))
++    assert shapes
++    assert all(len(counts) == 1 for _, counts in shapes)
++    assert all(offsets[-1] <= 1024 for offsets, _ in shapes)
++    assert max(counts[0] for _, counts in shapes) == 1024
++
++
++def test_forward_profiles_only_explicit_synthetic_input(hstu):
++    model = object.__new__(hstu.HSTUForCausalLM)
++    expected = torch.zeros((2, 1))
++    profile = Mock(return_value=expected)
++    model._profile_ranking_forward = profile
++    input_ids = torch.zeros(2, dtype=torch.long)
++    positions = torch.arange(2)
++    assert model.forward(input_ids, positions, hstu_synthetic=True) is expected
++    profile.assert_called_once_with(input_ids, positions)
++
++
++@pytest.mark.parametrize("kwargs", [{}, {"hstu_synthetic": False}], ids=["omitted", "false"])
++@pytest.mark.parametrize("attn_metadata", [None, object()], ids=["absent", "present"])
++def test_forward_requires_ranking_batch_for_real_requests(hstu, monkeypatch, kwargs, attn_metadata):
++    # Neither missing attention metadata nor all-padding tokens identify a warmup.
++    forward_context = SimpleNamespace(
++        attn_metadata=attn_metadata,
++        is_padding=torch.ones(2, dtype=torch.bool),
++    )
++    monkeypatch.setattr(hstu, "get_forward_context", lambda: forward_context)
++    model = object.__new__(hstu.HSTUForCausalLM)
++    model._profile_ranking_forward = Mock()
++
++    with pytest.raises(ValueError, match="ranking_batch"):
++        model.forward(torch.zeros(2, dtype=torch.long), torch.arange(2), **kwargs)
++    model._profile_ranking_forward.assert_not_called()
++
++
++def test_forward_preserves_request_order_and_host_offsets(hstu):
++    model = object.__new__(hstu.HSTUForCausalLM)
++    model._run_ranking = Mock()
++    model._profile_ranking_forward = Mock()
++    # One short row precedes a longer row containing a repeated candidate.
++    batch = hstu.RankingBatch(query_start_loc=(0, 1, 6), candidate_num=(1, 3), uids=(8, 3))
++    ids = torch.tensor([7, 4, 4097, 5, 6, 5])
++    positions = torch.tensor([0, 0, 1, 2, 3, 4])
++
++    # No GPU attention context is needed to recover host request boundaries.
++    assert model.forward(ids, positions, ranking_batch=batch) is model._run_ranking.return_value
++    model._profile_ranking_forward.assert_not_called()
++    model._run_ranking.assert_called_once()
++    tokens, pos, offsets, counts, users = model._run_ranking.call_args.args
++    assert tokens is ids and pos is positions
++    assert tuple(offsets) == batch.query_start_loc
++    assert tuple(counts) == batch.candidate_num
++    assert tuple(users) == batch.uids
++    assert model._run_ranking.call_args.kwargs["candidate_slices"] is batch.candidate_slices
++
++
++@pytest.mark.parametrize(
++    "candidate_num", [[], [0], [-1], [2, 0], [1.5], [True], [None], ["1"], [2, "1"]]
++)
++def test_preprocess_requires_positive_candidate_counts(hstu, candidate_num):
++    config = _config()
++    input_ids = torch.tensor([2000, 4096, 10, 11], dtype=torch.long)
++    with pytest.raises(ValueError, match="candidate_num"):
++        hstu.preprocess_ranking_batch(
++            input_ids,
++            torch.arange(input_ids.numel()),
++            [0, input_ids.numel()],
++            candidate_num,
++            None,
++            config=config,
++            context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
++            device=torch.device("cpu"),
++        )
+diff --git a/tests/models/test_hstu_registration.py b/tests/models/test_hstu_registration.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..43ca44e935a64ac5a5e33f28bc4b562b50e9e9a0
+--- /dev/null
++++ b/tests/models/test_hstu_registration.py
+@@ -0,0 +1,156 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
++"""Registration of HSTU configs/models through the public vLLM APIs."""
++
++import sys
++import types
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.fixture
++def native_registry(monkeypatch):
++    from transformers.models.auto import configuration_auto
++
++    from vllm_gr import ranking_contracts
++
++    monkeypatch.setattr(ranking_contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(ranking_contracts.GRModelRegistry, "_routes", {})
++    # Exercise AutoConfig.register without touching process-wide registrations.
++    mapping = type(configuration_auto.CONFIG_MAPPING)({})
++    monkeypatch.setattr(configuration_auto, "CONFIG_MAPPING", mapping)
++
++    models = {}
++
++    def register_model(architecture, model_path):
++        module, name = model_path.split(":")
++        models[architecture] = SimpleNamespace(module_name=module, class_name=name)
++
++    native = SimpleNamespace(
++        models=models,
++        register_model=Mock(side_effect=register_model),
++        get_supported_archs=models.keys,
++    )
++    module = types.ModuleType("vllm.model_executor.models")
++    module.ModelRegistry = native
++    monkeypatch.setitem(sys.modules, module.__name__, module)
++    return native
++
++
++@pytest.mark.parametrize("pre_registered", [False, True])
++def test_provider_registers_configs_and_models(native_registry, pre_registered):
++    from transformers import AutoConfig
++    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++
++    from vllm_gr.models.providers.hstu import register
++
++    if pre_registered:
++        AutoConfig.register("hstu", HSTUConfig)
++    register()
++    register()
++
++    assert CONFIG_MAPPING["hstu"] is HSTUConfig
++    native_registry.register_model.assert_called_once_with(
++        "HSTUForCausalLM", "vllm_gr.models.model.hstu:HSTUForPooling"
++    )
++
++
++def test_foreign_config_preserves_both_registries(native_registry):
++    from transformers import AutoConfig
++    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++
++    from vllm_gr.models.providers.hstu import register
++
++    class ForeignConfig(HSTUConfig):
++        pass
++
++    AutoConfig.register("hstu", ForeignConfig)
++    with pytest.raises(RuntimeError, match="Conflicting.*config.*hstu"):
++        register()
++    assert CONFIG_MAPPING["hstu"] is ForeignConfig
++    assert not native_registry.models
++    native_registry.register_model.assert_not_called()
++
++
++@pytest.mark.parametrize(
++    "module,name",
++    [("other.plugin", "HSTUForPooling"), ("vllm_gr.models.model.hstu", "OtherModel")],
++)
++def test_conflicting_lazy_registration_is_rejected(native_registry, module, name):
++    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++
++    from vllm_gr.models.providers.hstu import register
++
++    entry = SimpleNamespace(module_name=module, class_name=name)
++    native_registry.models["HSTUForCausalLM"] = entry
++    with pytest.raises(RuntimeError, match="Conflicting.*HSTUForCausalLM.*HSTUForPooling"):
++        register()
++    native_registry.register_model.assert_not_called()
++    assert "hstu" not in CONFIG_MAPPING
++
++
++def test_eager_registration_requires_the_same_class(native_registry, monkeypatch):
++    from vllm_gr.models.providers.hstu import register
++
++    module = types.ModuleType("vllm_gr.models.model.hstu")
++    module.HSTUForPooling = type("HSTUForPooling", (), {})
++    monkeypatch.setitem(sys.modules, module.__name__, module)
++    entry = SimpleNamespace(load_model_cls=lambda: module.HSTUForPooling)
++    native_registry.models["HSTUForCausalLM"] = entry
++    register()
++
++    # An unrelated class with the same name cannot claim this architecture.
++    entry.load_model_cls = lambda: type("HSTUForPooling", (), {})
++    with pytest.raises(RuntimeError, match="Conflicting.*HSTUForCausalLM"):
++        register()
++    native_registry.register_model.assert_not_called()
++
++
++def test_plugin_initialization_only_installs_lazy_worker_state(monkeypatch):
++    from vllm_gr import plugin, ranking_contracts
++    from vllm_gr.engine import ranking
++
++    calls = []
++
++    class UnsupportedBackendError(Exception):
++        pass
++
++    startup = types.ModuleType("vllm_gr.engine.startup")
++    startup.configure_model_runner_default = lambda: calls.append("defaults")
++    monkeypatch.setattr(
++        ranking_contracts, "register_ranking_gr_models", lambda: calls.append("register")
++    )
++    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
++    monkeypatch.setattr(ranking, "load_ranking_model_state", lambda: Mock)
++    platforms = types.ModuleType("vllm_gr.platforms")
++    platforms.__path__ = []
++    platforms.get_current_gr_platform = lambda: SimpleNamespace(
++        check_environment=lambda: calls.append("environment")
++    )
++    errors = types.ModuleType("vllm_gr.platforms.errors")
++    errors.UnsupportedBackendError = UnsupportedBackendError
++    patch = types.ModuleType("vllm_gr.patch")
++    patch.re_apply_patches = lambda *, integration: calls.append("patches") or 0
++    patch.get_last_beam_patch_report = lambda: None
++
++    modules = {
++        "vllm_gr.engine.startup": startup,
++        "vllm_gr.platforms": platforms,
++        "vllm_gr.platforms.errors": errors,
++        "vllm_gr.patch": patch,
++    }
++    for name, module in modules.items():
++        monkeypatch.setitem(sys.modules, name, module)
++
++    state = plugin.initialize_runtime()
++    assert state == {"patch_count": 0, "patches": {}}
++    assert calls == ["defaults", "environment", "patches"]
++    assert ranking_contracts.RankingModelMixin.get_model_state_cls() is Mock
+diff --git a/tests/models/test_hstu_weights.py b/tests/models/test_hstu_weights.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..91882ccc6e33df65f7c2b3f22fb69eec377bf26f
+--- /dev/null
++++ b/tests/models/test_hstu_weights.py
+@@ -0,0 +1,397 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disable-error-code="attr-defined,no-untyped-def,no-any-return,misc,arg-type,var-annotated,union-attr,return-value,func-returns-value,no-untyped-call,operator,index,valid-type,no-redef,has-type,type-arg"
++"""Exercise HSTU loading and input assembly without creating a distributed group."""
++
++from types import SimpleNamespace as NS
++from unittest.mock import Mock
++
++import pytest
++import torch
++from torch import nn
++
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = pytest.mark.cpu_test
++
++
++@pytest.fixture
++def hstu():
++    pytest.importorskip("vllm")
++    from vllm_gr.models.model import hstu
++
++    return hstu
++
++
++def _model(hstu):
++    model = hstu.HSTUForCausalLM.__new__(hstu.HSTUForCausalLM)
++    nn.Module.__init__(model)
++    model.config = HSTUConfig(
++        task_config={
++            "embedding_configs": [
++                {"table_name": name, "vocab_size": size, "dim": 2}
++                for name, size in (("item", 10), ("user", 4), ("category", 3))
++            ]
++        }
++    )
++    model.fc = nn.Linear(2, 3, bias=False)
++    return model
++
++
++@pytest.mark.l1
++def test_default_weight_and_runtime_buffers(hstu, monkeypatch):
++    model = _model(hstu)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    model.register_buffer("_period_units", torch.zeros(2, dtype=torch.long))
++    model.register_buffer("_token_positions", torch.arange(4), persistent=False)
++    # vLLM owns its attention quantization scales. They are absent in HSTU files.
++    model.register_buffer("_q_scale", torch.tensor(1.0))
++    weight = torch.arange(6.0).reshape(3, 2)
++    loaded = model.load_weights([("fc.weight", weight), ("_period_units", torch.ones(2))])
++    assert loaded == {"fc.weight", "_period_units"}
++    assert torch.equal(model.fc.weight, weight)
++    assert model._period_units.tolist() == [1, 1]
++    with pytest.raises(ValueError, match="missing.*_period_units"):
++        model.load_weights([("fc.weight", weight)])
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("name", ["", "unknown"])
++def test_unknown_checkpoint_tensors(hstu, monkeypatch, name):
++    model = _model(hstu)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    with pytest.raises(ValueError, match="unknown HSTU"):
++        model.load_weights([(name, torch.ones(2))])
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("name", ["_token_positions", "_q_scale"])
++def test_checkpoint_cannot_overwrite_runtime_buffers(hstu, monkeypatch, name):
++    model = _model(hstu)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    model.register_buffer("_token_positions", torch.arange(4), persistent=False)
++    model.register_buffer("_q_scale", torch.tensor(1.0))
++    replacement = torch.full_like(model.get_buffer(name), 7)
++    with pytest.raises(ValueError, match=f"unknown HSTU.*{name}"):
++        model.load_weights([("fc.weight", torch.ones_like(model.fc.weight)), (name, replacement)])
++    assert torch.equal(model._token_positions, torch.arange(4))
++    assert model._q_scale.item() == 1.0
++
++
++@pytest.mark.l1
++def test_reject_missing_and_duplicate_weights(hstu, monkeypatch):
++    model = _model(hstu)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    with pytest.raises(ValueError, match="missing.*fc.weight"):
++        model.load_weights([])
++    weight = torch.zeros(3, 2)
++    with pytest.raises(ValueError, match="duplicate.*fc.weight"):
++        model.load_weights([("fc.weight", weight)] * 2)
++
++
++@pytest.mark.l1
++def test_shared_embedding_is_required_once(hstu, monkeypatch):
++    model = _model(hstu)
++    model._embedding_collection = hstu.HSTUEmbedding(model.config)
++    model._feature_encoder = nn.Module()
++    model._feature_encoder._embedding_collection = model._embedding_collection
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    data = {name: torch.ones_like(param) for name, param in model.named_parameters()}
++    assert model.load_weights(data.items()) == set(data)
++    del data["_embedding_collection._category_embedding.weight"]
++    with pytest.raises(ValueError, match="missing.*category_embedding"):
++        model.load_weights(data.items())
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize(
++    "tensor,reason",
++    [
++        (torch.zeros(2, 3), "expected shape"),
++        (torch.ones(3, 2, dtype=torch.int32), "floating point"),
++        (torch.full((3, 2), float("nan")), "finite"),
++        (torch.full((3, 2), float("inf")), "finite"),
++    ],
++)
++def test_reject_bad_full_precision_or_cast_weight(hstu, monkeypatch, tensor, reason):
++    model = _model(hstu).half()
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    monkeypatch.setattr(hstu, "_WEIGHT_CHUNK_ELEMENTS", 2)
++    with pytest.raises(ValueError, match=reason):
++        model.load_weights([("fc.weight", tensor.T.contiguous().T)])
++
++
++@pytest.mark.l1
++def test_last_weight_chunk_must_be_finite_in_destination_dtype(hstu, monkeypatch):
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    monkeypatch.setattr(hstu, "_WEIGHT_CHUNK_ELEMENTS", 2)
++    weight = torch.ones(2, 3, dtype=torch.float32).T
++    weight[-1, -1] = 1e6
++    assert not weight.is_contiguous()
++    with pytest.raises(ValueError, match="finite.*float16"):
++        _model(hstu).half().load_weights([("fc.weight", weight)])
++    model = _model(hstu).bfloat16()
++    assert model.load_weights([("fc.weight", weight)]) == {"fc.weight"}
++    assert torch.equal(model.fc.weight, weight.bfloat16())
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize(
++    "bad", [torch.ones(2, dtype=torch.bool), torch.tensor([0, 7]), torch.tensor([1.5, 7])]
++)
++def test_period_buffer_requires_positive_integers(hstu, monkeypatch, bad):
++    model = _model(hstu)
++    model.register_buffer("_units_per_period", torch.ones(2, dtype=torch.int64))
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    with pytest.raises(ValueError, match="positive integers"):
++        model.load_weights([("_units_per_period", bad)])
++
++
++@pytest.mark.l1
++def test_action_buffer_must_match_config_in_order(hstu, monkeypatch):
++    model = _model(hstu)
++    expected = torch.tensor(model.config.action_weights)
++    model.register_buffer("_combined_action_weights", torch.zeros_like(expected))
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    with pytest.raises(ValueError, match="action_weights"):
++        model.load_weights([("_combined_action_weights", expected.flip(0))])
++    model.load_weights([("_combined_action_weights", expected), ("fc.weight", torch.ones(3, 2))])
++    assert torch.equal(model._combined_action_weights, expected)
++
++
++@pytest.mark.l1
++def test_dummy_weights(hstu, monkeypatch):
++    model = _model(hstu)
++    model.config.use_random_model = True
++    init = Mock()
++    monkeypatch.setattr(hstu, "initialize_single_dummy_weight", init)
++    assert model.load_weights([("unexpected", torch.ones(1))]) is None
++    assert [call.kwargs["name"] for call in init.call_args_list] == ["fc.weight"]
++
++
++def _model_with_projections(hstu, monkeypatch, tp):
++    class Row(nn.Linear):
++        input_size = 12
++
++    class Merged(nn.Linear):
++        output_sizes = [4] * 4
++
++    model = _model(hstu)
++    del model.fc
++    model.proj = Row(Row.input_size // tp, 2, bias=False)
++    model.uvqk = Merged(2, sum(Merged.output_sizes) // tp)
++    monkeypatch.setattr(hstu, "RowParallelLinear", Row)
++    monkeypatch.setattr(hstu, "MergedColumnParallelLinear", Merged)
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: tp)
++    return model
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("name,shape", [("uvqk.weight", (16, 2)), ("proj.weight", (2, 12))])
++def test_projection_requires_parallel_loader(hstu, monkeypatch, name, shape):
++    model = _model_with_projections(hstu, monkeypatch, tp=2)
++    with pytest.raises(ValueError, match="parallel weight loader"):
++        model.load_weights([(name, torch.zeros(shape))])
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("tp", [1, 2, 4])
++def test_projection_layouts(hstu, monkeypatch, tp):
++    model = _model_with_projections(hstu, monkeypatch, tp)
++    data = {
++        "uvqk.weight": torch.arange(32.0).view(16, 2),
++        "uvqk.bias": torch.arange(16.0),
++        "proj.weight": torch.arange(24.0).view(2, 12),
++    }
++    params = dict(model.named_parameters())
++    for name in data:
++        params[name].weight_loader = Mock()
++    assert model.load_weights(data.items()) == set(data)
++    for name in ("uvqk.weight", "uvqk.bias"):
++        calls = params[name].weight_loader.call_args_list
++        assert len(calls) == 4
++        for idx, call in enumerate(calls):
++            param, shard, shard_id = call.args
++            assert param is params[name] and shard_id == idx and shard.is_contiguous()
++            assert torch.equal(shard, data[name][idx * 4 : (idx + 1) * 4])
++    if tp == 1:
++        assert torch.equal(model.proj.weight, data["proj.weight"])
++        model.proj.weight.weight_loader.assert_not_called()
++    else:
++        expected = data["proj.weight"].view(2, 3, tp, -1).transpose(1, 2).reshape(2, 12)
++        model.proj.weight.weight_loader.assert_called_once()
++        assert torch.equal(model.proj.weight.weight_loader.call_args.args[1], expected)
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("tp", [1, 2, 4])
++@pytest.mark.parametrize(
++    "param_name, shape",
++    [
++        pytest.param("weight", (15, 2), id="weight-too-few-rows"),
++        pytest.param("weight", (17, 2), id="weight-too-many-rows"),
++        pytest.param("weight", (16, 3), id="weight-wrong-columns"),
++        pytest.param("bias", (15,), id="bias-too-few-rows"),
++        pytest.param("bias", (17,), id="bias-too-many-rows"),
++    ],
++)
++def test_load_weights_rejects_invalid_uvqk_shape(hstu, monkeypatch, tp, param_name, shape):
++    model = _model_with_projections(hstu, monkeypatch, tp)
++    param = getattr(model.uvqk, param_name)
++    param.weight_loader = Mock()
++    expected_shape = (sum(model.uvqk.output_sizes), *param.shape[1:])
++    name = f"uvqk.{param_name}"
++    with pytest.raises(ValueError) as exc_info:
++        model.load_weights([(name, torch.zeros(shape))])
++    assert f"{name} expected shape {expected_shape}" in str(exc_info.value)
++    param.weight_loader.assert_not_called()
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("rows, cols", [(2, 13), (2, 18), (3, 12)])
++def test_load_weights_rejects_invalid_projection_shape(hstu, monkeypatch, rows, cols):
++    model = _model_with_projections(hstu, monkeypatch, tp=2)
++    model.proj.weight.weight_loader = Mock()
++    with pytest.raises(ValueError, match=r"proj\.weight expected shape \(2, 12\)"):
++        model.load_weights([("proj.weight", torch.zeros(rows, cols))])
++    model.proj.weight.weight_loader.assert_not_called()
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("width", range(13, 18))
++def test_repack_stu_output_weight_rejects_non_divisible_width(hstu, width):
++    with pytest.raises(ValueError, match="input width divisible"):
++        hstu._repack_stu_output_weight(torch.zeros(2, width), tp_size=2)
++
++
++@pytest.mark.l1
++def test_legacy_checkpoint_prefix_is_renamed(hstu, monkeypatch):
++    model = _model(hstu)
++    model._feature_encoder = nn.Module()
++    model._feature_encoder._input_preprocessor = nn.Module()
++    model._feature_encoder._input_preprocessor.foo = nn.Parameter(torch.zeros(2))
++    monkeypatch.setattr(hstu, "get_tensor_model_parallel_world_size", lambda: 1)
++    value = torch.tensor([1.0, 2.0])
++    old = "model._input_preprocessor.foo"
++    current = "_feature_encoder._input_preprocessor.foo"
++    loaded = model.load_weights([(old, value), ("fc.weight", torch.zeros(3, 2))])
++    assert torch.equal(model._feature_encoder._input_preprocessor.foo, value)
++    assert loaded == {current, "fc.weight"}
++    with pytest.raises(ValueError, match="duplicate"):
++        model.load_weights([(old, value), (current, value)])
++
++
++@pytest.mark.l1
++def test_prepare_inputs(hstu):
++    model = _model(hstu)
++    config = model.config
++    emb = hstu.HSTUEmbedding(config)
++    ids = torch.tensor([1, 11, 2, 13, 7, 8, 3, 10, 4])
++    positions = torch.tensor([0, 1, 2, 3, 4, 5, 0, 1, 2])
++    features = hstu.preprocess_ranking_batch(
++        ids,
++        positions,
++        [0, 6, 9],
++        [2, 1],
++        (2, 3),
++        config=config,
++        context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
++        device=ids.device,
++    )
++    assert features.lengths.tolist() == [4, 2]
++    assert features.model_lengths.tolist() == [5, 3]
++    assert features.target_counts.tolist() == [2, 1]
++    assert features.candidate_ids.tolist() == [7, 8, 4]
++    assert features.actions.tolist() == [[1, 3, 0, 0], [0, 0, 0, 0]]
++    assert features.timestamps.tolist() == [[0, 0, 2, 2, 2], [0, 0, 0, 0, 0]]
++    assert features.user_ids.tolist() == [2, 3]
++    assert features.has_user_ids is True
++    assert features.token_index.tolist() == list(range(8))
++    assert features.candidate_index.tolist() == [3, 4, 7]
++    items = torch.tensor([[1, 2, 7, 8], [3, 4, 0, 0]])
++    assert torch.equal(features.item_ids, items)
++    assert torch.equal(features.category_ids, items % 3)
++    assert emb.embed_candidates(features.candidate_ids).shape == (3, 4)
++    with pytest.raises(ValueError, match="pairs"):
++        hstu.preprocess_ranking_batch(
++            ids,
++            torch.arange(9),
++            [0, 5],
++            [2],
++            (9,),
++            config=config,
++            context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
++            device=ids.device,
++        )
++
++
++@pytest.mark.l1
++def test_prepare_inputs_short_first(hstu):
++    config = _model(hstu).config
++    ids = torch.tensor([3, 10, 4, 1, 11, 2, 13, 7, 8])
++    positions = torch.tensor([0, 1, 2, 0, 1, 2, 3, 4, 5])
++    features = hstu.preprocess_ranking_batch(
++        ids,
++        positions,
++        [0, 3, 9],
++        [1, 2],
++        (2, 3),
++        config=config,
++        context_timestamps=torch.zeros(config.contextual_seq_len, dtype=torch.long),
++        device=ids.device,
++    )
++    assert features.model_lengths.tolist() == [3, 5]
++    assert features.token_index.tolist() == [0, 1, 2, 5, 6, 7, 8, 9]
++    assert features.candidate_index.tolist() == [2, 6, 7]
++    assert features.candidate_ids.tolist() == [4, 7, 8]
++
++
++@pytest.mark.l1
++def test_run_ranking_scatters_candidates_to_raw_tails(hstu, monkeypatch):
++    from vllm_gr.v1.attention.backends.hstu_attn import get_hstu_attention_metadata
++
++    model = _model(hstu)
++    model._context_timestamps = torch.zeros(1, dtype=torch.long)
++    features = NS(candidate_ids=torch.tensor([1, 2, 3]))
++    model._embedding_collection = Mock()
++    model._embedding_collection.embed_candidates.return_value = torch.zeros(3, 4)
++    model._feature_encoder = Mock(return_value=(torch.zeros(3, 2), torch.zeros(3)))
++    model.model = Mock(return_value=torch.zeros(3, 2))
++    model._ranking_head = Mock(return_value=torch.zeros(3, 2))
++    # All three scores round to 0.5 in both FP16 and BF16.
++    scores = torch.tensor([[0.5001], [0.5002], [0.50005]], dtype=torch.float32)
++    model._dense_module = Mock(return_value=scores.clone())
++    preprocess = Mock(return_value=features)
++    monkeypatch.setattr(hstu, "preprocess_ranking_batch", preprocess)
++    layer = NS()
++    monkeypatch.setattr(hstu, "get_forward_context", lambda: NS(attn_metadata={"layer": layer}))
++    qsl = [0, 6, 9]
++    candidate_num = [2, 1]
++    user_ids = (9, 12)
++    ids = torch.zeros(9, dtype=torch.long)
++    positions = torch.arange(9)
++    result = model._run_ranking(ids, positions, qsl, candidate_num, user_ids)
++    assert result.dtype == torch.float32
++    assert result.shape == (ids.numel(), 1)
++    expected = torch.zeros_like(result)
++    expected[[4, 5, 8]] = scores
++    assert torch.equal(result, expected)
++    preprocess.assert_called_once_with(
++        ids,
++        positions,
++        qsl,
++        candidate_num,
++        user_ids,
++        config=model.config,
++        context_timestamps=model._context_timestamps,
++        device=ids.device,
++    )
++    state = get_hstu_attention_metadata(layer)
++    assert state is not None
++    assert state.query_start_loc.tolist() == qsl
++    assert state.cu_seqlens_q.tolist() == [0, 5, 8]
++    assert state.num_targets.tolist() == candidate_num
++    assert state.num_targets.device == ids.device
++    assert state.max_seq_len == 5
++    assert state.scaling_seqlen == 5
+diff --git a/tests/v1/engine/test_hstu_multiprocess.py b/tests/v1/engine/test_hstu_multiprocess.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e930405397b76f869922abd17bb02841abd6e09f
+--- /dev/null
++++ b/tests/v1/engine/test_hstu_multiprocess.py
+@@ -0,0 +1,312 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disallow_untyped_decorators=False
++
++"""Exercise the public ranker and native EngineCore without a training checkpoint."""
++
++import asyncio
++import time
++from collections.abc import Iterator
++from contextlib import contextmanager
++from pathlib import Path
++from typing import Any
++from unittest.mock import patch
++
++import pytest
++import torch
++
++from tests.helpers.hstu import write_hstu_checkpoint
++from vllm_gr.entrypoints.ranking import Ranker, RankingRequest
++from vllm_gr.models.adapters.hstu import HSTUFeatures
++
++pytestmark = [pytest.mark.gpu_test, pytest.mark.model_test, pytest.mark.l3]
++
++
++@contextmanager
++def _before_dispatch(core: Any) -> Iterator[None]:
++    from vllm.v1.engine.core_client import MPClient
++
++    # In-process dispatch only starts with step(). Hold the MP scheduler
++    # until every ADD and ABORT has arrived on the same ordered channel.
++    if isinstance(core, MPClient):
++        core.call_utility("pause_scheduler", "keep", False)
++        try:
++            yield
++        finally:
++            core.call_utility("resume_scheduler")
++    else:
++        yield
++
++
++def _submit(engine: Any, ranker: Ranker, row: RankingRequest) -> str:
++    from vllm.pooling_params import PoolingParams
++
++    prompt = ranker._adapter.encode(row, 8)
++    internal: str = engine.add_request(
++        row.request_id,
++        {"type": "token", "prompt_token_ids": prompt.token_ids},
++        PoolingParams(
++            task="token_classify", use_activation=False, extra_kwargs=prompt.extra_kwargs
++        ),
++    )
++    return internal
++
++
++def _wait_for_file(path: Path) -> None:
++    deadline = time.monotonic() + 30
++    while not path.exists():
++        if time.monotonic() >= deadline:
++            raise TimeoutError(f"timed out waiting for {path.name}")
++        time.sleep(0.01)
++
++
++class PoolingBarrier:
++    """Worker extension for a one-shot barrier after real candidate selection."""
++
++    def corrupt_one_score(self, count: int) -> None:
++        def corrupt(module: Any, inputs: Any, result: list[torch.Tensor]) -> None:
++            for column in result:
++                if len(column) == count:
++                    handle.remove()
++                    column[-1, 0] = float("nan")
++                    return
++
++        worker: Any = self
++        handle = worker.get_model().pooler.register_forward_hook(corrupt)
++
++    def hold_next_pool(self, directory: str) -> None:
++        def hold(module: Any, inputs: Any, result: list[torch.Tensor]) -> None:
++            handle.remove()
++            assert sorted(len(row) for row in result) == [2, 3]
++            (Path(directory) / "pooled").touch()
++            _wait_for_file(Path(directory) / "release")
++
++        worker: Any = self
++        handle = worker.get_model().pooler.register_forward_hook(hold)
++
++
++def _abort_batch(
++    engine: Any,
++    ranker: Ranker,
++    rows: list[RankingRequest],
++    cancelled: list[str],
++    reference: dict[str, tuple[float, ...]],
++    barrier: Path | None = None,
++) -> None:
++    from vllm.v1.engine.core_client import InprocClient
++
++    core = engine.engine_core
++    retired: set[str] | None = None
++    if barrier is not None:
++        engine.collective_rpc("hold_next_pool", args=(str(barrier),))
++    with _before_dispatch(core):
++        internal = {row.request_id: _submit(engine, ranker, row) for row in rows}
++        if barrier is None:
++            engine.abort_request(cancelled)
++            if isinstance(core, InprocClient):
++                scheduler = core.engine_core.scheduler
++                retired = scheduler.finished_req_ids.difference(scheduler.requests)
++
++    if barrier is not None:
++        try:
++            _wait_for_file(barrier / "pooled")
++            engine.abort_request(cancelled)
++        finally:
++            (barrier / "release").touch()
++    aborted = {internal[key] for key in cancelled}
++    assert aborted.isdisjoint(engine.output_processor.request_states)
++
++    # Inspect raw IDs before OutputProcessor can discard an aborted result.
++    # The surviving row must complete with no deferred or running work.
++    completed: list[str] = []
++    last_stats = None
++    get_output = core.get_output
++
++    def observe() -> Any:
++        nonlocal last_stats
++        reply = get_output()
++        if reply.outputs:
++            completed.extend(out.request_id for out in reply.outputs)
++            last_stats = reply.scheduler_stats
++        return reply
++
++    pending = {row.request_id: row for row in rows if row.request_id not in cancelled}
++    with patch.object(core, "get_output", observe):
++        while engine.has_unfinished_requests():
++            for output in engine.step():
++                row = pending.pop(output.request_id)
++                assert output.finished and output.error is None
++                assert output.prompt_token_ids[-len(row.candidate_ids) :] == list(row.candidate_ids)
++                data = output.outputs.data
++                assert data.device.type == "cpu" and data.shape == (len(row.candidate_ids), 1)
++                assert data[:, 0].tolist() == pytest.approx(reference[row.request_id], abs=0.002)
++    assert not pending
++    assert aborted.isdisjoint(completed), "EngineCore executed a cancelled request"
++    if retired is not None:
++        assert aborted <= retired
++    assert sorted(completed) == sorted(set(internal.values()) - aborted)
++    assert last_stats is not None
++    assert last_stats.num_running_reqs == last_stats.num_waiting_reqs == 0
++    assert last_stats.num_skipped_waiting_reqs == 0
++
++
++def _check_native_admission(engine: Any, ranker: Ranker) -> None:
++    from vllm.exceptions import VLLMValidationError
++    from vllm.pooling_params import PoolingParams
++
++    core = engine.engine_core
++    first = RankingRequest("one", HSTUFeatures(7, [(1, 1)]), [3])
++    other = RankingRequest("three", HSTUFeatures(9, []), [1, 2, 3])
++    expected = {row.request_id: ranker.rank([row])[0].scores for row in (first, other)}
++    # Check both sync transports without waiting for an unroutable completion.
++    for field, value in (("client_index", 1), ("abort_immediately", True)):
++        request = engine.input_processor.process_inputs(
++            field,
++            {"type": "token", "prompt_token_ids": [3]},
++            PoolingParams(task="token_classify", extra_kwargs={"uid": 7, "candidate_count": 1}),
++            supported_tasks=engine.get_supported_tasks(),
++        )
++        setattr(request, field, value)
++        with patch.object(core, "add_request", wraps=core.add_request) as submit:
++            with pytest.raises(VLLMValidationError, match=field):
++                engine.add_request(field, request, request.pooling_params)
++            submit.assert_not_called()
++        assert engine.get_num_unfinished_requests() == 0
++        assert not engine.has_unfinished_requests()
++        assert ranker.rank([first])[0].scores == pytest.approx(expected["one"], abs=0.002)
++
++    with pytest.raises(VLLMValidationError, match="candidate_count"):
++        engine.add_request(
++            "overlong",
++            {"type": "token", "prompt_token_ids": [1, 2, 3, 4]},
++            PoolingParams(
++                task="token_classify",
++                use_activation=False,
++                extra_kwargs={"uid": 7, "candidate_count": 5},
++            ),
++        )
++    assert not engine.has_unfinished_requests()
++    with pytest.raises(VLLMValidationError, match="extra_kwargs"):
++        engine.add_request(
++            "missing",
++            {"type": "token", "prompt_token_ids": [3]},
++            PoolingParams(task="token_classify", use_activation=False),
++        )
++    assert not engine.has_unfinished_requests()
++    assert ranker.rank([first])[0].scores == pytest.approx(expected["one"], abs=0.002)
++
++    mixed = {out.request_id: out.scores for out in ranker.rank([first, other])}
++    # Equal raw lengths, different candidate counts. Submit both before dispatch.
++    with _before_dispatch(core):
++        _submit(engine, ranker, first)
++        _submit(engine, ranker, other)
++    seen: list[str] = []
++    while engine.has_unfinished_requests():
++        outputs = engine.step()
++        for output in outputs:
++            assert output.finished and output.error is None
++            seen.append(output.request_id)
++            assert output.outputs.data[:, 0].tolist() == pytest.approx(
++                mixed[output.request_id], abs=0.002
++            )
++    assert sorted(seen) == ["one", "three"]
++    assert ranker.rank([other])[0].scores == pytest.approx(expected["three"], abs=0.002)
++    assert engine.engine_core is core
++
++
++@pytest.mark.parametrize(
++    "multiprocess,asynchronous",
++    [(True, False), (True, True), (False, False)],
++    ids=["mp-sync", "mp-async", "inproc-sync"],
++)
++def test_hstu_recovery_and_abort(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    multiprocess: bool,
++    asynchronous: bool,
++) -> None:
++    if not torch.cuda.is_available() or torch.version.hip is not None:
++        pytest.skip("requires CUDA")
++    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "cuda")
++    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1" if multiprocess else "0")
++    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
++    from vllm import envs
++
++    # The parent may already have cached its flags during another engine test.
++    monkeypatch.setitem(vars(envs), "VLLM_ENABLE_V1_MULTIPROCESSING", multiprocess)
++    write_hstu_checkpoint(tmp_path)
++    a = RankingRequest("a", HSTUFeatures(7, [(11, 1)]), [2, 1, 2])
++    b = RankingRequest("b", HSTUFeatures(9, [(2, 3), (1, 0)]), [3, 1])
++    c = RankingRequest("c", HSTUFeatures(9, [(11, 1)]), [3, 2, 1])
++    invalid = RankingRequest("bad", HSTUFeatures(16, []), [1])
++
++    options: dict[str, Any] = dict(
++        allow_synthetic_tables=True,
++        dtype="half",
++        disable_log_stats=False,
++        async_scheduling=asynchronous,
++        max_model_len=8,
++        max_num_batched_tokens=32,
++        max_num_seqs=3,
++    )
++    if multiprocess:
++        options["worker_extension_cls"] = f"{__name__}.PoolingBarrier"
++    with Ranker(tmp_path, **options) as ranker:
++        from vllm.v1.engine.core_client import InprocClient, MPClient
++
++        assert ranker._client is not None
++        engine = ranker._client._llm.llm_engine
++        core = engine.engine_core
++        assert isinstance(core, MPClient if multiprocess else InprocClient)
++        assert engine.vllm_config.scheduler_config.async_scheduling is asynchronous
++        scheduler_name = "RankingAsyncScheduler" if asynchronous else "RankingScheduler"
++        assert engine.vllm_config.scheduler_config.get_scheduler_cls().__name__ == scheduler_name
++        assert "vllm_gr" not in engine.vllm_config.additional_config
++        with pytest.raises(ValueError, match="uid"):
++            ranker.rank([a, invalid])
++        # Preserve the batch maxima when checking order and cancellation.
++        reference = {out.request_id: out.scores for out in ranker.rank([a, b, c])}
++        singleton_b = ranker.rank([b])[0].scores
++        assert abs(reference["a"][0] - reference["a"][1]) > 0.004
++        for batch in ([a, b, c], [c, b, a]):
++            for row, result in zip(batch, ranker.rank(batch), strict=True):
++                assert result.request_id == row.request_id
++                assert result.candidate_ids == tuple(row.candidate_ids)
++                assert result.scores == pytest.approx(reference[row.request_id], abs=0.002)
++        _check_native_admission(engine, ranker)
++        if multiprocess:
++            # Exercise D2H, EngineCore error transport and the offline processor.
++            engine.collective_rpc("corrupt_one_score", args=(len(b.candidate_ids),))
++            good, failed = ranker.rank([a, b])
++            assert good.request_id == "a" and good.error is None
++            assert good.scores == pytest.approx(reference["a"], abs=0.002)
++            assert failed.request_id == "b" and failed.candidate_ids == b.candidate_ids
++            assert failed.error == "non_finite_scores" and failed.scores == ()
++            assert not engine.has_unfinished_requests()
++            _abort_batch(engine, ranker, [a, b], ["b"], reference, barrier=tmp_path)
++            assert ranker.rank([b])[0].scores == pytest.approx(singleton_b, abs=0.002)
++            assert engine.engine_core is core
++        # Negative control: frontend registration disappears, but the actual
++        # core still receives both ADDs and executes the cancelled rows.
++        with patch.object(core, "abort_requests", return_value=None):
++            with pytest.raises(AssertionError, match="EngineCore executed a cancelled request"):
++                _abort_batch(engine, ranker, [a, c, b], ["a", "c"], reference)
++        for cancelled in (["a"], ["c"], ["a", "c"]):
++            surviving = [row for row in (a, c, b) if row.request_id not in cancelled]
++            expected = {out.request_id: out.scores for out in ranker.rank(surviving)}
++            _abort_batch(engine, ranker, [a, c, b], cancelled, expected)
++            assert ranker.rank([b])[0].scores == pytest.approx(singleton_b, abs=0.002)
++            assert ranker._client._llm.llm_engine.engine_core is core
++
++        interrupt = asyncio.CancelledError if multiprocess else KeyboardInterrupt
++
++        def interrupt_step() -> None:
++            assert engine.get_num_unfinished_requests() == 1
++            raise interrupt()
++
++        with patch.object(engine, "step", interrupt_step), pytest.raises(interrupt):
++            ranker.rank([a])
++        with pytest.raises(RuntimeError, match="closed"):
++            ranker.rank([b])
++        ranker.shutdown()
+diff --git a/tests/v1/engine/test_hstu_pooling_scheduler.py b/tests/v1/engine/test_hstu_pooling_scheduler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4b5c25b2ff12a895d27cb75dfdd786965d68a7b
+--- /dev/null
++++ b/tests/v1/engine/test_hstu_pooling_scheduler.py
+@@ -0,0 +1,656 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++# mypy: disallow_untyped_decorators=False
++
++"""Abort requests between native pooling admission and delivery of the scores."""
++
++import asyncio
++import itertools
++from functools import partial
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++import torch
++
++from vllm_gr.engine.ranking import validate_ranking_submission
++from vllm_gr.models.adapters.hstu import select_candidate_scores
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l2, pytest.mark.usefixtures("hstu_provider")]
++
++
++def _pooling_config(path: Path, max_model_len: int = 64) -> Any:
++    pytest.importorskip("vllm")
++    from transformers import BertConfig
++    from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
++
++    # Use a local pooling config so host components need no HSTU CUDA backend.
++    BertConfig(
++        architectures=["BertModel"],
++        hidden_size=32,
++        num_attention_heads=1,
++        intermediate_size=64,
++        num_hidden_layers=1,
++        max_position_embeddings=64,
++    ).save_pretrained(path)
++    return VllmConfig(
++        model_config=ModelConfig(
++            model=str(path),
++            runner="pooling",
++            skip_tokenizer_init=True,
++            max_model_len=max_model_len,
++            enforce_eager=True,
++            dtype="half",
++        ),
++        cache_config=CacheConfig(enable_prefix_caching=False),
++        scheduler_config=SchedulerConfig(
++            runner_type="pooling",
++            max_model_len=max_model_len,
++            is_encoder_decoder=False,
++            max_num_batched_tokens=max_model_len,
++            max_num_seqs=4,
++            enable_chunked_prefill=False,
++        ),
++    )
++
++
++def _scheduler(path: Path, asynchronous: bool) -> Any:
++    config = _pooling_config(path)
++    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
++    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
++
++    from vllm_gr.v1.core.sched.ranking_scheduler import (
++        RankingAsyncScheduler,
++        RankingScheduler,
++    )
++
++    # CPU platform defaults may disable asynchronous execution. Exercise both
++    # host state machines directly, without instantiating a model executor.
++    config.scheduler_config.async_scheduling = asynchronous
++    config.cache_config.block_size = 16
++    config.cache_config.num_gpu_blocks = 8
++    layer = FullAttentionManager.layer_config(
++        AttentionSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16)
++    )
++    cache = KVCacheConfig(
++        num_blocks=8,
++        kv_cache_tensors=[],
++        kv_cache_groups=[KVCacheGroup.from_layers({"layer": layer})],
++    )
++    cls = RankingAsyncScheduler if asynchronous else RankingScheduler
++    return cls(
++        vllm_config=config,
++        kv_cache_config=cache,
++        block_size=16,
++        structured_output_manager=SimpleNamespace(should_advance=lambda _: False),
++        include_finished_set=True,
++    )
++
++
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++def test_native_step_combines_mixed_histories_and_candidate_counts(
++    tmp_path: Path, asynchronous: bool
++) -> None:
++    scheduler = _scheduler(tmp_path, asynchronous)
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.outputs import ModelRunnerOutput
++    from vllm.v1.request import Request
++
++    # Equal raw lengths with different K, then distinct raw and folded lengths.
++    rows = [("a", [1, 4097, 3], 1), ("b", [1, 2, 3], 3), ("c", [4, 4097, 5, 4097, 2, 1], 2)]
++    for key, tokens, count in rows:
++        params = PoolingParams(
++            task="token_classify",
++            use_activation=False,
++            extra_kwargs={"uid": 7, "candidate_count": count},
++        )
++        scheduler.add_request(
++            Request(
++                request_id=key, prompt_token_ids=tokens, sampling_params=None, pooling_params=params
++            )
++        )
++    step = scheduler.schedule()
++    assert step.num_scheduled_tokens == {"a": 3, "b": 3, "c": 6}
++    metadata = {row.req_id: row.pooling_params.extra_kwargs for row in step.scheduled_new_reqs}
++    keys = ["c", "a", "b"]
++    pooled = select_candidate_scores(
++        torch.arange(12, dtype=torch.float32).view(-1, 1),
++        [6, 3, 3],
++        [metadata[key] for key in keys],
++    )
++    reply = scheduler.update_from_output(
++        step, ModelRunnerOutput(req_ids=keys, pooler_output=pooled)
++    )[0]
++    assert {out.request_id: out.pooling_output.flatten().tolist() for out in reply.outputs} == {
++        "a": [8],
++        "b": [9, 10, 11],
++        "c": [4, 5],
++    }
++    assert not scheduler.requests
++
++
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++@pytest.mark.parametrize(
++    "cancelled", [(), ("a",), ("b",), ("a", "b")], ids=["none", "first", "last", "all"]
++)
++def test_inflight_pooling_completion(
++    tmp_path: Path, asynchronous: bool, cancelled: tuple[str, ...]
++) -> None:
++    scheduler = _scheduler(tmp_path, asynchronous)
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.outputs import ModelRunnerOutput
++    from vllm.v1.request import Request, RequestStatus
++
++    candidates = {"a": [3, 4, 3], "b": [4, 3, 4]}
++    expected = {"a": [0.25, 0.5, 0.25], "b": [0.75, 0.125, 0.75]}
++    metadata = {key: {"uid": uid, "candidate_count": 3} for uid, key in enumerate(candidates)}
++    requests = {
++        key: Request(
++            request_id=key,
++            prompt_token_ids=[11, 4097, *items],
++            sampling_params=None,
++            pooling_params=PoolingParams(
++                task="token_classify", use_activation=False, extra_kwargs=metadata[key].copy()
++            ),
++        )
++        for key, items in candidates.items()
++    }
++    for request in requests.values():
++        scheduler.add_request(request)
++    step = scheduler.schedule()
++    assert step.num_scheduled_tokens == {"a": 5, "b": 5}
++    admitted = {row.req_id: row for row in step.scheduled_new_reqs}
++    assert set(admitted) == set(requests)
++    for key, row in admitted.items():
++        assert row.prompt_token_ids == [11, 4097, *candidates[key]]
++        assert row.pooling_params.extra_kwargs == metadata[key]
++    assert all(r.num_output_placeholders == 0 for r in requests.values())
++    if asynchronous:
++        assert scheduler.schedule().total_num_scheduled_tokens == 0
++
++    # The copy is still in flight. Both rows return, even if one or both
++    # requests have since been cancelled. Reverse execution order deliberately.
++    if cancelled:
++        scheduler.finish_requests(cancelled, RequestStatus.FINISHED_ABORTED)
++    keys = ["b", "a"]
++    scores = torch.tensor([[-1, -1, *expected[key]] for key in keys]).reshape(-1, 1)
++    pooled = select_candidate_scores(
++        scores, [5, 5], [admitted[key].pooling_params.extra_kwargs for key in keys]
++    )
++    reply = scheduler.update_from_output(
++        step, ModelRunnerOutput(req_ids=keys, pooler_output=pooled)
++    )[0]
++    assert reply.finished_requests == set(requests)
++    live = set(requests).difference(cancelled)
++    assert len(reply.outputs) == len(live)
++    assert {output.request_id for output in reply.outputs} == live
++    for output in reply.outputs:
++        key = output.request_id
++        assert output.finished and not output.new_token_ids
++        assert output.pooling_output is not None
++        assert output.pooling_output[:, 0].tolist() == expected[key]
++    for key, request in requests.items():
++        assert request.status == (
++            RequestStatus.FINISHED_ABORTED if key in cancelled else RequestStatus.FINISHED_STOPPED
++        )
++    assert not scheduler.requests
++    cleanup = scheduler.schedule()
++    assert cleanup.finished_req_ids == set(requests)
++    assert cleanup.total_num_scheduled_tokens == 0
++    assert not scheduler.update_from_output(cleanup, ModelRunnerOutput(req_ids=[]))
++    assert not scheduler.schedule().finished_req_ids
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++@pytest.mark.parametrize("defect", ["missing", "null", "truncated", "nan", "inf", "-inf"])
++def test_completion_checks_all_live_rows_before_mutation(
++    tmp_path: Path, asynchronous: bool, defect: str
++) -> None:
++    scheduler = _scheduler(tmp_path, asynchronous)
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.outputs import ModelRunnerOutput
++    from vllm.v1.request import Request, RequestStatus
++
++    rows = [
++        Request(
++            request_id=key,
++            prompt_token_ids=[2, 1],
++            sampling_params=None,
++            pooling_params=PoolingParams(
++                task="token_classify",
++                use_activation=False,
++                extra_kwargs={"uid": i, "candidate_count": 2},
++            ),
++        )
++        for i, key in enumerate(("a", "b", "cancel"))
++    ]
++    for row in rows:
++        scheduler.add_request(row)
++    step = scheduler.schedule()
++    assert set(step.num_scheduled_tokens) == {"a", "b", "cancel"}
++    scheduler.finish_requests("cancel", RequestStatus.FINISHED_ABORTED)
++    good = torch.tensor([[0.25], [0.5]])
++    if defect in ("missing", "null", "truncated"):
++        from unittest.mock import patch
++
++        ids = ["a"] if defect == "missing" else ["a", "b"]
++        output = ModelRunnerOutput(
++            req_ids=ids, pooler_output=[good, None] if defect == "null" else [good]
++        )
++        before = [(r.status, r.num_in_flight_tokens, r.num_computed_tokens) for r in rows]
++        with patch.object(scheduler, "finish_requests", wraps=scheduler.finish_requests) as finish:
++            with pytest.raises(RuntimeError, match="missing ranking scores.*b"):
++                scheduler.update_from_output(step, output)
++            finish.assert_not_called()
++        assert before == [(r.status, r.num_in_flight_tokens, r.num_computed_tokens) for r in rows]
++        assert set(scheduler.requests) == {"a", "b"}
++        # Retrying the same step after B is cancelled must preserve A.
++        scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
++        reply = scheduler.update_from_output(step, output)[0]
++        assert [out.request_id for out in reply.outputs] == ["a"]
++    else:
++        bad = torch.tensor([[0.25], [float(defect)]])
++        output = ModelRunnerOutput(req_ids=["cancel", "b", "a"], pooler_output=[None, bad, good])
++        reply = scheduler.update_from_output(step, output)[0]
++        assert len(reply.outputs) == 2
++        failure = next(out for out in reply.outputs if out.request_id == "b")
++        assert failure.error.code == "non_finite_scores"
++        assert failure.pooling_output.shape == (0, 1)
++        assert rows[1].status == RequestStatus.FINISHED_ERROR
++    success = next(out for out in reply.outputs if out.request_id == "a")
++    assert success.error is None and torch.equal(success.pooling_output, good)
++    assert rows[0].status == RequestStatus.FINISHED_STOPPED
++    assert rows[2].status == RequestStatus.FINISHED_ABORTED
++    assert not scheduler.requests
++    assert reply.finished_requests == {"a", "b", "cancel"}
++
++
++def _ranking_config() -> Any:
++    return SimpleNamespace(
++        model_config=SimpleNamespace(
++            runner_type="pooling",
++            architecture="HSTUForCausalLM",
++            hf_config=HSTUConfig(),
++            max_model_len=8,
++        ),
++        parallel_config=SimpleNamespace(
++            local_engines_only=False, data_parallel_size=2, data_parallel_size_local=1
++        ),
++        lora_config=None,
++    )
++
++
++def test_prebuilt_admission_uses_resolved_limits() -> None:
++    config = _ranking_config()
++    params = SimpleNamespace(task="token_classify", extra_kwargs={"uid": 1, "candidate_count": 1})
++    # Nine raw tokens fold to five positions, well within the checkpoint limit.
++    request = SimpleNamespace(prompt_token_ids=[1, 4097] * 4 + [2], pooling_params=params)
++    with pytest.raises(ValueError, match="max_model_len"):
++        validate_ranking_submission(config, request)
++    request.prompt_token_ids = [2]
++    request.sampling_params = object()
++    with pytest.raises(ValueError, match="sampling_params"):
++        validate_ranking_submission(config, request)
++    request.sampling_params = None
++    for rank in (-1, 2, True, 0.5):
++        request.data_parallel_rank = rank
++        with pytest.raises(ValueError, match="data_parallel_rank"):
++            validate_ranking_submission(config, request)
++    request.data_parallel_rank = 1
++    validate_ranking_submission(config, request)
++    config.parallel_config.local_engines_only = True
++    with pytest.raises(ValueError, match="data_parallel_rank"):
++        validate_ranking_submission(config, request)
++    request.data_parallel_rank = None
++    validate_ranking_submission(config, request)
++
++
++def test_prebuilt_ranking_requires_a_completion_route() -> None:
++    config = _ranking_config()
++    params = SimpleNamespace(task="token_classify", extra_kwargs={"uid": 1, "candidate_count": 1})
++    request = SimpleNamespace(prompt_token_ids=[2], pooling_params=params, client_index=1)
++    with pytest.raises(ValueError, match="client_index"):
++        validate_ranking_submission(config, request, sync_frontend=True)
++    validate_ranking_submission(config, request, sync_frontend=False)
++    request.client_index = 0
++    request.abort_immediately = True
++    with pytest.raises(ValueError, match="abort_immediately"):
++        validate_ranking_submission(config, request)
++    request.abort_immediately = False
++    request.mm_features = [object()]
++    with pytest.raises(ValueError, match="mm_features"):
++        validate_ranking_submission(config, request)
++    request.mm_features = []
++    validate_ranking_submission(config, request, sync_frontend=True)
++
++
++@pytest.fixture
++def frontend(tmp_path: Path, request: pytest.FixtureRequest) -> Any:
++    ranking = _ranking_config()
++    config = _pooling_config(tmp_path, ranking.model_config.max_model_len)
++    from vllm.v1.engine.async_llm import AsyncLLM
++    from vllm.v1.engine.input_processor import InputProcessor
++    from vllm.v1.engine.output_processor import OutputProcessor
++
++    from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
++
++    apply_async_llm_patches()
++    processor = InputProcessor(config)
++    request.addfinalizer(processor.renderer.shutdown)
++    ranking.cache_config = config.cache_config
++    output = OutputProcessor(tokenizer=None, collect_stats=False)
++    engine = SimpleNamespace(
++        vllm_config=ranking,
++        model_config=config.model_config,
++        input_processor=processor,
++        renderer=processor.renderer,
++        get_supported_tasks=lambda: ("token_classify",),
++        output_processor=output,
++        engine_core=SimpleNamespace(add_request=Mock(), add_request_async=AsyncMock()),
++        check_admission=Mock(),
++        errored=False,
++        _dp_lora_manager=SimpleNamespace(ensure_loaded=AsyncMock()),
++        _run_output_handler=Mock(),
++        log_requests=False,
++    )
++    engine.output_processor.add_request = Mock(wraps=output.add_request)
++    engine._add_request = partial(AsyncLLM._add_request, engine)
++    return engine
++
++
++def _assert_no_submission(frontend: Any) -> None:
++    frontend.output_processor.add_request.assert_not_called()
++    assert frontend.output_processor.get_num_unfinished_requests() == 0
++    assert not frontend.output_processor.parent_requests
++    frontend.engine_core.add_request.assert_not_called()
++    frontend.engine_core.add_request_async.assert_not_called()
++
++
++def _complete_submission(frontend: Any, tokens: list[int], queue: Any = None) -> Any:
++    from vllm.v1.engine import EngineCoreOutput, FinishReason
++
++    core = frontend.engine_core
++    submit = core.add_request_async if queue is not None else core.add_request
++    submit.assert_called_once()
++    request = submit.call_args.args[0]
++    assert request.prompt_token_ids == tokens
++    assert request.pooling_params.task == "token_classify"
++    processor = frontend.output_processor
++    assert processor.get_num_unfinished_requests() == 1
++    output = EngineCoreOutput(
++        request_id=request.request_id,
++        new_token_ids=[],
++        pooling_output=torch.ones(request.pooling_params.extra_kwargs["candidate_count"], 1),
++        finish_reason=FinishReason.STOP,
++    )
++    outputs = processor.process_outputs([output]).request_outputs
++    if queue is None:
++        (result,) = outputs
++    else:
++        assert not outputs
++        result = queue.get_nowait()
++    assert result.finished and result.prompt_token_ids == tokens
++    assert processor.get_num_unfinished_requests() == 0
++    return result
++
++
++def _submit(frontend: Any, asynchronous: bool, *args: Any, **kwargs: Any) -> Any:
++    from vllm.v1.engine.async_llm import AsyncLLM
++    from vllm.v1.engine.llm_engine import LLMEngine
++
++    if asynchronous:
++        frontend.get_supported_tasks = AsyncMock(return_value=("token_classify",))
++        return asyncio.run(AsyncLLM.add_request(frontend, *args, **kwargs))
++    LLMEngine.add_request(frontend, *args, **kwargs)
++    return None
++
++
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++def test_raw_token_layout_must_survive_native_rendering(frontend: Any, asynchronous: bool) -> None:
++    from vllm.exceptions import VLLMValidationError
++    from vllm.pooling_params import PoolingParams
++
++    submit = partial(_submit, frontend, asynchronous)
++    prompt = {"prompt_token_ids": [1, 4097, 2]}
++    params = PoolingParams(extra_kwargs={"uid": 1, "candidate_count": 1})
++    with pytest.raises(VLLMValidationError, match="ranking prompt"):
++        submit(
++            request_id="singleton",
++            prompt=prompt,
++            params=params,
++            tokenization_kwargs={"truncate_prompt_tokens": 1, "truncation_side": "right"},
++        )
++    # Removing one token leaves an odd history. Also exercise positional kwargs.
++    with pytest.raises(VLLMValidationError, match="ranking prompt"):
++        submit("odd", prompt, params, None, None, {"truncate_prompt_tokens": 2})
++    # The HF alias can leave another well-formed row with a different candidate.
++    with pytest.raises(VLLMValidationError, match="ranking prompt"):
++        submit(
++            "other-candidate",
++            {"prompt_token_ids": [1, 4097, 3, 4097, 2]},
++            params,
++            tokenization_kwargs={"truncation": True, "max_length": 3, "truncation_side": "right"},
++        )
++    _assert_no_submission(frontend)
++    assert prompt["prompt_token_ids"] == [1, 4097, 2]
++    assert params.task is None
++    queue = submit("valid", prompt, params, tokenization_kwargs={"truncate_prompt_tokens": 3})
++    _complete_submission(frontend, [1, 4097, 2], queue)
++
++
++@pytest.mark.parametrize("tokens", [[1, 4097, 2], [1, 4097, 3, 4097, 2]])
++def test_offline_encode_preserves_ranking_layout(frontend: Any, tokens: list[int]) -> None:
++    from vllm.entrypoints.llm import LLM
++    from vllm.entrypoints.pooling.classify.io_processor import TokenClassifyIOProcessor
++    from vllm.exceptions import VLLMValidationError
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.engine.llm_engine import LLMEngine
++
++    # Keep native encode, rendering, registration and output processing. Only
++    # replace engine startup and model execution with the host fixture.
++    frontend.vllm_config.model_config.is_encoder_decoder = False
++    frontend.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=1)
++    frontend.add_request = partial(LLMEngine.add_request, frontend)
++    frontend.has_unfinished_requests = frontend.output_processor.has_unfinished_requests
++    frontend.step = lambda: [_complete_submission(frontend, tokens)]
++    llm: Any = LLM.__new__(LLM)
++    llm.llm_engine = frontend
++    llm.request_counter = itertools.count()
++    llm.runner_type = "pooling"
++    llm.supported_tasks = ("token_classify",)
++    llm.pooling_task = "token_classify"
++    llm.pooling_io_processors = {
++        "token_classify": TokenClassifyIOProcessor(frontend.vllm_config, frontend.renderer, None)
++    }
++    llm._executor = frontend.renderer._executor
++    prompt = {"prompt_token_ids": tokens.copy()}
++    params = PoolingParams(extra_kwargs={"uid": 1, "candidate_count": 1})
++    encode = partial(llm.encode, prompt, params, pooling_task="token_classify", use_tqdm=False)
++    with pytest.raises(VLLMValidationError, match="ranking prompt"):
++        encode(
++            tokenization_kwargs={
++                "truncate_prompt_tokens": len(tokens) - 2,
++                "truncation_side": "right",
++            }
++        )
++    _assert_no_submission(frontend)
++    assert prompt["prompt_token_ids"] == tokens and params.task is None
++    (output,) = encode(tokenization_kwargs={"truncate_prompt_tokens": len(tokens)})
++    assert output.finished and output.prompt_token_ids == tokens
++
++
++def _prebuilt(key: str, count: int = 1, rank: int | None = None) -> Any:
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.engine import EngineCoreRequest
++
++    return EngineCoreRequest(
++        request_id=key,
++        prompt_token_ids=[3] * count,
++        mm_features=None,
++        sampling_params=None,
++        pooling_params=PoolingParams(
++            task="token_classify", extra_kwargs={"uid": 1, "candidate_count": count}
++        ),
++        arrival_time=0.0,
++        lora_request=None,
++        cache_salt=None,
++        data_parallel_rank=rank,
++    )
++
++
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++@pytest.mark.parametrize("prebuilt", [False, True], ids=["raw", "prebuilt"])
++@pytest.mark.parametrize("mode", ["cache_query", "score_doc"])
++def test_late_interaction_rejected_before_registration(
++    frontend: Any, asynchronous: bool, prebuilt: bool, mode: str
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++    from vllm.pooling_params import LateInteractionParams
++
++    request = _prebuilt("rank", count=2)
++    prompt = request if prebuilt else {"prompt_token_ids": request.prompt_token_ids}
++    params = request.pooling_params
++    params.late_interaction_params = LateInteractionParams(
++        mode=mode, query_key="q", query_uses=1 if mode == "cache_query" else None
++    )
++    with pytest.raises(VLLMValidationError, match="late_interaction_params"):
++        _submit(frontend, asynchronous, "rank", prompt, params)
++    _assert_no_submission(frontend)
++
++    params.late_interaction_params = None
++    queue = _submit(frontend, asynchronous, "rank", prompt, params)
++    result = _complete_submission(frontend, [3, 3], queue)
++    torch.testing.assert_close(result.outputs.data, torch.ones(2, 1, dtype=torch.float32))
++
++
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++@pytest.mark.parametrize(
++    "defect",
++    [
++        "token_classify",
++        "sampling_params",
++        "max_model_len",
++        "mm_features",
++        "abort_immediately",
++        "lora_request",
++    ],
++)
++def test_prebuilt_request_rejected_before_registration(
++    frontend: Any, asynchronous: bool, defect: str
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++    from vllm.sampling_params import SamplingParams
++
++    bad = _prebuilt("bad", count=9 if defect == "max_model_len" else 1)
++    if defect == "token_classify":
++        bad.pooling_params.task = None
++    elif defect == "sampling_params":
++        bad.sampling_params = SamplingParams(n=1, detokenize=False)
++    elif defect == "mm_features":
++        from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
++
++        bad.mm_features = [
++            MultiModalFeatureSpec(
++                data=None, modality="image", identifier="image", mm_position=PlaceholderRange(0, 1)
++            )
++        ]
++    elif defect == "abort_immediately":
++        bad.abort_immediately = True
++    elif defect == "lora_request":
++        from vllm.lora.request import LoRARequest
++
++        bad.lora_request = LoRARequest("adapter", 1, "adapter-path")
++    with pytest.raises(VLLMValidationError, match=defect):
++        _submit(frontend, asynchronous, "bad", bad, bad.pooling_params)
++    _assert_no_submission(frontend)
++    valid = _prebuilt("valid", count=8)
++    if defect == "mm_features":
++        valid.mm_features = []
++    queue = _submit(frontend, asynchronous, "valid", valid, valid.pooling_params)
++    _complete_submission(frontend, [3] * 8, queue)
++
++
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++def test_prebuilt_client_index_is_owned_by_frontend(frontend: Any, asynchronous: bool) -> None:
++    from vllm.exceptions import VLLMValidationError
++
++    request = _prebuilt("route")
++    request.client_index = 1
++    if not asynchronous:
++        with pytest.raises(VLLMValidationError, match="client_index"):
++            _submit(frontend, False, "route", request, request.pooling_params)
++        _assert_no_submission(frontend)
++        request.client_index = 0
++    # AsyncMPClient assigns its own index at handoff.
++    queue = _submit(frontend, asynchronous, "route", request, request.pooling_params)
++    _complete_submission(frontend, [3], queue)
++
++
++@pytest.mark.parametrize("local_only", [False, True], ids=["global", "local"])
++@pytest.mark.parametrize("rank", [None, 0, 1], ids=["auto", "first", "second"])
++def test_prebuilt_routing_uses_managed_engines(
++    frontend: Any, local_only: bool, rank: int | None
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++    from vllm.v1.engine.core_client import DPLBAsyncMPClient
++
++    parallel = frontend.vllm_config.parallel_config
++    parallel.local_engines_only = local_only
++    if local_only:
++        parallel.data_parallel_size = 4
++        parallel.data_parallel_size_local = 2
++    # Run the native routing decision with two engines and a busier first engine.
++    client = SimpleNamespace(
++        core_engines=[b"a", b"b"],
++        lb_engines=[[0, 2, 0.0], [0, 0, 0.0]],
++        engine_inflight={b"a": 0, b"b": 0},
++        client_count=1,
++        eng_start_index=0,
++        streaming_reqs=set(),
++        reqs_in_flight={},
++    )
++    frontend.engine_core.add_request_async.side_effect = partial(
++        DPLBAsyncMPClient.get_core_engine_for_request, client
++    )
++    for invalid in (-1, 2):
++        bad = _prebuilt("bad", rank=invalid)
++        with pytest.raises(VLLMValidationError, match="data_parallel_rank"):
++            _submit(frontend, True, "bad", bad, bad.pooling_params)
++        _assert_no_submission(frontend)
++        assert not client.reqs_in_flight
++    valid = _prebuilt("valid", rank=rank)
++    queue = _submit(frontend, True, "valid", valid, valid.pooling_params)
++    assert valid.data_parallel_rank == rank
++    assert client.reqs_in_flight == {valid.request_id: b"a" if rank == 0 else b"b"}
++    _complete_submission(frontend, [3], queue)
++
++
++@pytest.mark.parametrize("async_frontend", [False, True])
++def test_bad_metadata_never_reaches_native_frontend_registration(async_frontend: bool) -> None:
++    pytest.importorskip("vllm")
++    from vllm.exceptions import VLLMValidationError
++    from vllm.pooling_params import PoolingParams
++
++    from vllm_gr.v1.engine.beam_session_client import (
++        async_llm_add_request,
++        llm_engine_add_request,
++    )
++
++    model = SimpleNamespace(
++        runner_type="pooling", architecture="HSTUForCausalLM", hf_config=HSTUConfig()
++    )
++    # No output processor or core is installed. A handoff would fail this test.
++    engine = SimpleNamespace(vllm_config=SimpleNamespace(model_config=model))
++    params = PoolingParams(
++        task="token_classify", use_activation=False, extra_kwargs={"uid": -1, "candidate_count": 1}
++    )
++    with pytest.raises(VLLMValidationError, match="uid"):
++        if async_frontend:
++            request = SimpleNamespace(request_id="bad", prompt_token_ids=[1], pooling_params=params)
++            asyncio.run(async_llm_add_request(engine, request, None, None, 0, None))
++        else:
++            llm_engine_add_request(engine, "bad", {"prompt_token_ids": [1]}, params)
+diff --git a/tests/v1/engine/test_hstu_scheduler.py b/tests/v1/engine/test_hstu_scheduler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..589c99cb354d38544ad288ac63bd3ac4808a136c
+--- /dev/null
++++ b/tests/v1/engine/test_hstu_scheduler.py
+@@ -0,0 +1,100 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""HSTU request validation and worker batch constraints."""
++
++from types import SimpleNamespace
++
++import pytest
++
++from vllm_gr.models.adapters.hstu import (
++    HSTUWorkerAdapter,
++    RankingRow,
++    validate_native_request,
++    validate_request,
++)
++from vllm_gr.models.config.hstu import HSTUConfig
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++def test_complete_prompt_and_candidate_suffix() -> None:
++    cfg = HSTUConfig(max_seq_len=5, action_weights=[1, 4])
++    assert validate_request(cfg, [0], {"uid": 0, "candidate_count": 1}) == (0, 1)
++    assert validate_request(
++        cfg, [1, 4096, 4095, 4101, 8, 0, 8], {"uid": 1023, "candidate_count": 3}
++    ) == (1023, 3)
++
++
++@pytest.mark.parametrize("uid", [-1, 1024, True, [1], 1.0, None, "1"])
++def test_invalid_user(uid: object) -> None:
++    with pytest.raises(ValueError, match="uid"):
++        validate_request(HSTUConfig(), [5], {"uid": uid, "candidate_count": 1})
++
++
++@pytest.mark.parametrize("count", [0, -1, True, 3, [1], 1.0, None, "1"])
++def test_invalid_candidate_count(count: object) -> None:
++    with pytest.raises(ValueError, match="candidate_count"):
++        validate_request(HSTUConfig(), [5], {"uid": 0, "candidate_count": count})
++
++
++@pytest.mark.parametrize(
++    "tokens,reason",
++    [
++        ([1, 4], "item/action"),
++        ([-1, 4096, 7], "item ID"),
++        ([5, 4097, 4096, 4097, 0], "item ID"),
++        ([1, 4096, 4096], "item ID"),
++        ([1, 4095, 0], "action mask"),
++        ([1, 4098, 0], "action mask"),
++        ([True], "integers"),
++        ([1, 4097, 1, 4097, 1, 4097, 2], "max_position_embeddings"),
++    ],
++)
++def test_token_boundaries(tokens: list[int], reason: str) -> None:
++    with pytest.raises(ValueError, match=reason):
++        validate_request(
++            HSTUConfig(max_seq_len=3, action_weights=[1, 4]),
++            tokens,
++            {"uid": 1, "candidate_count": 1},
++        )
++
++
++def test_missing_parameters_are_never_warmup() -> None:
++    with pytest.raises(ValueError, match="extra_kwargs"):
++        validate_request(HSTUConfig(), [1], None)
++
++
++def test_execution_order_is_the_native_row_order() -> None:
++    rows = [RankingRow(42, 3), RankingRow(17, 3)]
++    batch = HSTUWorkerAdapter().batch_inputs(rows[::-1], (0, 7, 14))["ranking_batch"]
++    assert batch.uids == (17, 42)
++    assert batch.candidate_num == (3, 3)
++    assert batch.query_start_loc == (0, 7, 14)
++
++
++@pytest.mark.parametrize("length,count", [(7, 1), (9, 3), (4, 2), (1, 1)])
++def test_native_batch_preserves_variable_rows(length: int, count: int) -> None:
++    rows = [RankingRow(1, 3), RankingRow(2, count)]
++    offsets = (0, 7, 7 + length)
++    batch = HSTUWorkerAdapter().batch_inputs(rows, offsets)["ranking_batch"]
++    assert batch.uids == (1, 2)
++    assert batch.candidate_num == (3, count)
++    assert batch.query_start_loc == offsets
++
++
++@pytest.mark.parametrize("history,count", [(0, 1), (0, 3), (1, 1), (2, 3)])
++def test_native_validation_accepts_variable_lengths(history: int, count: int) -> None:
++    config = HSTUConfig()
++    tokens = [1, 4097] * history + [8] * count
++    params = SimpleNamespace(
++        task="token_classify", extra_kwargs={"uid": 7, "candidate_count": count}
++    )
++    prompt = {"prompt_token_ids": tokens}
++    request = SimpleNamespace(prompt_token_ids=tokens, pooling_params=params)
++    validate_native_request(config, prompt, params)
++    validate_native_request(config, request)
++    params.extra_kwargs["uid"] = -1
++    with pytest.raises(ValueError, match="uid"):
++        validate_native_request(config, request)
+diff --git a/tests/v1/worker/test_hstu_pooling_accuracy.py b/tests/v1/worker/test_hstu_pooling_accuracy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b9e2b5487e52ce24c19a529d20ea060b2388449
+--- /dev/null
++++ b/tests/v1/worker/test_hstu_pooling_accuracy.py
+@@ -0,0 +1,127 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""Check scores and stable Top-K positions against independent HSTU references."""
++
++import json
++import math
++import os
++from collections.abc import Sequence
++from pathlib import Path
++
++import pytest
++import torch
++
++from vllm_gr.entrypoints.ranking import Ranker, RankingRequest
++from vllm_gr.models.adapters.hstu import HSTUFeatures, select_candidate_scores
++
++
++def _check_scores(
++    actual: Sequence[float], expected: Sequence[float], k: int, atol: float, rtol: float
++) -> None:
++    # Compare positions because a repeated item can occupy multiple Top-K slots.
++    def top_positions(scores: Sequence[float]) -> list[int]:
++        return sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:k]
++
++    assert all(math.isfinite(s) and 0 <= s <= 1 for s in actual)
++    assert actual == pytest.approx(expected, abs=atol, rel=rtol)
++    assert top_positions(actual) == top_positions(expected), "Top-K positions differ"
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_candidate_pooling_preserves_close_scores_and_tied_positions() -> None:
++    pytest.importorskip("vllm")
++    from vllm_gr.models.model.hstu import HSTUPredictionHead
++
++    # Two history events and candidates [42, 17, 42]. The middle candidate
++    # should win even though BF16 sigmoid rounds all three to the same value.
++    logits = torch.tensor([1.0078125, 1.015625, 1.0078125], dtype=torch.bfloat16)
++    # Bypass the distributed layer setup, keeping the production forward
++    # (including the placement of its cast relative to sigmoid).
++    head = HSTUPredictionHead.__new__(HSTUPredictionHead)
++    torch.nn.Module.__init__(head)
++    head._item_embedding_mlp = torch.nn.Identity()
++    head._multitask_module = torch.nn.Module()
++    head._multitask_module._prediction_module = torch.nn.Identity()
++    inputs = torch.full((7, 1), torch.nan, dtype=logits.dtype)
++    inputs[-3:, 0] = logits
++    scores = head(inputs, torch.ones_like(inputs))
++    assert scores.dtype == torch.float32
++    (pooled,) = select_candidate_scores(scores, [7], [{"uid": 7, "candidate_count": 3}])
++    assert pooled.dtype == torch.float32 and pooled.argmax().item() == 1
++    expected = [0.7325918, 0.7341195, 0.7325918]
++    _check_scores(pooled[:, 0].tolist(), expected, k=2, atol=1e-6, rtol=0.0)
++
++    # A score-only comparison at this tolerance misses the lost ordering.
++    with pytest.raises(AssertionError, match="Top-K"):
++        _check_scores(logits.sigmoid().tolist(), expected, k=2, atol=0.002, rtol=0.0)
++
++
++@pytest.mark.gpu_test
++@pytest.mark.model_test
++@pytest.mark.slow
++@pytest.mark.l4
++def test_hstu_pooling_matches_training_scores_and_top_k(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Compare singleton training scores with matching-shape batches in both orders."""
++    if not torch.cuda.is_available() or torch.version.hip is not None:
++        pytest.skip("requires CUDA and the HSTU attention extension")
++    model = os.environ.get("HSTU_MODEL_PATH", "")
++    path = os.environ.get("VLLM_GR_HSTU_REFERENCE", "")
++    if not model or not path:
++        pytest.skip("set HSTU_MODEL_PATH and VLLM_GR_HSTU_REFERENCE for training parity")
++    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "cuda")
++    reference = json.loads(Path(path).read_text(encoding="utf-8"))
++    k = reference["top_k"]
++    atol, rtol = reference["atol"], reference["rtol"]
++    assert type(k) is int and k > 0
++    assert all(math.isfinite(limit) and limit >= 0 for limit in (atol, rtol))
++
++    rows = reference.get(
++        "requests",
++        [
++            {"uid": 7, "history": [[11, 1], [18, 2]], "candidate_ids": [42, 17, 42]},
++            {"uid": 9, "history": [[21, 4]], "candidate_ids": [8]},
++            {"uid": 7, "history": [[11, 1], [18, 2]], "candidate_ids": [8, 31, 14]},
++        ],
++    )
++    a, b, c = [
++        RankingRequest(key, HSTUFeatures(row["uid"], row["history"]), row["candidate_ids"])
++        for key, row in zip("ABC", rows, strict=True)
++    ]
++    # C shares A's native shape and features, but differs only by candidates.
++    assert a.features == c.features
++    assert a.candidate_ids != c.candidate_ids
++    assert (len(a.features.history), len(a.candidate_ids)) == (
++        len(c.features.history),
++        len(c.candidate_ids),
++    )
++    assert (len(a.features.history), len(a.candidate_ids)) != (
++        len(b.features.history),
++        len(b.candidate_ids),
++    )
++    expected = reference["scores"]
++    for row in (a, b, c):
++        values = expected[row.request_id]
++        assert len(values) == len(row.candidate_ids) > 0
++        assert all(math.isfinite(value) and 0 <= value <= 1 for value in values)
++    for left, right in (("A", "C"), ("C", "A")):
++        assert expected[left] != pytest.approx(expected[right], abs=atol, rel=rtol)
++    limit = max(2 * len(r.features.history) + len(r.candidate_ids) for r in (a, b))
++    with Ranker(
++        model=model, max_model_len=limit, max_num_batched_tokens=3 * limit, max_num_seqs=3
++    ) as ranker:
++        for batch in ([a], [b], [c], [a, c], [c, a]):
++            results = ranker.rank(batch)
++            for request, output in zip(batch, results, strict=True):
++                assert output.request_id == request.request_id
++                assert output.candidate_ids == tuple(request.candidate_ids)
++                _check_scores(output.scores, expected[request.request_id], k, atol, rtol)
++            if len(batch) == 2:
++                # Moving just the scores must fail independently of the IDs.
++                for i, j in ((0, 1), (1, 0)):
++                    with pytest.raises(AssertionError):
++                        _check_scores(
++                            results[j].scores, expected[batch[i].request_id], k, atol, rtol
++                        )
+diff --git a/tests/v1/worker/test_hstu_ranking.py b/tests/v1/worker/test_hstu_ranking.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb4faabb08ba50a003e9cceb8dcf555eda246cba
+--- /dev/null
++++ b/tests/v1/worker/test_hstu_ranking.py
+@@ -0,0 +1,170 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""HSTU pooling preserves candidate positions without touching the sampler."""
++
++import weakref
++from types import SimpleNamespace as NS
++from typing import Any
++
++import numpy as np
++import pytest
++import torch
++
++from vllm_gr.models.adapters.hstu import (
++    HSTUWorkerAdapter,
++    RankingBatch,
++    select_candidate_scores,
++)
++from vllm_gr.models.config.hstu import HSTUConfig
++
++
++def _params(uid: int, count: int) -> dict[str, int]:
++    return {"uid": uid, "candidate_count": count}
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_forward_layout_rejects_changed_pooling_rows() -> None:
++    batch = RankingBatch((1, 3), (7, 9), (0, 3, 6))
++    scores = torch.arange(6, dtype=torch.float32).view(-1, 1)
++    params = [_params(7, 1), _params(9, 3)]
++    assert batch.candidate_slices == (slice(2, 3), slice(3, 6))
++    assert [r.flatten().tolist() for r in batch.pool(scores, [3, 3], params)] == [[2], [3, 4, 5]]
++    for changed in (params[::-1], [_params(7, 3), params[1]], [_params(8, 1), params[1]]):
++        with pytest.raises(ValueError, match="differs"):
++            batch.pool(scores, [3, 3], changed)
++    with pytest.raises(ValueError, match="differs"):
++        batch.pool(scores, [1, 5], params)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_ragged_last_k_preserves_duplicates_and_sigmoid_values() -> None:
++    scores = torch.tensor([0, 0, 0.5, 0.75, 0.5, 0, 0, 0, 0, 0.125]).view(-1, 1)
++    outputs = select_candidate_scores(scores, [5, 5], [_params(7, 3), _params(9, 1)])
++    assert [score.shape for score in outputs] == [(3, 1), (1, 1)]
++    assert outputs[0].flatten().tolist() == [0.5, 0.75, 0.5]
++    assert outputs[1].item() == 0.125
++    assert outputs[1].data_ptr() == scores[9:].data_ptr()
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l1
++@pytest.mark.parametrize(
++    "scores,params",
++    [
++        (torch.zeros(3, 1), [None]),
++        (torch.zeros(3, 1), []),
++        (torch.zeros(3, 1), [_params(0, 1), _params(1, 1)]),
++        (torch.zeros(1, 1), [_params(0, 1)]),
++        (torch.zeros(3), [_params(0, 1)]),
++        (torch.zeros(3, 2), [_params(0, 1)]),
++        (torch.zeros(3, 1, dtype=torch.int32), [_params(0, 1)]),
++    ],
++)
++def test_invalid_output_layout(scores: torch.Tensor, params: list[object]) -> None:
++    with pytest.raises(ValueError):
++        select_candidate_scores(scores, [3], params)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l1
++@pytest.mark.parametrize("count,reason", [(5, "candidate_count"), (2, "item/action")])
++def test_invalid_candidate_suffix(count: int, reason: str) -> None:
++    with pytest.raises(ValueError, match=reason):
++        select_candidate_scores(torch.zeros(3, 1), [3], [_params(0, count)])
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l1
++def test_hstu_worker_adapter_maps_validated_metadata() -> None:
++    adapter = HSTUWorkerAdapter()
++    assert adapter.pooling_task == "token_classify"
++    row = adapter.parse_request(HSTUConfig(), [11, 4097, 7], _params(13, 1))
++    assert row.uid == 13 and row.candidate_count == 1
++    assert adapter.dummy_inputs() == {"hstu_synthetic": True}
++    with pytest.raises(ValueError, match="extra_kwargs"):
++        adapter.parse_request(HSTUConfig(), [7], None)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l3
++def test_native_pooling_runner_uses_execution_order_and_profiles(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    pytest.importorskip("vllm")
++    from vllm.model_executor.models.interfaces_base import (
++        is_pooling_model,
++        is_text_generation_model,
++    )
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
++
++    from vllm_gr.models.model.hstu import HSTUForCausalLM, HSTUForPooling, HSTUPooler
++
++    assert isinstance(HSTUForPooling.ranking_worker_adapter, HSTUWorkerAdapter)
++    assert is_pooling_model(HSTUForPooling)
++    assert not is_text_generation_model(HSTUForPooling)
++    model = HSTUForPooling.__new__(HSTUForPooling)
++    torch.nn.Module.__init__(model)
++    model.pooler = HSTUPooler()
++    config: Any = NS(
++        model_config=NS(pooler_config=None, get_pooling_task=lambda tasks: tasks[0]),
++        scheduler_config=NS(max_num_seqs=2),
++    )
++    runner = PoolingRunner(model, config)
++    assert runner.supported_tasks == {"token_classify"}
++    # Stub only the base scorer. The pooling subclass must authorize its own output.
++    monkeypatch.setattr(
++        HSTUForCausalLM,
++        "_profile_ranking_forward",
++        lambda self, ids, positions: positions.float().view(-1, 1),
++    )
++    ids = torch.zeros(8, dtype=torch.long)
++    positions = torch.arange(8)
++    scores = model.forward(ids, positions, hstu_synthetic=True)
++    with pytest.raises(ValueError, match="stale HSTU"):
++        runner.dummy_pooler_run(scores.clone())
++    runner.dummy_pooler_run(scores)
++    with pytest.raises(ValueError, match="stale HSTU"):
++        runner.dummy_pooler_run(scores)
++
++    abandoned = model.forward(ids, positions, hstu_synthetic=True)
++    reference = weakref.ref(abandoned)
++    del abandoned
++    assert reference() is None
++    with pytest.raises(ValueError, match="stale HSTU"):
++        runner.dummy_pooler_run(scores.clone())
++
++    for i, count in enumerate((3, 1)):
++        params = PoolingParams(task="token_classify", extra_kwargs=_params(i, count))
++        runner.add_request(str(i), i, params, None)
++    batch: Any = NS(
++        req_ids=["1", "0"],
++        idx_mapping_np=np.array([1, 0]),
++        num_tokens=8,
++        num_reqs=2,
++        num_scheduled_tokens=np.array([3, 5], dtype=np.int32),
++        seq_lens_cpu_upper_bound=torch.tensor([3, 5]),
++        query_start_loc=torch.tensor([0, 3, 8]),
++    )
++    requests: Any = NS(prompt_len=NS(np=np.array([5, 3], dtype=np.int32)))
++    layout = RankingBatch((1, 3), (1, 0), (0, 3, 8))
++    monkeypatch.setattr(model, "_run_ranking", lambda *args, **kwargs: scores.clone())
++    live = model.forward(ids, positions, ranking_batch=layout)
++    with pytest.raises(ValueError, match="stale HSTU"):
++        runner.pool(live.clone(), batch, requests)
++    live = model.forward(ids, positions, ranking_batch=layout)
++    result, finished = runner.pool(live, batch, requests)
++    with pytest.raises(ValueError, match="stale HSTU"):
++        runner.pool(live, batch, requests)
++    assert finished == [True, True]
++    assert isinstance(result, list)
++    assert [r.flatten().tolist() for r in result if r is not None] == [[2.0], [5.0, 6.0, 7.0]]
++    batch.num_scheduled_tokens[0] = 2
++    with pytest.raises(ValueError, match="complete prompts"):
++        runner.pool(scores, batch, requests)
++    runner.remove_request(0)
++    assert 0 not in runner.pooling_params
+diff --git a/tests/v1/worker/test_ranking_v2.py b/tests/v1/worker/test_ranking_v2.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..40f7e6ebd881274477c4241678cbc5f27485dfcf
+--- /dev/null
++++ b/tests/v1/worker/test_ranking_v2.py
+@@ -0,0 +1,281 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""Exercise shared V2 state with two independent model input layouts."""
++
++from collections.abc import Sequence
++from types import SimpleNamespace as NS
++from typing import Any
++
++import numpy as np
++import pytest
++import torch
++
++from vllm_gr import ranking_contracts
++from vllm_gr.models.config.hstu import HSTUConfig
++from vllm_gr.ranking_contracts import RankingModelMixin, register_ranking_model_state
++
++
++def _params(uid: int, count: int) -> dict[str, int]:
++    return {"uid": uid, "candidate_count": count}
++
++
++def _new_request(key: str, uid: int) -> Any:
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.core.sched.output import NewRequestData
++
++    tokens = [11, 4097, 7]
++    return NewRequestData(
++        req_id=key,
++        prompt_token_ids=tokens,
++        mm_features=[],
++        sampling_params=None,
++        pooling_params=PoolingParams(
++            task="token_classify", use_activation=False, extra_kwargs=_params(uid, 1)
++        ),
++        block_ids=(),
++        num_computed_tokens=0,
++        lora_request=None,
++        prefill_token_ids=tokens,
++    )
++
++
++def _batch(*keys: str) -> Any:
++    n = len(keys)
++    return NS(
++        req_ids=list(keys),
++        num_tokens=3 * n,
++        prefill_len_np=np.full(n, 3),
++        num_computed_tokens_np=np.zeros(n, dtype=np.int32),
++        num_scheduled_tokens=np.full(n, 3, dtype=np.int32),
++        query_start_loc_np=np.arange(n + 1, dtype=np.int32) * 3,
++    )
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l1
++def test_model_state_requires_registration(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
++    with pytest.raises(RuntimeError, match="Ranking model state is not registered"):
++        RankingModelMixin.get_model_state_cls()
++
++
++def _state(monkeypatch: pytest.MonkeyPatch, model: Any, config: Any) -> Any:
++    pytest.importorskip("vllm")
++    from vllm.v1.worker.gpu.model_states import init_model_state
++    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++
++    from vllm_gr.v1.worker.ranking_v2 import RankingModelState
++
++    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
++    register_ranking_model_state(RankingModelState)
++    assert model.get_model_state_cls() is RankingModelState
++    assert not RankingModelState.supports_prompt_embeds
++
++    def init(self: Any, vllm_config: Any, model: Any, encoder_cache: Any, device: Any) -> None:
++        self.model_config = vllm_config.model_config
++        self.model = model
++        self.mm_prefix_ranges = self.rope_state = self.prompt_embeds_state = None
++
++    monkeypatch.setattr(DefaultModelState, "__init__", init)
++    cfg: Any = NS(model_config=NS(hf_config=config, enable_prompt_embeds=False))
++    return init_model_state(cfg, model, None, torch.device("cpu"))
++
++
++@pytest.fixture
++def state(monkeypatch: pytest.MonkeyPatch) -> Any:
++    pytest.importorskip("vllm")
++    from vllm_gr.models.model.hstu import HSTUForPooling
++
++    model = HSTUForPooling.__new__(HSTUForPooling)
++    torch.nn.Module.__init__(model)
++    return _state(monkeypatch, model, HSTUConfig())
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_native_request_reordering_and_slot_reuse(state: Any) -> None:
++    a, b = _new_request("a", 7), _new_request("b", 9)
++    state.add_request(0, a)
++    state.add_request(1, b)
++    registered = NS(req_id_to_index={"a": 0, "b": 1})
++    assert state.prepare_inputs(_batch("b", "a"), registered)["ranking_batch"].uids == (9, 7)
++    state.remove_request("a")
++    state.remove_request("a")
++    with pytest.raises(ValueError, match="registered"):
++        state.prepare_inputs(_batch("a"), registered)
++    state.add_request(0, _new_request("a", 11))
++    assert state.prepare_inputs(_batch("a", "b"), registered)["ranking_batch"].uids == (11, 9)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_synthetic_only_for_native_dummy_batches(state: Any) -> None:
++    real = _new_request("_warmup_0_", 7)
++    real.pooling_params.extra_kwargs = None
++    with pytest.raises(ValueError, match="extra_kwargs"):
++        state.add_request(0, real)
++    batch = _batch(real.req_id)
++    batch.prefill_len_np[:] = 0
++    with pytest.raises(ValueError, match="registered"):
++        state.prepare_inputs(batch, NS(req_id_to_index={real.req_id: 0}))
++    assert state.prepare_inputs(batch, NS(req_id_to_index={})) == {"hstu_synthetic": True}
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize(
++    "field,invalid",
++    [
++        ("pooling_params", None),
++        ("sampling_params", object()),
++        ("prompt_token_ids", None),
++        ("prompt_token_ids", []),
++        ("num_computed_tokens", 1),
++        ("prefill_token_ids", [11, 4097]),
++        ("prompt_embeds", torch.zeros(3, 8)),
++    ],
++)
++def test_reject_invalid_native_requests(state: Any, field: str, invalid: object) -> None:
++    data = _new_request("a", 7)
++    setattr(data, field, invalid)
++    with pytest.raises(ValueError):
++        state.add_request(0, data)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize(
++    "tokens,uid,count,reason",
++    [
++        ([11, 1, 13], 7, 1, "action mask"),
++        ([11, 4097, 13], [7, 8], 1, "uid"),
++        ([11, 4097, *range(13)], 7, 16, "candidate_count"),
++        ([11, 4097, *range(13)], 7, 12, "item/action"),
++    ],
++)
++def test_rejected_hstu_row_leaves_slot_reusable(
++    state: Any, tokens: list[int], uid: object, count: int, reason: str
++) -> None:
++    row = _new_request("a", 7)
++    row.prompt_token_ids = row.prefill_token_ids = tokens
++    row.pooling_params.extra_kwargs = {"uid": uid, "candidate_count": count}
++    with pytest.raises(ValueError, match=reason):
++        state.add_request(0, row)
++
++    slots = NS(req_id_to_index={"a": 0})
++    with pytest.raises(ValueError, match="registered"):
++        state.prepare_inputs(_batch("a"), slots)
++    state.add_request(0, _new_request("a", 9))
++    assert state.prepare_inputs(_batch("a"), slots)["ranking_batch"].uids == (9,)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize(
++    "offsets,length,prefix",
++    [((0, 2), 2, 0), ((0, 3), 3, 1), ((0, 2), 3, 0), ((1, 3), 3, 0), ((0,), 3, 0)],
++)
++def test_partial_prefill_and_bad_offsets(
++    state: Any, offsets: tuple[int, ...], length: int, prefix: int
++) -> None:
++    state.add_request(0, _new_request("a", 1))
++    batch = _batch("a")
++    batch.query_start_loc_np = np.asarray(offsets)
++    batch.num_scheduled_tokens[0] = length
++    batch.num_computed_tokens_np[0] = prefix
++    batch.num_tokens = length
++    with pytest.raises(ValueError):
++        state.prepare_inputs(batch, NS(req_id_to_index={"a": 0}))
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_adapter_keeps_mixed_rows_after_reordering(state: Any) -> None:
++    first, second = _new_request("a", 1), _new_request("b", 2)
++    second.prompt_token_ids = second.prefill_token_ids = [3, 4097, 3, 4, 5]
++    second.pooling_params.extra_kwargs = _params(2, 3)
++    state.add_request(0, first)
++    state.add_request(1, second)
++    batch = _batch("b", "a")
++    batch.prefill_len_np = batch.num_scheduled_tokens = np.array([5, 3], dtype=np.int32)
++    batch.query_start_loc_np = np.array([0, 5, 8], dtype=np.int32)
++    batch.num_tokens = 8
++    result = state.prepare_inputs(batch, NS(req_id_to_index={"a": 0, "b": 1}))["ranking_batch"]
++    assert result.uids == (2, 1)
++    assert result.candidate_num == (3, 1)
++    assert result.query_start_loc == (0, 5, 8)
++
++
++class _ScaleAdapter:
++    """Score variable-length prompts with one model-specific scale per request."""
++
++    pooling_task = "classify"
++
++    def parse_request(self, config: Any, token_ids: Sequence[int], extra_kwargs: object) -> int:
++        if not isinstance(extra_kwargs, dict) or type(extra_kwargs.get("scale")) is not int:
++            raise ValueError("missing scale")
++        return int(extra_kwargs["scale"]) * int(config.factor)
++
++    def batch_inputs(self, rows: Sequence[int], offsets: tuple[int, ...]) -> dict[str, Any]:
++        return {"scales": tuple(rows), "ends": offsets[1:]}
++
++    def dummy_inputs(self) -> dict[str, Any]:
++        return {"scale_profile": True}
++
++
++# The isolated test type check skips both imported base classes.
++class _ScaleModel(RankingModelMixin, torch.nn.Module):  # type: ignore[misc]
++    ranking_worker_adapter = _ScaleAdapter()
++
++    def forward(
++        self, tokens: torch.Tensor, scales: tuple[int, ...], ends: tuple[int, ...]
++    ) -> torch.Tensor:
++        return tokens[torch.tensor(ends) - 1] * torch.tensor(scales)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_second_model_uses_other_task_metadata_and_mixed_lengths(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    model = _ScaleModel()
++    state = _state(monkeypatch, model, NS(factor=2))
++    first, second = _new_request("a", 1), _new_request("b", 2)
++    with pytest.raises(ValueError, match="classify"):
++        state.add_request(0, first)
++    for index, (req, tokens, scale) in enumerate(((first, [3], 7), (second, [9, 5], 4))):
++        req.prompt_token_ids = req.prefill_token_ids = tokens
++        req.pooling_params.task = "classify"
++        req.pooling_params.extra_kwargs = {"scale": scale}
++        state.add_request(index, req)
++
++    batch = _batch("b", "a")
++    batch.prefill_len_np[:] = batch.num_scheduled_tokens[:] = (2, 1)
++    batch.num_tokens = 3
++    batch.query_start_loc_np[:] = (0, 2, 3)
++    registered = NS(req_id_to_index={"a": 0, "b": 1})
++    inputs = state.prepare_inputs(batch, registered)
++    assert inputs == {"scales": (8, 14), "ends": (2, 3)}
++    assert model(torch.tensor([9, 5, 3]), **inputs).tolist() == [40, 42]
++
++    state.remove_request("a")
++    state.remove_request("b")
++    batch.prefill_len_np[:] = 0
++    assert state.prepare_inputs(batch, NS(req_id_to_index={})) == {"scale_profile": True}
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_native_inputs_are_preserved(monkeypatch: pytest.MonkeyPatch, state: Any) -> None:
++    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++
++    state.add_request(0, _new_request("a", 7))
++    registered = NS(req_id_to_index={"a": 0})
++    monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {"positions": 5})
++    inputs = state.prepare_inputs(_batch("a"), registered)
++    assert inputs["positions"] == 5 and inputs["ranking_batch"].uids == (7,)
++    monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {"ranking_batch": 5})
++    with pytest.raises(ValueError, match="overwrite"):
++        state.prepare_inputs(_batch("a"), registered)

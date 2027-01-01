@@ -1,0 +1,2055 @@
+diff --git a/docs/design/feature/ranking.md b/docs/design/feature/ranking.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..73b3cde6bb3c6b324154e0943b5cc02288bce8bc
+--- /dev/null
++++ b/docs/design/feature/ranking.md
+@@ -0,0 +1,144 @@
++# Routing GR requests to native pooling
++
++Use `GRModelRouter` as the common Python entrypoint for local checkpoints
++and application requests. At startup it reads `config.json`, loads the
++matching provider and resolves the pair of `model_type` and architecture
++in `GRModelRegistry`. Direct `Ranker` construction uses the same lookup.
++
++| Resolved mode | Engine | Request handling |
++| --- | --- | --- |
++| `ranking` | `Ranker` | Score a sequence of `RankingRequest` objects with native pooling |
++| `generation` | `GRLLM` | Default to `generate` or pass `beam_search`, `embed`, `encode` or `score` as the task |
++
++The optional `mode_type` in the checkpoint and the optional `model_type`
++and `mode_type` arguments at startup or dispatch must match the resolved
++route. A request cannot switch engines. A known GR family with an unknown
++architecture or a registered architecture under a different family is rejected.
++Unregistered native architectures retain their normal GRLLM behavior.
++The service supplies decoded inputs to this Python API.
++
++## Ranking call
++
++1. `Ranker` checks request IDs and candidate lists. The optional
++   `RankingBudget` checks the whole call using the adapter's estimates.
++   A configured limit requires an estimate for that quantity.
++2. The adapter validates features and constructs a `RankingPrompt` per row
++   with token IDs and optional extra parameters. All prompts are validated
++   before submission.
++3. `RankingPoolingClient` submits the whole call to `LLM.encode` with the
++   registered task and one `PoolingParams` per prompt. vLLM owns scheduling,
++   device copies and completion. The client verifies response count, numeric
++   order, prompt identity, completion and host tensors.
++4. The adapter decodes each tensor. `Ranker` requires one finite score for
++   each candidate position and preserves request order. Check `output.error`
++   before using `output.scores`. A non-finite score produces an ordered row
++   with the original request ID and candidate IDs, empty scores and
++   `error="non_finite_scores"`. Other rows keep their scores.
++   Shutdown waits for the current synchronous call.
++
++## Single-step completion
++
++A model registration can opt into `single_step_pooling` when every prompt
++must finish in one step. The default sync and async schedulers then check
++the whole step after in-flight cancellations and before native bookkeeping.
++A missing or ambiguous live result is an internal runner contract violation.
++It raises before changing any live request. It may terminate EngineCore.
++Invalid input is rejected separately at frontend admission.
++
++A non-finite CPU result fails only that request. The async frontend receives
++a native request error. The vLLM 0.36 offline processor drops the error
++field, so the scheduler also sends an empty FP32 score column. This is
++reserved for failed rows because each valid request has at least one
++candidate. Custom scheduler overrides are responsible for their own
++completion policy. The ranker also checks decoded scores.
++
++## Registering a ranking provider
++
++In the model package, name the entry point after the exact checkpoint
++`model_type`. The engine loads only that entry point. Duplicate names,
++provider errors and mismatched architectures stop startup. A checkpoint
++without a matching provider keeps its existing route.
++
++```toml
++[project.entry-points."vllm_gr.ranking_providers"]
++sample_rank = "sample.provider:register"
++```
++
++The callable takes no arguments. Register the config class, lazy vLLM
++implementation and frontend route together.
++
++```python
++from vllm_gr.ranking_contracts import ModelRegistration, ModelRoute, register_ranking_model
++
++
++def register():
++    from sample.adapter import SampleAdapter
++    from sample.config import SampleConfig
++
++    register_ranking_model(
++        "sample_rank",
++        registration=ModelRegistration(
++            config_cls=SampleConfig,
++            architectures={"SampleRanker": "sample.model:Model"},
++        ),
++        route=ModelRoute("ranking", SampleAdapter, "token_classify"),
++    )
++```
++
++The config class must declare the same `model_type`. The checkpoint
++must name one registered architecture. Repeating an identical registration
++is safe. The engine checks for conflicts and installs the native targets
++before publishing the GR registration and routes.
++
++Native EngineArgs startup checks the local HF configuration before vLLM
++parses it, including a local `hf_config_path` and dictionary overrides.
++Remote configuration discovery stays with vLLM. EngineCore restores the
++provider from the resolved model type and architecture before delegation.
++For CUDA pooling the default GPU worker becomes `RankingWorker`, which
++restores the provider before native worker construction. The CUDA GR worker
++does the same. Explicit or platform-specific workers keep their own
++lifecycle and can call `ensure_provider_from_vllm_config` in
++`vllm_gr.ranking_providers` before model loading.
++
++Implement the `RankingInputAdapter` protocol in `vllm_gr.ranking_contracts`.
++The factory receives a checkpoint path and a private, mutable dictionary of
++engine options. Consume model-only options before returning the adapter.
++For a native model that needs only a frontend adapter, register the exact
++architecture directly before creating the router.
++
++```python
++from vllm_gr.ranking_contracts import GRModelRegistry, ModelRoute
++
++GRModelRegistry.register(
++    "bert",
++    "BertForTokenClassification",
++    ModelRoute("ranking", input_adapter=BertRankingAdapter, pooling_task="token_classify"),
++)
++```
++
++## Optional pre-forward metadata on ModelRunner V2
++
++Models that require extra inputs before attention can inherit
++`RankingModelMixin` and expose a stateless `ranking_worker_adapter`.
++The engine registers a lazy loader for `RankingModelState` during single-step
++scheduler selection and plugin initialization in spawned workers. The native
++`get_model_state_cls()` hook requires this process-local registration.
++Models that only need standard pooling, including the BERT example, keep
++their own vLLM state.
++
++The adapter declares its pooling task. Its `parse_request` receives the
++loaded HF config, token IDs and pooling parameters' extra arguments. It
++returns an opaque row. The worker stores this row by request ID, checks
++that prompts are complete and uncached, and gathers the rows in execution
++order. The adapter's `batch_inputs` receives those rows and query offsets
++and returns extra forward arguments. Only native profiling batches use
++`dummy_inputs`. Request removal discards the row before a slot can be reused.
++
++This path requires a single forward with prompt IDs. Models can register a
++`validate_request` function on `ModelRegistration`. Both public frontends
++pass the resolved HF config, original prompt and parameters before rendering.
++Tokenization must preserve the prompt token IDs. The async frontend also
++validates the processed request before registration. Prebuilt requests must
++specify pooling alone and fit the resolved model length. An explicit rank
++must identify a managed engine. The engine never interprets row fields or
++splits requests by shape.
+diff --git a/docs/design/index.md b/docs/design/index.md
+index 16472d6171f2695ed51ea93df0ec00e12e42bcf9..2d659a20f9739cbea34448da486121b1890000a7 100644
+--- a/docs/design/index.md
++++ b/docs/design/index.md
+@@ -14,6 +14,7 @@ settings and supported combinations, see
+
+ ### Requests and scheduling
+
++- [Ranking pipeline](feature/ranking.md) explains startup routing, requests and native pooling.
+ - [Beam batch execution](feature/beam_batch_execution.md) defines what a frontend submits, what EngineCore admits and what the caller receives.
+ - [Asynchronous scheduling](feature/async_scheduling.md) explains batch ownership, native request reservation and the CUDA and Ascend stage handoff.
+
+diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
+index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed77af5fe02 100644
+--- a/docs/design/patch_inventory.yaml
++++ b/docs/design/patch_inventory.yaml
+@@ -80,11 +80,15 @@ patches:
+   owner: vllm_gr/engine/arg_utils.py
+   installer: vllm_gr.engine.arg_utils.patch_create_engine_config
+   activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
++    Both paths bootstrap matching local ranking providers before HF resolution, verify the resolved identity
++    and select RankingWorker only for default CUDA pooling workers of provider models.
++    Registered single-step ranking engines select local completion checks even without GR settings.
+     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
+     local admission before publication asks the selected platform and never infers capabilities from device names.
+     For opt-in User KV, this hook also validates platform, graph mode, and rank count before Worker startup.
+   validator_or_test:
+   - vllm_gr.engine.arg_utils.validate_engine_args_patch
++  - tests/engine/test_ranking_providers.py
+   - tests/engine/test_native_engine_args_example.py
+   - tests/v1/attention/test_attention_backend_custom.py
+   - tests/engine/test_gr_config.py::test_canonical_inputs_produce_identical_worker_configuration
+@@ -107,6 +111,7 @@ patches:
+   - vllm_gr.patch._validate_engine_session_hooks
+   - tests/v1/beam/test_beam_request_unit.py
+   - tests/v1/engine/test_gr_admission_queue.py
++  - tests/patch/test_patch_initialization.py::test_async_llm_validator_rejects_missing_merged_submission
+   - tests/v1/engine/test_gr_inproc_client.py
+   - tests/v1/engine/test_inproc_engine_client.py::test_async_beam_queue_admission_counts_all_members
+   - tests/entrypoints/beam_search/test_beam_search_online_entry.py
+@@ -115,9 +120,9 @@ patches:
+   process_roles:
+   - main
+   - api_server
+-  target: EngineCoreClient.make_client, multiprocess Beam submission, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
++  target: EngineCoreClient.make_client, multiprocess Beam submission, PoolingIOProcessor.get_request_factory_offline, LLMEngine.add_request, AsyncLLM.add_request, AsyncLLM._add_request, and OutputProcessor queue counts, finish, and abort methods
+   risk: critical
+-  contract: Ordinary ADD refusals use native RequestError routing. Only Beam sessions carry gr_batch_result.
++  contract: Preserve ranking token layouts before rendering and validate prebuilt requests before registration. Core ADD refusals use native RequestError routing. Only Beam sessions carry gr_batch_result.
+   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
+ - id: GR-PATCH-009
+   scope: core
+@@ -130,6 +135,7 @@ patches:
+     non-Beam CUSTOM attention rank on dense models. Beam and User KV require
+     DP size 1 and rank 0. Coordinated CUSTOM MoE DP is unsupported.
+     Ordinary configurations call the prepared native or vendor delegate once.
++    Restore the selected ranking provider from the resolved model identity before deciding to delegate.
+     Data-parallel engines without Beam, CUSTOM attention or User KV retain that
+     delegate and both rank arguments even when they carry a GR snapshot.
+     A cleanup failure takes precedence over a successful process exit.
+@@ -149,6 +155,7 @@ patches:
+   validator_or_test:
+   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
+   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
++  - tests/engine/test_ranking_providers.py::test_cold_start[core]
+   - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
+   - tests/v1/engine/test_gr_engine_core.py
+   - tests/v1/engine/test_gr_engine_core_proc.py
+@@ -290,6 +297,14 @@ patches:
+   contract: ascend-jit-before-backend-init
+   removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
+ retired_patches:
++- id: GR-PATCH-028
++  historical_target: CUDA ModelRunner V2 request, execution, sampler and warmup hooks
++  reason: Native pooling owns result copies and request completion via the public model interface.
++  replacement_coverage: []
++- id: GR-PATCH-027
++  historical_target: vllm.v1.worker.gpu.warmup helpers
++  reason: Ranking model state supplies profiling inputs through the native runner.
++  replacement_coverage: []
+ - id: GR-PATCH-003
+   historical_target: vllm.logprobs.FlatLogprobs.append_fast
+   reason: vLLM 0.36 writes packed prompt and sample logprobs through append_rows.
+diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
+index 4684e6fd29f5f77e88b91e32fb9aec3347460089..83d398184ee4e9397410499c37ea206b6c4af59b 100644
+--- a/docs/design/runtime_patch_inventory.md
++++ b/docs/design/runtime_patch_inventory.md
+@@ -131,6 +131,16 @@ GR serve and `GRLLM` pass a validated snapshot through native
+ platform settings, selects the native `worker_cls` unless explicitly specified,
+ and publishes compact Beam admission limits before Worker startup.
+
++Both creation paths load a matching local ranking provider before native
++HF config resolution and verify the resolved identity. Only automatic CUDA
++pooling workers using the native default switch to `RankingWorker`.
++
++When a registered pooling model declares `single_step_pooling`, the same
++hook selects an engine-local subclass of the resolved synchronous or
++asynchronous scheduler, including when GR settings are absent. It checks
++live rows before native completion. Explicit scheduler overrides keep their
++own policy. See [ranking startup tests](../../tests/engine/test_ranking_providers.py).
++
+ ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
+
+ Scope: `core`; backend ID: `null`
+@@ -146,6 +156,17 @@ handling. The native `InprocClient` class remains unchanged. Ordinary
+ engines and multiprocess clients use the original factory. GR submission
+ methods remain installed on `SyncMPClient` and `AsyncMPClient`.
+
++For native `LLM.encode`, `PoolingIOProcessor.get_request_factory_offline`
++checks that tokenization overrides preserve ranking token IDs before the
++first batch is rendered. The `LLMEngine.add_request` and `AsyncLLM.add_request`
++wrappers check raw ranking prompts before rendering. Prebuilt requests must
++use pooling alone, respect the resolved prompt length and managed data-parallel
++ranks, and leave `abort_immediately` disabled. Synchronous clients require
++`client_index=0`.
++`AsyncLLM._add_request` validates the processed request before registration.
++Native pooling owns batching, scheduling, copies and completion. See
++[ranking](feature/ranking.md).
++
+ When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
+ members alongside native requests. The finish and abort hooks release their
+ queue usage before native admission statistics are published.
+@@ -177,6 +198,8 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
+ `vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
+
+ Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
++It restores the selected ranking provider from the resolved model identity
++before deciding whether to use a GR Core or delegate.
+ An ordinary configuration calls the prepared native or vendor delegate once.
+ Data-parallel engines without Beam, CUSTOM attention or User KV keep that
+ delegate and both rank arguments even when they carry a GR configuration.
+@@ -347,6 +370,8 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
+
+ | ID | Historical target | Why it was removed |
+ | --- | --- | --- |
++| `GR-PATCH-028` | CUDA ModelRunner V2 ranking hooks | A model-specific state and pooler use native request, copy and completion handling. |
++| `GR-PATCH-027` | GPU warmup helpers | Ranking model state supplies profiling inputs through the native runner. |
+ | `GR-PATCH-003` | `FlatLogprobs.append_fast` | vLLM 0.36 writes packed prompt and sample logprobs through `append_rows`. |
+ | `GR-PATCH-008` | `EngineCoreRequestType` extension | GR decodes its own submission byte without modifying the native enum. |
+ | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
+diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d66c8f082b
+--- /dev/null
++++ b/tests/engine/test_ranking_providers.py
+@@ -0,0 +1,268 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Exercise provider discovery without an accelerator or a model package."""
++
++import json
++import multiprocessing
++import sys
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++
++from vllm_gr import ranking_contracts as contracts
++from vllm_gr import ranking_providers as providers
++from vllm_gr.entrypoints.router import resolve_model_route
++
++pytestmark = pytest.mark.cpu_test
++
++
++class SampleConfig:
++    model_type = "sample_rank"
++    architectures = ["SampleRanker"]
++
++
++ADAPTER = Mock()
++ROUTE = contracts.ModelRoute("ranking", ADAPTER, "token_classify")
++REGISTRATION = contracts.ModelRegistration(SampleConfig, {"SampleRanker": "sample:Model"})
++
++
++def register():
++    contracts.register_ranking_model("sample_rank", registration=REGISTRATION, route=ROUTE)
++
++
++def _native_registries(monkeypatch):
++    configs: dict[str, type] = {}
++    models = {}
++
++    def add_model(name, path):
++        module, cls = path.split(":")
++        models[name] = SimpleNamespace(module_name=module, class_name=cls)
++
++    registry = SimpleNamespace(models=models, register_model=Mock(side_effect=add_model))
++    auto = SimpleNamespace(register=configs.__setitem__)
++    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoConfig=auto))
++    monkeypatch.setitem(
++        sys.modules,
++        "transformers.models.auto.configuration_auto",
++        SimpleNamespace(CONFIG_MAPPING=configs),
++    )
++    monkeypatch.setitem(
++        sys.modules, "vllm.model_executor.models", SimpleNamespace(ModelRegistry=registry)
++    )
++    return configs, registry
++
++
++@pytest.fixture
++def native(monkeypatch):
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    return _native_registries(monkeypatch)
++
++
++@pytest.mark.l1
++def test_install_only_selected_registration_and_reject_replacement(native):
++    configs, registry = native
++    contracts.MODEL_REGISTRY["unrelated"] = contracts.ModelRegistration(object, {})
++    register()
++    register()
++    assert configs == {"sample_rank": SampleConfig}
++    registry.register_model.assert_called_once_with("SampleRanker", "sample:Model")
++    other = contracts.ModelRegistration(SampleConfig, {"SampleRanker": "other:Model"})
++    with pytest.raises(ValueError, match="conflicting model"):
++        contracts.register_ranking_model("sample_rank", registration=other, route=ROUTE)
++    assert contracts.MODEL_REGISTRY["sample_rank"] == REGISTRATION
++    assert contracts.GRModelRegistry._routes == {("sample_rank", "SampleRanker"): ROUTE}
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("conflict", ["route", "config", "model", "install"])
++def test_registration_failure_publishes_no_partial_routes(native, conflict):
++    configs, registry = native
++    if conflict == "route":
++        contracts.GRModelRegistry.register("sample_rank", "Last", contracts.ModelRoute())
++    elif conflict == "config":
++        configs["sample_rank"] = object
++    elif conflict == "model":
++        registry.models["Last"] = SimpleNamespace(module_name="other", class_name="Model")
++    else:
++        registry.register_model.side_effect = RuntimeError("native failure")
++    before = contracts.GRModelRegistry._routes.copy()
++    registration = contracts.ModelRegistration(
++        SampleConfig, {"First": "sample:Model", "Last": "sample:Model"}
++    )
++    with pytest.raises((ValueError, RuntimeError), match="conflict|Conflicting|native failure"):
++        contracts.register_ranking_model("sample_rank", registration=registration, route=ROUTE)
++    assert contracts.MODEL_REGISTRY == {}
++    assert contracts.GRModelRegistry._routes == before
++    if conflict != "install":
++        registry.register_model.assert_not_called()
++        assert SampleConfig not in configs.values()
++
++
++@pytest.mark.l1
++def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, native):
++    entry = SimpleNamespace(name="sample_rank", load=Mock(side_effect=ImportError("broken")))
++    entries = [entry]
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: entries)
++
++    def resolve(family, names):
++        config = dict(model_type=family, architectures=names)
++        (tmp_path / "config.json").write_text(json.dumps(config))
++        return resolve_model_route(tmp_path)[1]
++
++    assert resolve("sample", ["Native"]).mode_type == "generation"
++    for family, names in [(" sample_rank", ["X"]), ("sample_rank", [" X"]), ("sample_rank", "X")]:
++        with pytest.raises(ValueError):
++            resolve(family, names)
++    entries.append(entry)
++    with pytest.raises(RuntimeError, match="Multiple"):
++        resolve("sample_rank", ["X"])
++    entry.load.assert_not_called()
++    entries.pop()
++    with pytest.raises(ImportError, match="broken"):
++        resolve("sample_rank", ["X"])
++    entry.load.side_effect = None
++    with pytest.raises(RuntimeError, match="did not register"):
++        resolve("sample_rank", ["X"])
++    entry.load.return_value = register
++    with pytest.raises(ValueError, match="architectures"):
++        resolve("sample_rank", ["X"])
++    model = SimpleNamespace(
++        hf_config=SimpleNamespace(model_type="sample_rank", architectures=["SampleRanker", "X"])
++    )
++    with pytest.raises(ValueError, match="one architecture"):
++        providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
++    model.architecture = "SampleRanker"
++    providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
++
++
++@pytest.mark.l1
++def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [])
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(hf_config=SampleConfig()),
++        parallel_config=SimpleNamespace(worker_cls=providers.RANKING_WORKER),
++    )
++    with pytest.raises(RuntimeError, match="Missing ranking provider"):
++        providers.ensure_provider_from_vllm_config(config)
++    config.parallel_config.worker_cls = "native.Worker"
++    providers.ensure_provider_from_vllm_config(config)
++
++
++def _cold_start(path, stage):
++    # A fresh interpreter per entry point. Stub only the external runtime boundaries.
++    sys.path.insert(0, str(path))
++    patch = pytest.MonkeyPatch()
++    configs, registry = _native_registries(patch)
++    model = SimpleNamespace(hf_config=SampleConfig(), runner_type="pooling", model=str(path))
++    parallel = SimpleNamespace(worker_cls=providers.RANKING_WORKER)
++    config = SimpleNamespace(model_config=model, parallel_config=parallel)
++
++    def check(*args, **kwargs):
++        assert configs == {"sample_rank": SampleConfig}
++        assert "SampleRanker" in registry.models
++
++    assert "sample_provider" not in sys.modules
++    assert not contracts.MODEL_REGISTRY
++    if stage in ("router", "ranker"):
++        from vllm_gr.entrypoints import ranking
++
++        patch.setattr(ranking, "RankingPoolingClient", Mock(return_value=Mock(model_config=model)))
++        ADAPTER.side_effect = lambda *args: Mock(validate_model=check)
++        frontend = ranking.GRModelRouter if stage == "router" else ranking.Ranker
++        with frontend(path):
++            ADAPTER.assert_called_once()
++    elif stage in ("native", "gr"):
++        sys.modules["vllm.engine.arg_utils"] = Mock()
++        sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
++        from vllm_gr.engine import arg_utils
++        from vllm_gr.v1.beam.admission import BeamLimits
++
++        def create(*args):
++            check()
++            return config
++
++        arg_utils.origin_create_engine_config = create
++        platform = Mock(backend_id="cuda", requires_beam_only=False)
++        platform.get_beam_limits.return_value = BeamLimits(
++            "cuda", None, False, None, "v2", None, None
++        )
++        patch.setattr(arg_utils, "get_current_gr_platform", lambda: platform)
++        default = "vllm.v1.worker.gpu_worker.Worker"
++        for requested, resolved, expected in [
++            ("auto", default, providers.RANKING_WORKER),
++            (default, default, default),
++            ("auto", "platform.Worker", "platform.Worker"),
++        ]:
++            parallel.worker_cls = resolved
++            args = SimpleNamespace(model="unused", hf_config_path=path, worker_cls=requested)
++            if stage == "gr":
++                args.model = str(path)
++                args.hf_config_path = None
++                args.additional_config = {"vllm_gr": {"gr": {}}}
++                config.additional_config = {}
++            arg_utils.create_engine_config(args)
++            assert parallel.worker_cls == expected
++        model.architecture = "Unexpected"
++        with pytest.raises(ValueError, match="Resolved model"):
++            arg_utils.create_engine_config(args)
++    elif stage == "core":
++        sys.modules["vllm.logger"] = Mock()
++        sys.modules["vllm.v1.engine"] = Mock()
++        from vllm_gr import platforms
++        from vllm_gr.v1.engine import engine_core_patch as core
++
++        platforms.get_current_gr_platform = Mock()
++        core._resolve_child_entrypoint = lambda platform: (check, None)
++        core._use_gr_core = lambda *args: check() or False
++        core.run_engine_core(vllm_config=config)
++    else:
++
++        class Worker:
++            def __init__(self, vllm_config):
++                check()
++                self.vllm_config = vllm_config
++
++        sys.modules["vllm.v1.worker.gpu_worker"] = Mock(Worker=Worker)
++        if stage == "worker":
++            from vllm_gr.v1.worker.cuda.ranking_worker import RankingWorker
++
++            RankingWorker(vllm_config=config)
++        else:
++            sys.modules["vllm.logger"] = Mock()
++            from vllm_gr import platforms
++            from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
++
++            platforms.install_gr_platform_on_worker = Mock()
++            CudaGRWorker(vllm_config=config)
++    check()
++    assert "sample_provider" in sys.modules
++    registry.register_model.assert_called_once()
++
++
++@pytest.mark.l3
++@pytest.mark.parametrize(
++    "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
++)
++def test_cold_start(tmp_path, stage):
++    dist = tmp_path / "sample-1.0.dist-info"
++    dist.mkdir()
++    (dist / "entry_points.txt").write_text(
++        "[vllm_gr.ranking_providers]\nsample_rank = sample_provider:register\n"
++        "unrelated = missing_provider:register\n"
++    )
++    (tmp_path / "sample_provider.py").write_text(
++        "from tests.engine.test_ranking_providers import register\n"
++    )
++    (tmp_path / "config.json").write_text(
++        json.dumps(dict(model_type="sample_rank", architectures=["SampleRanker"]))
++    )
++    child = multiprocessing.get_context("spawn").Process(target=_cold_start, args=(tmp_path, stage))
++    child.start()
++    child.join(60)
++    if child.is_alive():
++        child.kill()
++        child.join()
++    assert child.exitcode == 0
+diff --git a/vllm_gr/engine/arg_utils.py b/vllm_gr/engine/arg_utils.py
+index 23c3c4fc8058678931c5ce089dbd839f662e115c..1c45b42c33ddaace8b058769b81d2352959f41b4 100644
+--- a/vllm_gr/engine/arg_utils.py
++++ b/vllm_gr/engine/arg_utils.py
+@@ -28,6 +28,11 @@ from vllm_gr.config.parser import (
+ )
+ from vllm_gr.platforms import get_current_gr_platform
+ from vllm_gr.platforms.interface import GRPlatform
++from vllm_gr.ranking_providers import (
++    RANKING_WORKER,
++    ensure_provider_before_native_config,
++    resolved_identity,
++)
+
+ origin_create_engine_config = EngineArgs.create_engine_config
+ logger = logging.getLogger(__name__)
+@@ -90,7 +95,27 @@ def _explicit_native_backends(args: object) -> list[str]:
+     return names
+
+
++def _create_native_config(args, usage_context, headless):
++    selected = ensure_provider_before_native_config(args)
++    automatic = getattr(args, "worker_cls", "auto") in (None, "auto")
++    config = origin_create_engine_config(args, usage_context, headless)
++    if selected is not None:
++        if resolved_identity(config) != selected:
++            raise ValueError(f"Resolved model does not match ranking provider {selected!r}")
++        # CUDA resolves "auto" during construction. Keep explicit and platform workers.
++        if (
++            automatic
++            and config.model_config.runner_type == "pooling"
++            and config.parallel_config.worker_cls in ("auto", "vllm.v1.worker.gpu_worker.Worker")
++            and get_current_gr_platform().backend_id == "cuda"
++        ):
++            config.parallel_config.worker_cls = RANKING_WORKER
++    return config
++
++
+ def create_engine_config(self, usage_context=None, headless=False):
++    from vllm_gr.engine.ranking import select_ranking_scheduler
++
+     requested_backend = getattr(self, "attention_backend", None)
+     if requested_backend is None:
+         requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
+@@ -100,7 +125,9 @@ def create_engine_config(self, usage_context=None, headless=False):
+         key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
+         for key in additional
+     ):
+-        return origin_create_engine_config(self, usage_context, headless)
++        config = _create_native_config(self, usage_context, headless)
++        select_ranking_scheduler(config)
++        return config
+     # Upstream can add kernel selectors to its dictionary during construction.
+     # Give each creation its own copy, including when creation raises.
+     validate_additional_keys(additional)
+@@ -140,7 +167,7 @@ def create_engine_config(self, usage_context=None, headless=False):
+     needs_worker = beam_configured or gr_custom
+     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
+         native_args.worker_cls = service.get_gr_worker_cls()
+-    config = origin_create_engine_config(native_args, usage_context, headless)
++    config = _create_native_config(native_args, usage_context, headless)
+     worker_decision = _beam_worker_decision_default(
+         service,
+         beam_width_configured=beam_configured,
+@@ -165,6 +192,7 @@ def create_engine_config(self, usage_context=None, headless=False):
+     from vllm_gr.config.scheduler import select_gr_scheduler
+
+     select_gr_scheduler(config)
++    select_ranking_scheduler(config)
+
+     from dataclasses import asdict
+
+diff --git a/vllm_gr/engine/ranking.py b/vllm_gr/engine/ranking.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..446651fd50f39c00d2ec6d5e23a5a948c1b4651f
+--- /dev/null
++++ b/vllm_gr/engine/ranking.py
+@@ -0,0 +1,125 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Admission and completion checks for single-step ranking."""
++
++from copy import copy
++from typing import Any
++
++from vllm_gr.ranking_contracts import (
++    ranking_model_registration,
++    register_ranking_model_state,
++)
++
++
++def load_ranking_model_state() -> type:
++    """Defer GPU worker imports until vLLM initializes the model state."""
++    from vllm_gr.v1.worker.ranking_v2 import RankingModelState
++
++    return RankingModelState
++
++
++def validate_ranking_submission(
++    config: Any,
++    prompt: Any,
++    params: Any = None,
++    *,
++    renderer: Any = None,
++    tokenization_kwargs: dict[str, Any] | None = None,
++    sync_frontend: bool = False,
++) -> None:
++    """Keep model-specific validation out of the scheduler and Beam protocol."""
++    model = getattr(config, "model_config", None)
++    if model is None or getattr(model, "runner_type", None) != "pooling":
++        return
++
++    registration = ranking_model_registration(config)
++    if registration is None or registration.validate_request is None:
++        return
++    registration.validate_request(model.hf_config, prompt, params)
++
++    # Prebuilt EngineCoreRequests bypass InputProcessor. Check the raw token
++    # budget (before any model-specific folding) and the managed engine range.
++    if not isinstance(prompt, dict):
++        if getattr(prompt, "sampling_params", None) is not None:
++            raise ValueError("Ranking requires pooling without sampling_params")
++        lora_request = getattr(prompt, "lora_request", None)
++        if lora_request is not None and not getattr(config, "lora_config", None):
++            raise ValueError("Cannot use lora_request when LoRA is not enabled")
++        if getattr(prompt, "abort_immediately", False):
++            raise ValueError("Ranking cannot complete a request with abort_immediately")
++        # AsyncMPClient replaces the index. Both synchronous clients preserve it.
++        if sync_frontend:
++            index = getattr(prompt, "client_index", 0)
++            if type(index) is not int or index != 0:
++                raise ValueError("Synchronous ranking requires client_index=0")
++        if len(prompt.prompt_token_ids) > model.max_model_len:
++            raise ValueError(f"Ranking prompt exceeds max_model_len={model.max_model_len}")
++        rank = getattr(prompt, "data_parallel_rank", None)
++        if rank is not None:
++            parallel = config.parallel_config
++            size = (
++                parallel.data_parallel_size_local
++                if parallel.local_engines_only
++                else parallel.data_parallel_size
++            )
++            if type(rank) is not int or not 0 <= rank < size:
++                raise ValueError(f"data_parallel_rank {rank} is out of range [0, {size})")
++        return
++
++    # InputProcessor only renders raw prompts. A truncated suffix can still
++    # look like a valid request, so compare with the original token layout.
++    if renderer is not None and "type" not in prompt and "prompt_token_ids" in prompt:
++        options = renderer.default_cmpl_tok_params.with_kwargs(**(tokenization_kwargs or {}))
++        validate_ranking_token_layout(prompt, renderer.tokenizer, options)
++
++
++def validate_ranking_token_layout(prompt: dict[str, Any], tokenizer: Any, options: Any) -> None:
++    rendered = options.apply_post_tokenization(tokenizer, prompt.copy())
++    if rendered["prompt_token_ids"] != prompt["prompt_token_ids"]:
++        raise ValueError("Tokenization must preserve the ranking prompt token IDs")
++
++
++def select_ranking_scheduler(config: Any) -> None:
++    """Opt into step validation only for registered single-forward rankers."""
++    if getattr(getattr(config, "model_config", None), "runner_type", None) != "pooling":
++        return
++    registration = ranking_model_registration(config)
++    if registration is None or not registration.single_step_pooling:
++        return
++    register_ranking_model_state(load_ranking_model_state)
++    scheduler = config.scheduler_config
++    # Respect an explicitly selected scheduler. Its owner controls completion.
++    if scheduler.scheduler_cls is not None:
++        return
++    name = "RankingAsyncScheduler" if scheduler.async_scheduling else "RankingScheduler"
++    config.scheduler_config = copy(scheduler)
++    config.scheduler_config.scheduler_cls = f"vllm_gr.v1.core.sched.ranking_scheduler.{name}"
++
++
++def check_ranking_step(requests: Any, step: Any, output: Any) -> list[str]:
++    """Preflight a complete step without touching request or scheduler state."""
++    import torch
++
++    indices: dict[str, int] = {}
++    for i, key in enumerate(output.req_ids):
++        indices[key] = -1 if key in indices else i
++    scores = output.pooler_output
++    invalid = []
++    for key in step.num_scheduled_tokens:
++        request = requests.get(key)
++        if request is None or request.is_finished():
++            continue
++        index = indices.get(key)
++        if index is None or scores is None or index >= len(scores):
++            raise RuntimeError(f"missing ranking scores for {key!r}")
++        if index < 0:
++            raise RuntimeError(f"ambiguous ranking scores for {key!r}")
++        data = scores[index]
++        if not isinstance(data, torch.Tensor) or data.numel() == 0:
++            raise RuntimeError(f"missing ranking scores for {key!r}")
++        if data.device.type != "cpu" or not data.is_floating_point():
++            raise RuntimeError(f"invalid ranking score tensor for {key!r}")
++        if not torch.isfinite(data).all().item():
++            invalid.append(key)
++    return invalid
+diff --git a/vllm_gr/entrypoints/ranking/__init__.py b/vllm_gr/entrypoints/ranking/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b610b07664bca7dd3bca3f06978df73ec5e4903
+--- /dev/null
++++ b/vllm_gr/entrypoints/ranking/__init__.py
+@@ -0,0 +1,153 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Structured candidate ranking on vLLM's native pooling runner."""
++
++from __future__ import annotations
++
++import math
++from collections.abc import Sequence
++from dataclasses import dataclass
++from pathlib import Path
++from threading import Lock
++from typing import Any
++
++import torch
++
++from vllm_gr.entrypoints.ranking.budget import RankingBudget, RankingBudgetError
++from vllm_gr.entrypoints.ranking.pooling import RankingPoolingClient
++from vllm_gr.entrypoints.router import GRModelRouter, resolve_model_route
++from vllm_gr.ranking_contracts import RankingPrompt, RankingRequest
++
++__all__ = [
++    "GRModelRouter",
++    "Ranker",
++    "RankingBudget",
++    "RankingBudgetError",
++    "RankingOutput",
++    "RankingRequest",
++]
++
++
++@dataclass(frozen=True, slots=True)
++class RankingOutput:
++    request_id: str
++    candidate_ids: tuple[int, ...]
++    scores: tuple[float, ...]
++    error: str | None = None
++
++
++class Ranker:
++    """Validate a logical rank call and restore the caller's candidate order."""
++
++    def __init__(
++        self, model: str | Path, *, budget: RankingBudget | None = None, **kwargs: Any
++    ) -> None:
++        checkpoint = Path(model).resolve()
++        _, route = resolve_model_route(checkpoint)
++        if (
++            route.mode_type != "ranking"
++            or route.input_adapter is None
++            or route.pooling_task is None
++        ):
++            raise ValueError("Ranker requires a registered ranking checkpoint")
++        if budget is not None and not isinstance(budget, RankingBudget):
++            raise TypeError("budget must be a RankingBudget or None")
++        self._budget = budget
++        self._lock = Lock()
++        self._adapter = route.input_adapter(checkpoint, kwargs)
++        client = RankingPoolingClient(str(checkpoint), route.pooling_task, kwargs)
++        try:
++            resolved = getattr(client.model_config, "model", None)
++            if resolved is not None and Path(resolved).resolve() != checkpoint:
++                raise ValueError("ranking does not support checkpoint redirection")
++            self._adapter.validate_model(client.model_config.hf_config)
++        except BaseException:
++            client.shutdown()
++            raise
++        self._client: RankingPoolingClient | None = client
++
++    def rank(
++        self, requests: Sequence[RankingRequest], *, use_tqdm: bool = False
++    ) -> list[RankingOutput]:
++        """Validate all rows before submitting one native pooling call."""
++        with self._lock:
++            client = self._client
++            if client is None:
++                raise RuntimeError("Ranker is closed")
++            if not isinstance(requests, Sequence) or isinstance(requests, (str, bytes, bytearray)):
++                raise ValueError("rank expects a sequence of RankingRequest objects")
++            rows = tuple(requests)
++            if not rows:
++                return []
++            seen: set[str] = set()
++            for row in rows:
++                if not isinstance(row, RankingRequest):
++                    raise ValueError("rank expects RankingRequest objects")
++                if row.request_id in seen:
++                    raise ValueError(f"duplicate request_id {row.request_id!r}")
++                seen.add(row.request_id)
++                if not row.candidate_ids or any(
++                    type(item) is not int for item in row.candidate_ids
++                ):
++                    raise ValueError("candidate_ids must contain one or more integers")
++            if self._budget is not None:
++                self._budget.check(rows, self._adapter.estimate(rows))
++
++            prompts: list[RankingPrompt] = []
++            max_length = client.model_config.max_model_len
++            for row in rows:
++                prompt = self._adapter.encode(row, max_length)
++                if not 0 < len(prompt.token_ids) <= max_length:
++                    raise ValueError(f"invalid prompt length for request {row.request_id!r}")
++                prompts.append(prompt)
++
++            try:
++                tensors = client.encode(prompts, use_tqdm=use_tqdm)
++            except Exception:
++                # Native encode aborts its submission on ordinary exceptions.
++                raise
++            except BaseException as interrupted:
++                # Interrupted submissions may still be running. Retire this
++                # client under the lock even if shutdown itself fails.
++                self._client = None
++                try:
++                    client.shutdown()
++                except BaseException as cleanup:
++                    interrupted.add_note(f"Ranking engine shutdown failed: {cleanup!r}")
++                raise
++            results = []
++            for row, data in zip(rows, tensors, strict=True):
++                ids = tuple(row.candidate_ids)
++                # An empty FP32 column carries a scheduler-rejected row through
++                # the native offline pooling processor (which drops RequestError).
++                if data.shape == (0, 1) and data.dtype == torch.float32:
++                    results.append(RankingOutput(row.request_id, ids, (), "non_finite_scores"))
++                    continue
++                scores = self._adapter.decode(row, data)
++                if (
++                    not isinstance(scores, torch.Tensor)
++                    or scores.device.type != "cpu"
++                    or not scores.is_floating_point()
++                    or scores.shape != (len(row.candidate_ids),)
++                ):
++                    raise RuntimeError("expected one floating-point score per candidate")
++                values = tuple(scores.tolist())
++                if not all(math.isfinite(value) for value in values):
++                    results.append(RankingOutput(row.request_id, ids, (), "non_finite_scores"))
++                    continue
++                results.append(RankingOutput(row.request_id, ids, values))
++            return results
++
++    def shutdown(self) -> None:
++        """Finish any active call and release the native engine once."""
++        with self._lock:
++            if self._client is not None:
++                client, self._client = self._client, None
++                client.shutdown()
++
++    def __enter__(self) -> Ranker:
++        return self
++
++    def __exit__(self, *exc: Any) -> None:
++        self.shutdown()
+diff --git a/vllm_gr/entrypoints/ranking/budget.py b/vllm_gr/entrypoints/ranking/budget.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d495c47ae6efdacbd9ca04adfa761c5c81cda459
+--- /dev/null
++++ b/vllm_gr/entrypoints/ranking/budget.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Admission limits for a logical rank call, independent of scheduler steps."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from dataclasses import dataclass, fields
++
++from vllm_gr.ranking_contracts import RankingRequest, RankingResources
++
++
++class RankingBudgetError(ValueError):
++    """A logical call would exceed a configured ranking limit."""
++
++
++@dataclass(frozen=True, slots=True)
++class RankingBudget:
++    """Optional call-wide limits on candidates, tokens and model estimates."""
++
++    max_batch_size: int | None = None
++    max_total_candidates: int | None = None
++    max_total_tokens: int | None = None
++    max_request_tokens: int | None = None
++    max_padded_tokens: int | None = None
++    max_feature_bytes: int | None = None
++    max_workspace_bytes: int | None = None
++
++    def __post_init__(self) -> None:
++        for field in fields(self):
++            limit = getattr(self, field.name)
++            if limit is not None and (type(limit) is not int or limit < 0):
++                raise RankingBudgetError(f"{field.name} must be a nonnegative integer or None")
++
++    def _check(self, name: str, amount: int | None) -> None:
++        limit = getattr(self, name)
++        if limit is None:
++            return
++        if amount is None:
++            raise RankingBudgetError(f"adapter does not provide an estimate for {name}")
++        if type(amount) is not int or amount < 0:
++            raise RankingBudgetError(f"invalid estimate for {name}")
++        if amount > limit:
++            raise RankingBudgetError(f"{name}={limit} exceeded by call requiring {amount}")
++
++    def check(self, rows: Sequence[RankingRequest], resources: RankingResources) -> None:
++        """Reject the entire submission before any native call."""
++        self._check("max_batch_size", len(rows))
++        self._check("max_total_candidates", sum(len(row.candidate_ids) for row in rows))
++        self._check("max_request_tokens", resources.request_tokens)
++        self._check("max_total_tokens", resources.total_tokens)
++        self._check("max_padded_tokens", resources.padded_tokens)
++        self._check("max_feature_bytes", resources.feature_bytes)
++        self._check("max_workspace_bytes", resources.workspace_bytes)
+diff --git a/vllm_gr/entrypoints/ranking/pooling.py b/vllm_gr/entrypoints/ranking/pooling.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d8f2e92cd36558b67351684cea7f2b9b36993cd
+--- /dev/null
++++ b/vllm_gr/entrypoints/ranking/pooling.py
+@@ -0,0 +1,90 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Native vLLM pooling transport for model-provided ranking prompts."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from typing import TYPE_CHECKING, Any
++
++import torch
++
++from vllm_gr.ranking_contracts import RankingPrompt
++
++if TYPE_CHECKING:
++    from vllm.tasks import PoolingTask
++
++
++class RankingPoolingClient:
++    """Keep native runner options and ordered response checks in one place."""
++
++    def __init__(self, model: str, task: PoolingTask, kwargs: dict[str, Any]) -> None:
++        for key, expected in {
++            "runner": "pooling",
++            "convert": "none",
++            "skip_tokenizer_init": True,
++        }.items():
++            value = kwargs.setdefault(key, expected)
++            if type(value) is not type(expected) or value != expected:
++                raise ValueError(f"ranking requires {key}={expected!r}")
++
++        from vllm_gr.plugin import initialize_runtime
++
++        initialize_runtime()
++        from vllm.entrypoints.llm import LLM
++
++        self._task = task
++        self._llm = LLM(model=model, **kwargs)
++
++    @property
++    def model_config(self) -> Any:
++        return self._llm.model_config
++
++    def encode(self, prompts: Sequence[RankingPrompt], *, use_tqdm: bool) -> list[torch.Tensor]:
++        from vllm.pooling_params import PoolingParams
++
++        outputs = self._llm.encode(
++            [{"prompt_token_ids": prompt.token_ids} for prompt in prompts],
++            pooling_params=[
++                PoolingParams(use_activation=False, extra_kwargs=prompt.extra_kwargs)
++                for prompt in prompts
++            ],
++            pooling_task=self._task,
++            use_tqdm=use_tqdm,
++        )
++        if len(outputs) != len(prompts):
++            raise RuntimeError("pooling returned the wrong number of requests")
++        # Native offline encode sorts numeric IDs. Equal tokens may have distinct metadata.
++        previous_id = -1
++        results = []
++        for prompt, output in zip(prompts, outputs, strict=True):
++            key = output.request_id
++            if (
++                not isinstance(key, str)
++                or not key.isascii()
++                or not key.isdigit()
++                or int(key) <= previous_id
++            ):
++                raise RuntimeError("unexpected pooling response order")
++            previous_id = int(key)
++            if not output.finished or (
++                output.error is not None
++                and getattr(output.error, "code", None) != "non_finite_scores"
++            ):
++                raise RuntimeError(f"pooling failed for native request {key!r}: {output.error}")
++            if output.prompt_token_ids != prompt.token_ids:
++                raise RuntimeError(f"pooling input mismatch for native request {key!r}")
++            if output.error is not None:
++                results.append(torch.empty((0, 1), dtype=torch.float32, device="cpu"))
++                continue
++            data = output.outputs.data
++            if not isinstance(data, torch.Tensor) or data.device.type != "cpu":
++                raise RuntimeError("expected a host tensor from pooling")
++            results.append(data)
++        return results
++
++    def shutdown(self) -> None:
++        from vllm_gr.entrypoints.common.lifecycle import shutdown_sync_engine
++
++        shutdown_sync_engine(self._llm.llm_engine)
+diff --git a/vllm_gr/entrypoints/router.py b/vllm_gr/entrypoints/router.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..188007cc8dbf437c9510dfa5f1396ecd5e5ef87e
+--- /dev/null
++++ b/vllm_gr/entrypoints/router.py
+@@ -0,0 +1,114 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Bind a local checkpoint to one engine for application and offline requests."""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++from vllm_gr.ranking_contracts import GRModelRegistry, ModelRoute
++from vllm_gr.ranking_providers import ensure_ranking_provider
++
++_NATIVE_TASKS = ("generate", "beam_search", "embed", "encode", "score")
++
++
++def resolve_model_route(model: str | Path) -> tuple[str, ModelRoute]:
++    """Validate the local type and registered architecture before allocating an engine."""
++    with (Path(model) / "config.json").open(encoding="utf-8") as handle:
++        config = json.load(handle)
++    if not isinstance(config, dict):
++        raise ValueError("model config.json must contain a JSON object")
++    ensure_ranking_provider(config)
++    route = GRModelRegistry.resolve(config)
++    if "mode_type" in config and config["mode_type"] != route.mode_type:
++        raise ValueError("checkpoint mode_type does not match its registered route")
++    return config["model_type"], route
++
++
++class GRModelRouter:
++    """Select the engine at startup. Each request can assert its model type."""
++
++    def __init__(
++        self,
++        model: str | Path,
++        *,
++        model_type: str | None = None,
++        mode_type: str | None = None,
++        **engine_kwargs: Any,
++    ) -> None:
++        self._model_type, route = resolve_model_route(model)
++        self._mode_type = route.mode_type
++        self._check_route(model_type, mode_type)
++        self._closed = False
++        self._engine: Any
++        if self.mode_type == "ranking":
++            from vllm_gr.entrypoints.ranking import Ranker
++
++            self._engine = Ranker(model=model, **engine_kwargs)
++        else:
++            from vllm_gr.entrypoints.llm import GRLLM
++
++            self._engine = GRLLM(model=str(model), **engine_kwargs)
++
++    @property
++    def model_type(self) -> str:
++        return self._model_type
++
++    @property
++    def mode_type(self) -> str:
++        return self._mode_type
++
++    @property
++    def is_ranking(self) -> bool:
++        return self.mode_type == "ranking"
++
++    @property
++    def engine(self) -> Any:
++        return self._engine
++
++    def _check_route(self, model_type: str | None, mode_type: str | None) -> None:
++        if mode_type is not None and mode_type != self.mode_type:
++            raise ValueError(f"mode_type {mode_type!r} does not match route {self.mode_type!r}")
++        if model_type is not None and (
++            not isinstance(model_type, str) or model_type != self._model_type
++        ):
++            raise ValueError(
++                f"model_type {model_type!r} does not match checkpoint {self._model_type!r}"
++            )
++
++    def dispatch(
++        self,
++        inputs: Any,
++        *args: Any,
++        model_type: str | None = None,
++        mode_type: str | None = None,
++        task: str | None = None,
++        **kwargs: Any,
++    ) -> Any:
++        """Dispatch decoded inputs without allowing a request to select another checkpoint."""
++        if self._closed:
++            raise RuntimeError("GR model router is closed")
++        self._check_route(model_type, mode_type)
++        if self.mode_type == "ranking":
++            if task not in (None, "ranking"):
++                raise ValueError(f"task {task!r} is incompatible with a ranking model")
++            return self._engine.rank(inputs, *args, **kwargs)
++        if task is None:
++            task = "generate"
++        if not isinstance(task, str) or task not in _NATIVE_TASKS:
++            raise ValueError(f"unsupported native task {task!r}")
++        return getattr(self._engine, task)(inputs, *args, **kwargs)
++
++    def shutdown(self) -> None:
++        if not self._closed:
++            self._closed = True
++            self._engine.shutdown()
++
++    def __enter__(self) -> GRModelRouter:
++        return self
++
++    def __exit__(self, *exc: Any) -> None:
++        self.shutdown()
+diff --git a/vllm_gr/plugin.py b/vllm_gr/plugin.py
+index afb4f7662c071f73cb8a661c42c75c758c08a2d7..ba15dca3cfccbc12a9ea12ee464487284a6d9740 100644
+--- a/vllm_gr/plugin.py
++++ b/vllm_gr/plugin.py
+@@ -26,9 +26,11 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
+     this can be used both by the vLLM plugin loader and by explicit engine
+     startup paths in the main process. Each process checks its native platform before installing runtime patches.
+     """
++    from vllm_gr.engine.ranking import load_ranking_model_state
+     from vllm_gr.engine.startup import configure_model_runner_default
+     from vllm_gr.platforms import get_current_gr_platform
+     from vllm_gr.platforms.errors import UnsupportedBackendError
++    from vllm_gr.ranking_contracts import register_ranking_model_state
+
+     try:
+         integration = get_current_gr_platform()
+@@ -38,6 +40,8 @@ def initialize_runtime(*, required: bool = True) -> dict[str, object]:
+         return {"patch_count": 0, "patches": {}}
+     configure_model_runner_default()
+     integration.check_environment()
++    # Spawned workers receive an existing config and skip scheduler selection.
++    register_ranking_model_state(load_ranking_model_state)
+
+     from vllm_gr.patch import get_last_beam_patch_report, re_apply_patches
+
+diff --git a/vllm_gr/ranking_contracts.py b/vllm_gr/ranking_contracts.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc409477bb7
+--- /dev/null
++++ b/vllm_gr/ranking_contracts.py
+@@ -0,0 +1,339 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Shared ranking contracts and model registration for native pooling."""
++
++from __future__ import annotations
++
++import sys
++from collections.abc import Callable, Mapping, Sequence
++from dataclasses import dataclass, field
++from pathlib import Path
++from threading import RLock
++from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
++
++if TYPE_CHECKING:
++    import torch
++    from vllm.tasks import PoolingTask
++
++
++FeaturesT = TypeVar("FeaturesT", covariant=True)
++
++
++@dataclass(frozen=True, slots=True)
++class RankingRequest(Generic[FeaturesT]):
++    """An opaque feature payload and ordered candidate positions."""
++
++    request_id: str
++    features: FeaturesT
++    candidate_ids: Sequence[int]
++
++    def __post_init__(self) -> None:
++        if not isinstance(self.request_id, str) or not self.request_id:
++            raise ValueError("request_id must be a non-empty string")
++        ids = self.candidate_ids
++        if not isinstance(ids, Sequence) or isinstance(ids, (str, bytes, bytearray)):
++            raise ValueError("candidate_ids must be a sequence of integers")
++        object.__setattr__(self, "candidate_ids", tuple(ids))
++
++
++@dataclass(frozen=True, slots=True)
++class RankingPrompt:
++    """One token prompt and its per-request pooling metadata."""
++
++    token_ids: list[int]
++    extra_kwargs: dict[str, Any] | None = None
++
++
++@dataclass(frozen=True, slots=True)
++class RankingResources:
++    """Call-wide estimates made before materializing prompts."""
++
++    total_tokens: int
++    request_tokens: int
++    padded_tokens: int | None = None
++    feature_bytes: int | None = None
++    workspace_bytes: int | None = None
++
++
++class RankingInputAdapter(Protocol):
++    """Model-specific preparation and interpretation of native pooling results."""
++
++    def validate_model(self, hf_config: Any) -> None: ...
++
++    def estimate(self, rows: Sequence[RankingRequest]) -> RankingResources: ...
++
++    def encode(self, request: RankingRequest, max_model_len: int) -> RankingPrompt: ...
++
++    def decode(self, request: RankingRequest, data: torch.Tensor) -> torch.Tensor: ...
++
++
++RowT = TypeVar("RowT")
++
++
++class RankingWorkerAdapter(Protocol[RowT]):
++    """Translate complete native prompts to model-specific forward arguments."""
++
++    @property
++    def pooling_task(self) -> str: ...
++
++    def parse_request(
++        self, config: Any, token_ids: Sequence[int], extra_kwargs: object
++    ) -> RowT: ...
++
++    def batch_inputs(self, rows: Sequence[RowT], offsets: tuple[int, ...]) -> dict[str, Any]: ...
++
++    def dummy_inputs(self) -> dict[str, Any]: ...
++
++
++_ranking_model_state: type | Callable[[], type] | None = None
++
++
++def register_ranking_model_state(state: type | Callable[[], type]) -> None:
++    """Install the worker state or a lazy loader for it in the current process."""
++    global _ranking_model_state
++    _ranking_model_state = state
++
++
++class RankingModelMixin:
++    """Opt into pre-forward metadata handling in the GR ranking engine."""
++
++    ranking_worker_adapter: RankingWorkerAdapter[Any]
++
++    @staticmethod
++    def get_model_state_cls() -> type:
++        state = _ranking_model_state
++        if state is None:
++            raise RuntimeError(
++                "Ranking model state is not registered. Initialize the GR engine first."
++            )
++        return state if isinstance(state, type) else state()
++
++
++@dataclass(frozen=True, slots=True)
++class ModelRoute:
++    """A frontend policy, independent of vLLM model implementation overrides."""
++
++    mode_type: Literal["generation", "ranking"] = "generation"
++    input_adapter: Callable[[Path, dict[str, Any]], RankingInputAdapter] | None = None
++    pooling_task: PoolingTask | None = None
++
++    def __post_init__(self) -> None:
++        if self.mode_type == "ranking":
++            if not callable(self.input_adapter) or not self.pooling_task:
++                raise ValueError("ranking requires an input_adapter and pooling_task")
++        elif (
++            self.mode_type != "generation"
++            or self.input_adapter is not None
++            or self.pooling_task is not None
++        ):
++            raise ValueError("invalid mode_type or unexpected ranking settings")
++
++
++@dataclass(frozen=True)
++class ModelRegistration:
++    config_cls: type
++    architectures: dict[str, str]
++    attention_backends: dict[str, str] = field(default_factory=dict)
++    # Optional validation for native sync prompts and async EngineCore requests.
++    validate_request: Callable[[Any, Any, Any], None] | None = None
++    # Complete prompts must produce all scores in the same scheduler step.
++    single_step_pooling: bool = False
++
++
++_NATIVE_ROUTE = ModelRoute()
++MODEL_REGISTRY: dict[str, ModelRegistration] = {}
++_registration_lock = RLock()
++
++
++def validate_architectures(names: object) -> list[str]:
++    if not isinstance(names, list) or any(
++        not isinstance(name, str) or not name or name.strip() != name for name in names
++    ):
++        raise ValueError("architectures must contain non-empty strings without padding")
++    return names
++
++
++class GRModelRegistry:
++    """Resolve a frontend policy by exact checkpoint identity before engine startup."""
++
++    _routes: dict[tuple[str, str], ModelRoute] = {}
++
++    @classmethod
++    def register(cls, model_type: str, architecture: str, route: ModelRoute) -> None:
++        with _registration_lock:
++            cls._check_route(model_type, architecture, route)
++            cls._routes.setdefault((model_type, architecture), route)
++
++    @classmethod
++    def _check_route(cls, model_type: str, architecture: str, route: ModelRoute) -> None:
++        key = (model_type, architecture)
++        if not all(isinstance(s, str) and s and s == s.strip() for s in key):
++            raise ValueError(
++                "model_type and architecture must be non-empty strings without padding"
++            )
++        if cls._routes.get(key, route) != route:
++            raise ValueError(f"conflicting route for {model_type}/{architecture}")
++
++    @classmethod
++    def resolve(cls, config: Mapping[str, object]) -> ModelRoute:
++        family = config.get("model_type")
++        names = validate_architectures(config.get("architectures", []))
++        if isinstance(family, str) and len(names) == 1:
++            route = cls._routes.get((family, names[0]))
++            if route is not None:
++                return route
++        # A GR-owned family or a registered architecture cannot silently fall
++        # back. Other architectures of a native family retain vLLM routing.
++        if isinstance(family, str) and family in MODEL_REGISTRY:
++            raise ValueError(f"invalid architectures for model_type={family!r}")
++        if any(architecture in names for _, architecture in cls._routes):
++            raise ValueError("registered architecture does not match model_type")
++        return _NATIVE_ROUTE
++
++
++def model_registration(vllm_config: object | None) -> ModelRegistration | None:
++    """Resolve shared config and platform capabilities by model_type."""
++
++    model_config = getattr(vllm_config, "model_config", None)
++    hf_config = getattr(model_config, "hf_config", None)
++    model_type = getattr(hf_config, "model_type", None)
++    if not isinstance(model_type, str):
++        return None
++    return MODEL_REGISTRY.get(model_type)
++
++
++def _resolved_architecture(vllm_config: object | None) -> str | None:
++    model_config = getattr(vllm_config, "model_config", None)
++    architecture = getattr(model_config, "architecture", None)
++    if architecture:
++        return architecture
++
++    hf_config = getattr(model_config, "hf_config", None)
++    architectures = getattr(hf_config, "architectures", None)
++    if isinstance(architectures, (list, tuple)) and len(architectures) == 1:
++        return architectures[0]
++    return None
++
++
++def ranking_model_registration(
++    vllm_config: object | None,
++) -> ModelRegistration | None:
++    """Return the model registration when the resolved architecture ranks."""
++    registration = model_registration(vllm_config)
++    architecture = _resolved_architecture(vllm_config)
++    if registration is None or architecture not in registration.architectures:
++        return None
++    route = GRModelRegistry.resolve(
++        {
++            "model_type": getattr(registration.config_cls, "model_type", None),
++            "architectures": [architecture],
++        }
++    )
++    return registration if route.mode_type == "ranking" else None
++
++
++def ranking_gr_model(vllm_config: object | None) -> bool:
++    """Return whether the loaded model uses the vLLM-GR ranking lifecycle."""
++    return ranking_model_registration(vllm_config) is not None
++
++
++def ranking_model_requested_from_config(config: Mapping[str, object]) -> bool:
++    """Classify a raw model config before vLLM resolves its architecture."""
++
++    return GRModelRegistry.resolve(config).mode_type == "ranking"
++
++
++def get_model_attention_backend(vllm_config: object) -> type:
++    """Resolve a registered model's backend for the active device."""
++    from vllm.utils.import_utils import resolve_obj_by_qualname
++
++    from vllm_gr.platforms import get_current_gr_platform
++
++    registration = model_registration(vllm_config)
++    if registration is None:
++        raise ValueError("The loaded model has no vLLM-GR registration")
++    platform = get_current_gr_platform()
++    path = registration.attention_backends.get(platform.backend_id)
++    if path is None:
++        raise RuntimeError(f"{platform.backend_id} has no registered attention backend")
++    backend = resolve_obj_by_qualname(path)
++    if not isinstance(backend, type):
++        raise TypeError(f"Registered attention backend {path!r} is not a class")
++    return backend
++
++
++def _matches_registration(entry: Any, model_path: str) -> bool:
++    # vLLM 0.36 stores either a lazy import target or an already loaded class.
++    # Resolving lazy models during plugin initialization can initialize CUDA
++    # before workers fork. An eager GR class is already in its defining module.
++    module, name = model_path.split(":")
++    if hasattr(entry, "module_name"):
++        return (entry.module_name, entry.class_name) == (module, name)
++    expected = getattr(sys.modules.get(module), name, None)
++    return expected is not None and entry.load_model_cls() is expected
++
++
++def _install_native_models(registrations: Mapping[str, ModelRegistration]) -> None:
++    """Check config and architecture ownership before changing either native registry."""
++
++    from transformers import AutoConfig
++    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
++    from vllm.model_executor.models import ModelRegistry
++
++    for model_type, registration in registrations.items():
++        if (
++            model_type in CONFIG_MAPPING
++            and CONFIG_MAPPING[model_type] is not registration.config_cls
++        ):
++            raise RuntimeError(f"Conflicting Transformers config registration for {model_type}")
++        for architecture, model_path in registration.architectures.items():
++            entry = ModelRegistry.models.get(architecture)
++            if entry is not None and not _matches_registration(entry, model_path):
++                raise RuntimeError(
++                    f"Conflicting vLLM registration for {architecture}: expected {model_path}"
++                )
++
++    for model_type, registration in registrations.items():
++        if model_type not in CONFIG_MAPPING:
++            AutoConfig.register(model_type, registration.config_cls)
++        for architecture, model_path in registration.architectures.items():
++            if architecture not in ModelRegistry.models:
++                ModelRegistry.register_model(architecture, model_path)
++
++
++def register_ranking_gr_models() -> None:
++    """Install all previously declared models in Transformers and vLLM."""
++    with _registration_lock:
++        _install_native_models(MODEL_REGISTRY)
++
++
++def register_ranking_model(
++    model_type: str, *, registration: ModelRegistration, route: ModelRoute
++) -> None:
++    """Install one provider's native targets before publishing its GR contracts."""
++    if not isinstance(route, ModelRoute) or route.mode_type != "ranking":
++        raise ValueError("a ranking model requires a ranking route")
++    if not isinstance(registration.config_cls, type) or (
++        getattr(registration.config_cls, "model_type", None) != model_type
++    ):
++        raise ValueError("config_cls.model_type must match model_type")
++    if not registration.architectures:
++        raise ValueError("a ranking model requires at least one architecture")
++
++    with _registration_lock:
++        if MODEL_REGISTRY.get(model_type, registration) != registration:
++            raise ValueError(f"conflicting model registration for {model_type!r}")
++        routes = {}
++        for architecture, path in registration.architectures.items():
++            GRModelRegistry._check_route(model_type, architecture, route)
++            if not isinstance(path, str) or path.count(":") != 1:
++                raise ValueError(f"invalid model path for {architecture}")
++            module, name = path.split(":")
++            if not name.isidentifier() or not all(s.isidentifier() for s in module.split(".")):
++                raise ValueError(f"invalid model path for {architecture}")
++            routes[model_type, architecture] = route
++
++        _install_native_models({model_type: registration})
++        GRModelRegistry._routes.update(routes)
++        MODEL_REGISTRY.setdefault(model_type, registration)
+diff --git a/vllm_gr/ranking_providers.py b/vllm_gr/ranking_providers.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddacfc988239346c180612b6bafac937eb8e8d86
+--- /dev/null
++++ b/vllm_gr/ranking_providers.py
+@@ -0,0 +1,93 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Select a process-local ranking provider by exact checkpoint identity."""
++
++from __future__ import annotations
++
++import json
++from collections.abc import Mapping
++from importlib import metadata
++from pathlib import Path
++from typing import Any
++
++from vllm_gr import ranking_contracts as contracts
++
++RANKING_WORKER = "vllm_gr.v1.worker.cuda.ranking_worker.RankingWorker"
++
++
++def ensure_ranking_provider(config: Mapping[str, object]) -> tuple[str, str] | None:
++    """Load only the matching entry point. A provider must register its own family."""
++    family = config.get("model_type")
++    if not isinstance(family, str) or not family or family.strip() != family:
++        raise ValueError("model config requires a non-empty model_type without padding")
++    names = contracts.validate_architectures(config.get("architectures", []))
++    matches = [
++        ep for ep in metadata.entry_points(group="vllm_gr.ranking_providers") if ep.name == family
++    ]
++    if not matches:
++        return None
++    if len(matches) > 1:
++        raise RuntimeError(f"Multiple ranking providers for {family!r}")
++    if len(names) != 1:
++        raise ValueError(f"Expected one architecture for ranking provider {family!r}")
++    if family not in contracts.MODEL_REGISTRY:
++        register = matches[0].load()
++        register()
++
++    registration = contracts.MODEL_REGISTRY.get(family)
++    if registration is None:
++        raise RuntimeError(f"Ranking provider did not register {family!r}")
++    if (
++        names[0] not in registration.architectures
++        or contracts.GRModelRegistry.resolve(config).mode_type != "ranking"
++    ):
++        raise ValueError(f"invalid architectures for model_type={family!r}")
++    return family, names[0]
++
++
++def ensure_provider_before_native_config(args: Any) -> tuple[str, str] | None:
++    """Bootstrap local HF checkpoints before EngineArgs constructs ModelConfig."""
++    hf_path = getattr(args, "hf_config_path", None)
++    source = hf_path or getattr(args, "model", None)
++    if not isinstance(source, (str, Path)) or not source:
++        return None
++    path = Path(source)
++    if not hf_path or path.is_dir():
++        path /= "config.json"
++    if not path.is_file():
++        return None
++
++    config = json.loads(path.read_text(encoding="utf-8"))
++    if not isinstance(config, dict):
++        return None
++    overrides = getattr(args, "hf_overrides", None)
++    if isinstance(overrides, Mapping):
++        config.update(overrides)
++    if not config.get("model_type"):
++        return None  # Native config parsers may infer a family.
++    if config.get("architectures") is None:
++        config.pop("architectures", None)  # Native HF configs can serialize the default null.
++    return ensure_ranking_provider(config)
++
++
++def resolved_identity(vllm_config: Any) -> tuple[str, str | None] | None:
++    model = getattr(vllm_config, "model_config", None)
++    family = getattr(getattr(model, "hf_config", None), "model_type", None)
++    if not isinstance(family, str) or not family:
++        return None
++    return family, contracts._resolved_architecture(vllm_config)
++
++
++def ensure_provider_from_vllm_config(vllm_config: Any) -> None:
++    """Restore registration before EngineCore delegation or worker construction."""
++    identity = resolved_identity(vllm_config)
++    selected = None
++    if identity is not None:
++        family, architecture = identity
++        selected = ensure_ranking_provider(
++            {"model_type": family, "architectures": [architecture] if architecture else []}
++        )
++    parallel = getattr(vllm_config, "parallel_config", None)
++    if selected is None and getattr(parallel, "worker_cls", None) == RANKING_WORKER:
++        raise RuntimeError(f"Missing ranking provider for {identity!r}")
+diff --git a/vllm_gr/v1/core/sched/ranking_scheduler.py b/vllm_gr/v1/core/sched/ranking_scheduler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec6d56aead6ce2a90724c46db4d4dccb9460602d
+--- /dev/null
++++ b/vllm_gr/v1/core/sched/ranking_scheduler.py
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Engine-local completion checks for single-step pooling."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++import torch
++from vllm.outputs import RequestError
++from vllm.v1.core.sched.async_scheduler import AsyncScheduler
++from vllm.v1.core.sched.scheduler import Scheduler
++from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
++from vllm.v1.request import RequestStatus
++
++from vllm_gr.engine.ranking import check_ranking_step
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.core.sched.scheduler import Scheduler as _Base
++    from vllm.v1.outputs import ModelRunnerOutput
++else:
++    _Base = object
++
++
++class _RankingCompletion(_Base):
++    def update_from_output(
++        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
++    ) -> dict[int, EngineCoreOutputs]:
++        # EngineCore has drained in-flight aborts. Check every remaining row
++        # before the native scheduler decrements counters or completes any row.
++        invalid = check_ranking_step(self.requests, scheduler_output, model_runner_output)
++        failed = self.finish_requests(invalid, RequestStatus.FINISHED_ERROR) if invalid else []
++        replies = super().update_from_output(scheduler_output, model_runner_output)
++        for request in failed:
++            client = request.client_index
++            if client not in replies:
++                replies[client] = EngineCoreOutputs(outputs=[])
++            # AsyncLLM routes RequestError. The offline v0.36 processor requires
++            # a tensor even on failure and drops the error field. A zero-row
++            # score column is reserved for this case (K is strictly positive).
++            replies[client].outputs.append(
++                EngineCoreOutput(
++                    request_id=request.request_id,
++                    new_token_ids=[],
++                    finish_reason=request.get_finished_reason(),
++                    events=request.take_events(),
++                    trace_headers=request.trace_headers,
++                    pooling_output=torch.empty((0, 1), dtype=torch.float32, device="cpu"),
++                    error=RequestError(
++                        code="non_finite_scores", message="Non-finite ranking scores"
++                    ),
++                )
++            )
++        return replies
++
++
++class RankingScheduler(_RankingCompletion, Scheduler):
++    """Synchronous native pooling with complete-step validation."""
++
++
++class RankingAsyncScheduler(_RankingCompletion, AsyncScheduler):
++    """Asynchronous native pooling with complete-step validation."""
+diff --git a/vllm_gr/v1/engine/beam_session_client.py b/vllm_gr/v1/engine/beam_session_client.py
+index ec9ac795519666584ef79c8ce54d011add6d2593..27c46260d11dcec6670e6340ae56fc87e1c0f0a9 100644
+--- a/vllm_gr/v1/engine/beam_session_client.py
++++ b/vllm_gr/v1/engine/beam_session_client.py
+@@ -250,10 +250,58 @@ def install_gr_frontend_methods(llm_engine_cls: type[Any], async_llm_cls: type[A
+     async_llm_cls.release_gr_session = release_gr_session_async
+
+
+-# Native frontend submission methods wrapped by the dead-engine rollback.
++# Native frontend submission methods wrapped for admission and rollback.
+ _FRONTEND_NATIVE: dict[str, Callable[..., Any]] = {}
+
+
++def pooling_request_factory_offline(self: Any, ctx: Any) -> Any:
++    """Check original token IDs before offline encode renders its first tile."""
++    factory, count = _FRONTEND_NATIVE["pooling_request_factory_offline"](self, ctx)
++    if not ctx.tokenization_kwargs:
++        return factory, count
++
++    from vllm.exceptions import VLLMValidationError
++
++    from vllm_gr.engine.ranking import validate_ranking_token_layout
++    from vllm_gr.ranking_contracts import ranking_model_registration
++
++    registration = ranking_model_registration(self.vllm_config)
++    if registration is None or registration.validate_request is None:
++        return factory, count
++
++    # The native factory is repeatable and has already normalized list
++    # and dict prompts and resolved all tokenization aliases.
++    for row in factory():
++        prompt = row["prompts"]
++        if isinstance(prompt, dict) and "prompt_token_ids" in prompt:
++            try:
++                validate_ranking_token_layout(prompt, self.renderer.tokenizer, row["tok_params"])
++            except ValueError as exc:
++                raise VLLMValidationError(str(exc)) from exc
++    return factory, count
++
++
++def _validate_frontend_request(
++    engine: Any, args: tuple[Any, ...], kwargs: dict[str, Any], *, sync_frontend: bool
++) -> None:
++    """Both public add_request methods take the same arguments through tokenization_kwargs."""
++    from vllm_gr.engine.ranking import validate_ranking_submission
++
++    try:
++        validate_ranking_submission(
++            getattr(engine, "vllm_config", None),
++            args[1] if len(args) > 1 else kwargs.get("prompt"),
++            args[2] if len(args) > 2 else kwargs.get("params"),
++            renderer=getattr(engine, "renderer", None),
++            tokenization_kwargs=args[5] if len(args) > 5 else kwargs.get("tokenization_kwargs"),
++            sync_frontend=sync_frontend,
++        )
++    except ValueError as exc:
++        from vllm.exceptions import VLLMValidationError
++
++        raise VLLMValidationError(str(exc)) from exc
++
++
+ def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
+     """Roll back frontend registration on a failed hand-off to EngineCore.
+
+@@ -267,6 +315,7 @@ def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
+
+     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+
++    _validate_frontend_request(self, args, kwargs, sync_frontend=True)
+     processor = self.output_processor
+     states, parents = len(processor.request_states), len(processor.parent_requests)
+     try:
+@@ -280,6 +329,12 @@ def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
+         raise
+
+
++async def async_llm_public_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
++    """Check the original layout before AsyncLLM renders or splits the request."""
++    _validate_frontend_request(self, args, kwargs, sync_frontend=False)
++    return await _FRONTEND_NATIVE["async_llm_public_add_request"](self, *args, **kwargs)
++
++
+ async def async_llm_add_request(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+     """AsyncLLM counterpart of ``llm_engine_add_request`` for one request.
+
+@@ -288,6 +343,15 @@ async def async_llm_add_request(self: Any, request: Any, *args: Any, **kwargs: A
+     """
+     from vllm.v1.engine.exceptions import EngineDeadError
+
++    from vllm_gr.engine.ranking import validate_ranking_submission
++
++    try:
++        validate_ranking_submission(getattr(self, "vllm_config", None), request)
++    except ValueError as exc:
++        from vllm.exceptions import VLLMValidationError
++
++        raise VLLMValidationError(str(exc)) from exc
++
+     try:
+         return await _FRONTEND_NATIVE["async_llm_add_request"](self, request, *args, **kwargs)
+     except EngineDeadError:
+diff --git a/vllm_gr/v1/engine/core_client_patch.py b/vllm_gr/v1/engine/core_client_patch.py
+index 0c46ebe4df878bd0962e82e0298ec31ca030a6f7..14368c1b27af7592c86c9e1d2e81fd37a3b38119 100644
+--- a/vllm_gr/v1/engine/core_client_patch.py
++++ b/vllm_gr/v1/engine/core_client_patch.py
+@@ -11,7 +11,9 @@ from vllm.v1.engine.core_client import AsyncMPClient, EngineCoreClient, SyncMPCl
+ from vllm_gr.v1.engine.beam_session_client import (
+     _FRONTEND_NATIVE,
+     async_llm_add_request,
++    async_llm_public_add_request,
+     llm_engine_add_request,
++    pooling_request_factory_offline,
+ )
+ from vllm_gr.v1.engine.core import has_gr_config
+ from vllm_gr.v1.engine.core_client import (
+@@ -57,6 +59,7 @@ def apply_engine_client_patches() -> None:
+
+
+ def apply_async_llm_patches() -> None:
++    from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
+     from vllm.v1.engine.async_llm import AsyncLLM
+     from vllm.v1.engine.llm_engine import LLMEngine
+
+@@ -64,7 +67,14 @@ def apply_async_llm_patches() -> None:
+
+     install_gr_frontend_methods(LLMEngine, AsyncLLM)
+     for owner, name, key, patched in (
++        (
++            PoolingIOProcessor,
++            "get_request_factory_offline",
++            "pooling_request_factory_offline",
++            pooling_request_factory_offline,
++        ),
+         (LLMEngine, "add_request", "llm_engine_add_request", llm_engine_add_request),
++        (AsyncLLM, "add_request", "async_llm_public_add_request", async_llm_public_add_request),
+         (AsyncLLM, "_add_request", "async_llm_add_request", async_llm_add_request),
+     ):
+         native = getattr(owner, name)
+@@ -94,13 +104,17 @@ def validate_engine_clients_patch() -> str | None:
+
+
+ def validate_async_llm_patch() -> str | None:
++    from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
+     from vllm.v1.engine.async_llm import AsyncLLM
+     from vllm.v1.engine.llm_engine import LLMEngine
+
+     from vllm_gr.v1.engine import beam_session_client
+
+     valid = (
+-        getattr(LLMEngine, "add_request", None) is llm_engine_add_request
++        getattr(PoolingIOProcessor, "get_request_factory_offline", None)
++        is pooling_request_factory_offline
++        and getattr(LLMEngine, "add_request", None) is llm_engine_add_request
++        and getattr(AsyncLLM, "add_request", None) is async_llm_public_add_request
+         and getattr(AsyncLLM, "_add_request", None) is async_llm_add_request
+     )
+     for cls, suffix in ((LLMEngine, "sync"), (AsyncLLM, "async")):
+diff --git a/vllm_gr/v1/engine/engine_core_patch.py b/vllm_gr/v1/engine/engine_core_patch.py
+index 94f89e36f94ee2d91a372c379168f99b8c15895e..b81bbe251fd34c71c60c1468f0b8f5a19ae5830f 100644
+--- a/vllm_gr/v1/engine/engine_core_patch.py
++++ b/vllm_gr/v1/engine/engine_core_patch.py
+@@ -99,10 +99,12 @@ def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+     _run_engine_core_active = True
+     try:
+         from vllm_gr.platforms import get_current_gr_platform
++        from vllm_gr.ranking_providers import ensure_provider_from_vllm_config
+
++        config = kwargs.get("vllm_config")
++        ensure_provider_from_vllm_config(config)
+         integration = get_current_gr_platform(required=False)
+         delegate, vendor_entry = _resolve_child_entrypoint(integration)
+-        config = kwargs.get("vllm_config")
+         if not _use_gr_core(config, dp_rank):
+             return delegate(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
+
+diff --git a/vllm_gr/v1/worker/cuda/ranking_worker.py b/vllm_gr/v1/worker/cuda/ranking_worker.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba91cbfa96ae1f6eed2f8e548f4751fad465acb6
+--- /dev/null
++++ b/vllm_gr/v1/worker/cuda/ranking_worker.py
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Native pooling worker with process-local ranking registration."""
++
++from vllm.v1.worker.gpu_worker import Worker
++
++from vllm_gr.ranking_providers import ensure_provider_from_vllm_config
++
++
++class RankingWorker(Worker):
++    def __init__(self, vllm_config, *args, **kwargs):
++        ensure_provider_from_vllm_config(vllm_config)
++        super().__init__(vllm_config, *args, **kwargs)
+diff --git a/vllm_gr/v1/worker/cuda/worker.py b/vllm_gr/v1/worker/cuda/worker.py
+index ee28696bcde629d21bca73a06af3d432ee124cf8..efe8827fb50f37f5f94a0cfcd94a6e3419ee3003 100644
+--- a/vllm_gr/v1/worker/cuda/worker.py
++++ b/vllm_gr/v1/worker/cuda/worker.py
+@@ -16,10 +16,12 @@ class CudaGRWorker(Worker):
+     gr_freeze_gc_after_warmup = freeze_gc_after_warmup
+     reload_trie = reload_trie
+
+-    def __init__(self, *args, **kwargs):
++    def __init__(self, vllm_config, *args, **kwargs):
+         from vllm_gr.platforms import install_gr_platform_on_worker
++        from vllm_gr.ranking_providers import ensure_provider_from_vllm_config
+
+-        super().__init__(*args, **kwargs)
++        ensure_provider_from_vllm_config(vllm_config)
++        super().__init__(vllm_config, *args, **kwargs)
+         install_gr_platform_on_worker(self.vllm_config)
+
+     def _make_model_runner(self):
+diff --git a/vllm_gr/v1/worker/ranking_v2.py b/vllm_gr/v1/worker/ranking_v2.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..10f0f0084b8a654b2d6c9cf36bcab9466db76186
+--- /dev/null
++++ b/vllm_gr/v1/worker/ranking_v2.py
+@@ -0,0 +1,93 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Shared ModelRunner V2 state for single-forward ranking models."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from vllm.v1.core.sched.output import NewRequestData
++from vllm.v1.worker.gpu.input_batch import InputBatch
++from vllm.v1.worker.gpu.model_states.default import DefaultModelState
++from vllm.v1.worker.gpu.states import RequestState
++
++from vllm_gr.ranking_contracts import RankingWorkerAdapter
++
++
++class RankingModelState(DefaultModelState):
++    """Track per-request metadata and gather it in native execution order."""
++
++    supports_prompt_embeds = False
++
++    def __init__(self, *args: Any, **kwargs: Any) -> None:
++        super().__init__(*args, **kwargs)
++        adapter = getattr(self.model, "ranking_worker_adapter", None)
++        if adapter is None:
++            raise ValueError("RankingModelState requires a ranking_worker_adapter")
++        self._adapter: RankingWorkerAdapter[Any] = adapter
++        self._ranking_rows: dict[str, tuple[int, Any]] = {}
++
++    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
++        params = new_req_data.pooling_params
++        tokens = new_req_data.prompt_token_ids
++        if (
++            new_req_data.sampling_params is not None
++            or params is None
++            or params.task != self._adapter.pooling_task
++            or not tokens
++            or new_req_data.prompt_embeds is not None
++        ):
++            raise ValueError(
++                f"ranking requires {self._adapter.pooling_task} pooling with prompt token IDs"
++            )
++        if new_req_data.num_computed_tokens or new_req_data.prefill_token_ids != tokens:
++            raise ValueError("ranking requires the complete original prompt")
++        row = self._adapter.parse_request(self.model_config.hf_config, tokens, params.extra_kwargs)
++        super().add_request(req_index, new_req_data)
++        self._ranking_rows[new_req_data.req_id] = (len(tokens), row)
++
++    def remove_request(self, req_id: str) -> None:
++        self._ranking_rows.pop(req_id, None)
++        super().remove_request(req_id)
++
++    def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
++        inputs: dict[str, Any] = super().prepare_inputs(input_batch, req_states)
++        req_ids = input_batch.req_ids
++        # Native profiling has zero prefill lengths and no registered slots.
++        # Missing metadata on a live request must never trigger profiling.
++        if (
++            req_ids
++            and not input_batch.prefill_len_np.any()
++            and all(req_id not in req_states.req_id_to_index for req_id in req_ids)
++        ):
++            extra = self._adapter.dummy_inputs()
++        else:
++            extra = self._batch_inputs(input_batch)
++        if inputs.keys() & extra.keys():
++            raise ValueError("ranking adapter cannot overwrite native model inputs")
++        inputs.update(extra)
++        return inputs
++
++    def _batch_inputs(self, batch: InputBatch) -> dict[str, Any]:
++        ids = batch.req_ids
++        offsets = tuple(batch.query_start_loc_np[: len(ids) + 1].tolist())
++        if (
++            not ids
++            or len(offsets) != len(ids) + 1
++            or offsets[0] != 0
++            or offsets[-1] != batch.num_tokens
++        ):
++            raise ValueError("invalid ranking query offsets")
++        rows = []
++        scheduled = batch.num_scheduled_tokens.tolist()
++        computed = batch.num_computed_tokens_np.tolist()
++        for i, (req_id, length, prefix) in enumerate(zip(ids, scheduled, computed, strict=True)):
++            try:
++                prompt_length, row = self._ranking_rows[req_id]
++            except KeyError as exc:
++                raise ValueError("ranking request has no registered pooling metadata") from exc
++            if prefix != 0 or length != prompt_length or offsets[i + 1] - offsets[i] != length:
++                raise ValueError("ranking requires a complete, uncached prompt in one forward")
++            rows.append(row)
++        return self._adapter.batch_inputs(rows, offsets)

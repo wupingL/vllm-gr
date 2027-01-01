@@ -1,0 +1,648 @@
+diff --git a/tests/helpers/hstu.py b/tests/helpers/hstu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c6531a855
+--- /dev/null
++++ b/tests/helpers/hstu.py
+@@ -0,0 +1,97 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++
++"""Single-layer HSTU checkpoint shared by CUDA and Ascend integration tests."""
++
++import json
++from pathlib import Path
++
++import torch
++from safetensors.torch import save_file
++
++from vllm_gr.models.config.hstu import HSTUConfig
++
++
++def write_hstu_checkpoint(path: Path, *, heads: int = 1) -> None:
++    # Single attention layer. Build the checkpoint on the host before vLLM
++    # initializes the device and distributed model-parallel groups.
++    tables = {"item": 64, "user": 16, "category": 8}
++    version = "synthetic-1"
++    cfg = HSTUConfig(
++        architectures=["HSTUForCausalLM"],
++        hidden_size=128,
++        num_hidden_layers=1,
++        num_attention_heads=heads,
++        head_dim=128 // heads,
++        num_position_buckets=32,
++        num_time_buckets=8,
++        preprocessor_hidden_dim=32,
++        action_embedding_dim=8,
++        action_weights=[1, 2],
++        embedding_version=version,
++        synthetic_tables=list(tables),
++        task_config={
++            "user_embedding_min_length": 1,
++            "embedding_configs": [
++                {"table_name": name, "vocab_size": size, "dim": 16, "version": version}
++                for name, size in tables.items()
++            ],
++        },
++    )
++    (path / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
++    rng = torch.Generator().manual_seed(91)
++
++    def tensor(*shape: int) -> torch.Tensor:
++        return torch.empty(shape).uniform_(-0.125, 0.125, generator=rng)
++
++    weights = {
++        f"_embedding_collection._{name}_embedding.weight": tensor(size, 16)
++        for name, size in tables.items()
++    }
++
++    def linear(key: str, inputs: int, outputs: int) -> None:
++        weights[key + ".weight"] = tensor(outputs, inputs)
++        weights[key + ".bias"] = tensor(outputs)
++
++    def norm(key: str, width: int) -> None:
++        weights[key + ".weight"] = torch.ones(width)
++        weights[key + ".bias"] = torch.zeros(width)
++
++    def mlp(key: str, inputs: int, hidden: int, outputs: int = 128) -> None:
++        linear(key + ".0", inputs, hidden)
++        norm(key + ".1", hidden)
++        linear(key + ".2", hidden, outputs)
++        if outputs != 1:
++            norm(key + ".3", outputs)
++
++    pre = "model._input_preprocessor."
++    for name in ("content", "additional", "action"):
++        mlp(pre + f"_{name}_embedding_mlp", 16, 32)
++    action = pre + "_action_encoder."
++    weights[action + "_action_embedding_table"] = tensor(2, 8)
++    weights[action + "_target_action_embedding_table"] = tensor(1, 16)
++    weights[action + "_combined_action_weights"] = torch.tensor(cfg.action_weights)
++    linear(pre + "_batched_contextual_linear", 16, 128)
++    weights["model._positional_encoder._position_embeddings_weight"] = tensor(32, 128)
++    weights["model._positional_encoder._timestamp_embeddings_weight"] = tensor(9, 128)
++    layer = "model.layers.0."
++    linear(layer + "_linear_uvqk", 128, 512)
++    weights[layer + "_linear_proj.weight"] = tensor(128, 384)
++    norm(layer + "_input_layernorm", 128)
++    norm(layer + "_output_layernorm", 128)
++    post = "model._output_postprocessor."
++    weights[post + "_period_units"] = torch.tensor([[3600, 86400]])
++    weights[post + "_units_per_period"] = torch.tensor([[24, 7]])
++    linear(post + "_time_feature_combiner", 132, 128)
++    norm(post + "_layer_norm", 128)
++    mlp("_dense_module._item_embedding_mlp", 32, 512)
++    mlp("_dense_module._multitask_module._prediction_module", 128, 512, 1)
++    save_file(
++        weights,
++        path / "model.safetensors",
++        metadata={
++            "embedding_version": version,
++            "synthetic_tables": json.dumps(list(tables)),
++        },
++    )
+diff --git a/tests/platforms/test_hstu_ascend.py b/tests/platforms/test_hstu_ascend.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a212cd30005a1451447cd8f6b1f15b789ce4ec70
+--- /dev/null
++++ b/tests/platforms/test_hstu_ascend.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++
++# mypy: disallow_untyped_decorators=False
++"""Host-only Ascend HSTU admission and vendor operator discovery."""
++
++import builtins
++import sys
++from pathlib import Path
++from types import ModuleType, SimpleNamespace
++from typing import Any
++
++import pytest
++import torch
++
++from vllm_gr.models.adapters.hstu import HSTUFeatures, HSTUInputAdapter
++from vllm_gr.models.config.hstu import HSTUConfig
++from vllm_gr.platforms.npu.gr.hstu import (
++    WORKER,
++    configure_pooling,
++    hstu_operator,
++    validate_heads,
++)
++from vllm_gr.ranking_contracts import RankingRequest
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
++
++
++@pytest.mark.parametrize("heads", [2, 4, 6, 8])
++@pytest.mark.parametrize("size", [16, 128, 256, 512])
++def test_supported_ascend_heads(heads: int, size: int) -> None:
++    validate_heads(heads, size)
++
++
++@pytest.mark.parametrize("heads,size", [(1, 64), (3, 128), (10, 128), (2, 0), (2, 24), (2, 528)])
++def test_invalid_ascend_heads(heads: int, size: int) -> None:
++    with pytest.raises(ValueError, match="head"):
++        validate_heads(heads, size)
++
++
++@pytest.mark.parametrize(
++    "key,value", [("block_size", 32), ("tensor_parallel_size", 2), ("worker_cls", "other")]
++)
++def test_reject_conflicting_engine_settings(key: str, value: object) -> None:
++    with pytest.raises(ValueError, match="Ascend HSTU"):
++        configure_pooling(HSTUConfig(num_attention_heads=2), {key: value})
++
++
++def test_provider_declares_both_backends_without_importing_vendor_ops(
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    from vllm_gr import ranking_contracts as contracts
++    from vllm_gr.models.providers.hstu import register
++
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    monkeypatch.setattr(contracts, "_install_native_models", lambda registrations: None)
++    register()
++    register()
++    entry = contracts.MODEL_REGISTRY["hstu"]
++    assert entry.attention_backends == {
++        "cuda": "vllm_gr.v1.attention.backends.cuda.hstu_attn.CudaHSTUAttentionBackend",
++        "ascend": "vllm_gr.v1.attention.backends.ascend.hstu_attn.AscendHSTUAttentionBackend",
++    }
++    assert entry.single_step_pooling
++    route = contracts.GRModelRegistry.resolve(
++        {"model_type": "hstu", "architectures": ["HSTUForCausalLM"]}
++    )
++    assert route.input_adapter is HSTUInputAdapter
++
++
++def test_ascend_changes_only_hstu_worker_and_page_size(
++    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    cfg = HSTUConfig(num_attention_heads=2, max_seq_len=1024)
++    monkeypatch.setattr(
++        "vllm_gr.models.adapters.hstu.check_checkpoint", lambda *a, **kw: (cfg, object())
++    )
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: "ascend")
++    options: dict[str, Any] = {"async_scheduling": True}
++    adapter = HSTUInputAdapter(tmp_path, options)
++    assert options["worker_cls"] == WORKER
++    assert options["block_size"] == 128 and options["async_scheduling"] is True
++    assert "additional_config" not in options
++    items = [5] * 512
++    row = RankingRequest("limit", HSTUFeatures(2, [(1, 1)]), items)
++    prompt = adapter.encode(row, 1024)
++    assert prompt.token_ids == [1, 4097, *items]
++    assert prompt.extra_kwargs == {"uid": 2, "candidate_count": 512}
++    oversized = RankingRequest("large", row.features, [*items, 6])
++    with pytest.raises(ValueError, match="512"):
++        adapter.encode(oversized, 1024)
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: None)
++    cuda: dict[str, Any] = {}
++    assert HSTUInputAdapter(tmp_path, cuda).encode(oversized, 1024)
++    assert cuda["block_size"] == 32 and "worker_cls" not in cuda
++
++
++@pytest.fixture(autouse=True)
++def reset_probe() -> Any:
++    hstu_operator.cache_clear()
++    yield
++    hstu_operator.cache_clear()
++
++
++@pytest.mark.parametrize("failure", [ImportError("wheel missing"), OSError("library missing")])
++def test_ops_rec_unavailable_once(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
++    monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
++    original = builtins.__import__
++    calls = []
++
++    def load(name: str, *args: Any, **kwargs: Any) -> Any:
++        if name == "ops_rec":
++            calls.append(name)
++            raise failure
++        return original(name, *args, **kwargs)
++
++    monkeypatch.setattr(builtins, "__import__", load)
++    for _ in range(2):
++        op, reason = hstu_operator()
++        assert op is None and reason is not None
++        assert "ops_rec" in reason and str(failure) in reason
++    assert calls == ["ops_rec"]
++
++
++def test_missing_registration(monkeypatch: pytest.MonkeyPatch) -> None:
++    for name in ("ops_rec", "torch_npu"):
++        monkeypatch.setitem(sys.modules, name, ModuleType(name))
++    monkeypatch.setattr(torch.ops, "ops_rec", SimpleNamespace())
++    assert hstu_operator() == (None, "torch.ops.ops_rec.hstu_forward_v2 is unavailable")
+diff --git a/tests/v1/attention/test_hstu_ascend_attention.py b/tests/v1/attention/test_hstu_ascend_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..74fa8070e6e0f136775f9851f42fdc0ae585edec
+--- /dev/null
++++ b/tests/v1/attention/test_hstu_ascend_attention.py
+@@ -0,0 +1,136 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++
++# mypy: disallow_untyped_decorators=False
++"""Ascend HSTU launch geometry, import isolation and device numerics."""
++
++import subprocess
++import sys
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize("first", ["cuda", "ascend"])
++def test_registration_order_in_fresh_interpreter(first: str) -> None:
++    pytest.importorskip("vllm")
++    second = "ascend" if first == "cuda" else "cuda"
++    script = """
++import importlib, sys, torch
++for name in sys.argv[1:]:
++    importlib.import_module(f"vllm_gr.v1.attention.backends.{name}.hstu_attn")
++schema = str(torch.ops.vllm_gr.hstu_attn_forward.default._schema)
++assert 'scaling_seqlen' in schema, schema
++from vllm_gr.v1.attention.backends.ascend import hstu_attn
++from unittest.mock import Mock
++op = Mock(return_value=torch.zeros(1, 2, 16))
++hstu_attn.hstu_operator = lambda: (op, None)
++impl = hstu_attn.AscendHSTUAttentionImpl(2,16,0.25,2,None,None,'auto')
++q = torch.zeros(1,2,16)
++from vllm_gr.v1.attention.backends.hstu_attn import build_hstu_attention_metadata
++state = build_hstu_attention_metadata([1],[1],context_len=0,device=q.device)
++impl._forward_hstu_attention(q,q,q,state)
++assert op.call_count == 1
++"""
++    subprocess.run([sys.executable, "-c", script, first, second], check=True, timeout=90)
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize("counts", [[1, 7], [7, 1]])
++def test_launch_bound_is_independent_of_normalization(
++    monkeypatch: pytest.MonkeyPatch, counts: list[int]
++) -> None:
++    pytest.importorskip("vllm")
++    from vllm_gr.v1.attention.backends.ascend import hstu_attn as backend
++    from vllm_gr.v1.attention.backends.hstu_attn import (
++        attach_hstu_attention_metadata,
++        build_hstu_attention_metadata,
++    )
++
++    q = torch.randn(2, 20, 64).transpose(0, 1)
++    op = Mock(return_value=q.contiguous())
++    probe = Mock(return_value=(op, None))
++    monkeypatch.setattr(backend, "hstu_operator", probe)
++    impl = backend.AscendHSTUAttentionImpl(2, 64, 0.125, 2, None, None, "auto")
++    state = build_hstu_attention_metadata([9, 9], counts, context_len=1, device=q.device)
++    metadata = backend.AscendHSTUMetadata(state.query_start_loc)
++    attach_hstu_attention_metadata(metadata, state)
++    output = torch.empty_like(q.contiguous())
++    for _ in range(2):
++        assert (
++            impl.forward(torch.nn.Identity(), q, q, q, torch.empty(0), metadata, output) is output
++        )
++    torch.testing.assert_close(output, q)
++    probe.assert_called_once()
++    assert op.call_count == 2
++    args = op.call_args.kwargs
++    assert args["q"].is_contiguous()
++    assert args["seq_offset_q"].tolist() == [0, 10, 20]
++    assert args["seq_offset_k"] is args["seq_offset_q"]
++    assert args["num_target"].tolist() == counts
++    assert args["max_seqlen_q"] == args["max_seqlen_k"] == 10
++    assert args["scale"] == 1 / 16 and args["alpha"] == 0.125
++    invalid = build_hstu_attention_metadata([513], [513], context_len=1, device=q.device)
++    with pytest.raises(ValueError, match="512"):
++        impl._forward_hstu_attention(q, q, q, invalid)
++    assert op.call_count == 2
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l1
++def test_backend_reports_operator_failure(monkeypatch: pytest.MonkeyPatch) -> None:
++    pytest.importorskip("vllm")
++    from vllm_gr.v1.attention.backends.ascend import hstu_attn as backend
++
++    monkeypatch.setattr(backend, "hstu_operator", lambda: (None, "ops_rec unavailable"))
++    cls = backend.AscendHSTUAttentionBackend
++    assert cls.supports_combination() == "ops_rec unavailable"
++    assert cls.get_supported_kernel_block_sizes() == [128]
++    assert cls.get_builder_cls()._cudagraph_support == backend.AttentionCGSupport.NEVER
++    with pytest.raises(RuntimeError, match="ops_rec"):
++        cls.get_impl_cls()(2, 64, 0.125, 2, None, None, "auto")
++
++
++def _reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, count: int) -> torch.Tensor:
++    mask = torch.ones(10, 10, dtype=torch.bool).tril()
++    mask[:, -count:] = False
++    mask.fill_diagonal_(True)
++    weights = torch.einsum("thd,shd->hts", q.float(), k.float()) * 0.125
++    weights = torch.nn.functional.silu(weights) * mask / 16
++    return torch.einsum("hts,shd->thd", weights, v.float())
++
++
++@pytest.mark.npu_test
++@pytest.mark.l2
++def test_real_ascend_mixed_lengths_in_both_orders() -> None:
++    pytest.importorskip("torch_npu")
++    from vllm_gr.v1.attention.backends.ascend.hstu_attn import AscendHSTUAttentionImpl
++    from vllm_gr.v1.attention.backends.hstu_attn import build_hstu_attention_metadata
++
++    impl = AscendHSTUAttentionImpl(2, 64, 0.125, 2, None, None, "auto")
++    generator = torch.Generator().manual_seed(17)
++    rows = [torch.randn(3, 10, 2, 64, generator=generator).half() for _ in range(2)]
++    counts = [1, 7]
++    reference = [
++        _reference(row[0], row[1], row[2], count) for row, count in zip(rows, counts, strict=True)
++    ]
++    for order in ((0, 1), (1, 0)):
++        q, k, v = torch.cat([rows[i] for i in order], dim=1).to("npu").unbind()
++        state = build_hstu_attention_metadata(
++            [9, 9], [counts[i] for i in order], context_len=1, device=q.device
++        )
++        actual = impl._forward_hstu_attention(q, k, v, state).float().cpu()
++        for i, output in zip(order, actual.split(10), strict=True):
++            torch.testing.assert_close(output, reference[i], rtol=0.02, atol=0.003)
++            # Compare a fixed scalar projection by candidate position.
++            scores = output[-counts[i] :, 0, 0]
++            expected = reference[i][-counts[i] :, 0, 0]
++            assert (
++                scores.topk(min(3, counts[i])).indices.tolist()
++                == expected.topk(min(3, counts[i])).indices.tolist()
++            )
+diff --git a/tests/v1/engine/test_hstu_ascend_pooling.py b/tests/v1/engine/test_hstu_ascend_pooling.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..63ad8cffc42edc374a8d4532bc83cb04ae96bdc1
+--- /dev/null
++++ b/tests/v1/engine/test_hstu_ascend_pooling.py
+@@ -0,0 +1,260 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++
++# mypy: disallow_untyped_decorators=False
++"""Ascend V2 pooling lifecycle with complete native requests."""
++
++from pathlib import Path
++from types import SimpleNamespace as NS
++from typing import Any
++
++import pytest
++import torch
++
++from tests.helpers.hstu import write_hstu_checkpoint
++from vllm_gr.models.adapters.hstu import HSTUWorkerAdapter
++from vllm_gr.models.config.hstu import HSTUConfig
++
++
++def _frame() -> Any:
++    from vllm.pooling_params import PoolingParams
++
++    def request(key: str, uid: int) -> Any:
++        tokens = [11, 65, 3, 4, 3]
++        return NS(
++            req_id=key,
++            prompt_token_ids=tokens,
++            prefill_token_ids=tokens,
++            pooling_params=PoolingParams(
++                task="token_classify",
++                use_activation=False,
++                extra_kwargs={"uid": uid, "candidate_count": 3},
++            ),
++            sampling_params=None,
++            prompt_embeds=None,
++            num_computed_tokens=0,
++        )
++
++    return NS(
++        scheduled_new_reqs=[request("a", 1), request("b", 2)],
++        scheduled_cached_reqs=NS(req_ids=[]),
++        num_scheduled_tokens={"b": 5, "a": 5},
++        total_num_scheduled_tokens=10,
++        finished_req_ids=set(),
++    )
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_worker_restores_provider_before_native_init(monkeypatch: pytest.MonkeyPatch) -> None:
++    pytest.importorskip("vllm")
++    from importlib.metadata import EntryPoint
++
++    from vllm_gr import ranking_contracts as contracts
++    from vllm_gr import ranking_providers as providers
++    from vllm_gr.platforms.npu.gr.ranking import AscendRankingWorker, AscendWorker
++
++    cfg = NS(model_config=NS(hf_config=HSTUConfig(architectures=["HSTUForCausalLM"])))
++    group = "vllm_gr.ranking_providers"
++    entries = [EntryPoint("hstu", "vllm_gr.models.providers.hstu:register", group)]
++    monkeypatch.setattr(providers, "metadata", NS(entry_points=lambda **kw: entries))
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    monkeypatch.setattr(contracts, "_install_native_models", lambda registrations: None)
++    initialized = []
++
++    def init(worker: Any, config: Any) -> None:
++        assert contracts.ranking_gr_model(config)
++        initialized.append(config)
++
++    monkeypatch.setattr(AscendWorker, "__init__", init)
++    AscendRankingWorker(vllm_config=cfg)
++    assert initialized == [cfg]
++    contracts.MODEL_REGISTRY.clear()
++    contracts.GRModelRegistry._routes.clear()
++    entries.clear()
++    with pytest.raises(ValueError, match="registered HSTU"):
++        AscendRankingWorker(vllm_config=cfg)
++    assert initialized == [cfg]
++
++
++@pytest.fixture
++def runner() -> Any:
++    pytest.importorskip("vllm")
++    from vllm_gr.models.model.hstu import HSTUPooler
++    from vllm_gr.platforms.npu.gr.ranking import AscendRankingRunner
++
++    class Model:
++        ranking_worker_adapter = HSTUWorkerAdapter()
++        pooler = HSTUPooler()
++
++        def __call__(
++            self, input_ids: torch.Tensor, positions: torch.Tensor, ranking_batch: Any
++        ) -> torch.Tensor:
++            second = (
++                [11, 65, 3, 64, 3] if ranking_batch.candidate_num[1] == 1 else [11, 65, 3, 4, 3]
++            )
++            assert input_ids.tolist() == [11, 65, 3, 4, 3] + second
++            assert positions.tolist() == [0, 1, 2, 3, 4] * 2
++            assert ranking_batch.uids == (2, 1)
++            assert ranking_batch.query_start_loc == (0, 5, 10)
++            scores = torch.tensor([0, 0, 0.75, 0.5, 0.75, 0, 0, 0.25, 0.125, 0.25]).reshape(-1, 1)
++            self.pooler.bind_batch(scores, ranking_batch)
++            return scores
++
++    cfg = NS(
++        model_config=NS(hf_config=HSTUConfig(input_item_vocab_size=64, num_attention_heads=2)),
++        compilation_config=NS(static_forward_context={}, fast_moe_cold_start=False),
++    )
++    engine = AscendRankingRunner(cfg, torch.device("cpu"))
++    engine._weights_valid = True
++    engine.model = Model()
++    return engine
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_native_pooler_restores_scheduled_order_and_finishes_without_sampling(runner: Any) -> None:
++    assert runner.get_kv_cache_layer_configs() == {}
++    runner.initialize_kv_cache(NS(kv_cache_groups=[], kv_cache_tensors=[]))
++    result = runner.execute_model(_frame())
++    assert result.req_ids == ["b", "a"]
++    assert not result.sampled_token_ids
++    assert [x[:, 0].tolist() for x in result.pooler_output] == [
++        [0.75, 0.5, 0.75],
++        [0.25, 0.125, 0.25],
++    ]
++    done = NS(
++        scheduled_new_reqs=[],
++        scheduled_cached_reqs=NS(req_ids=[]),
++        num_scheduled_tokens={},
++        total_num_scheduled_tokens=0,
++        finished_req_ids={"a", "b"},
++    )
++    assert runner.execute_model(done).req_ids == []
++    assert runner.requests == {}
++    assert runner.execute_model(_frame()).req_ids == ["b", "a"]
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_mixed_candidate_counts_use_the_bound_forward_layout(runner: Any) -> None:
++    frame = _frame()
++    row = frame.scheduled_new_reqs[0]
++    row.prompt_token_ids = row.prefill_token_ids = [11, 65, 3, 64, 3]
++    row.pooling_params.extra_kwargs["candidate_count"] = 1
++    result = runner.execute_model(frame)
++    assert result.req_ids == ["b", "a"]
++    assert [scores[:, 0].tolist() for scores in result.pooler_output] == [
++        [0.75, 0.5, 0.75],
++        [0.25],
++    ]
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize(
++    "invalid,reason",
++    [
++        ("cached", "complete new prompts"),
++        ("partial", "complete uncached"),
++        ("missing", "complete uncached"),
++        ("duplicate", "inconsistent"),
++        ("oversized", "512"),
++        ("action", "action mask"),
++        ("uid", "uid"),
++    ],
++)
++def test_invalid_frame_does_not_leave_stale_rows(runner: Any, invalid: str, reason: str) -> None:
++    frame = _frame()
++    row = frame.scheduled_new_reqs[0]
++    if invalid == "cached":
++        frame.scheduled_cached_reqs.req_ids = ["old"]
++    elif invalid == "partial":
++        row.num_computed_tokens = 1
++    elif invalid == "missing":
++        row.pooling_params = None
++    elif invalid == "duplicate":
++        frame.scheduled_new_reqs.append(row)
++    elif invalid == "oversized":
++        row.prompt_token_ids = row.prefill_token_ids = [1] * 513
++        row.pooling_params.extra_kwargs["candidate_count"] = 513
++        frame.num_scheduled_tokens["a"] = 513
++        frame.total_num_scheduled_tokens = 518
++    elif invalid == "action":
++        row.prompt_token_ids = row.prefill_token_ids = [11, 65, 3, 63, 3]
++        row.pooling_params.extra_kwargs["candidate_count"] = 1
++    else:
++        row.pooling_params.extra_kwargs["uid"] = -1
++    with pytest.raises(ValueError, match=reason):
++        runner.execute_model(frame)
++    assert runner.requests == {}
++    assert runner.execute_model(_frame()).req_ids == ["b", "a"]
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_warmup_respects_operator_candidate_limit(runner: Any) -> None:
++    from unittest.mock import Mock
++
++    runner.model_config.max_model_len = 4096
++    runner.model = Mock()
++    assert runner.capture_startup_graphs() is False
++    runner.model.assert_called_once()
++    inputs = runner.model.call_args.kwargs
++    assert inputs["hstu_synthetic"] is True
++    assert inputs["input_ids"].shape == inputs["positions"].shape == (512,)
++    assert runner.requests == {}
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize("bad", [None, torch.zeros(2, 1), torch.zeros(3, 1, dtype=torch.float16)])
++def test_missing_or_malformed_output_before_completion(runner: Any, bad: object) -> None:
++    runner.model.pooler.forward = lambda *args: [torch.ones(3, 1), bad]
++    with pytest.raises(RuntimeError, match="FP32 pooling score"):
++        runner.execute_model(_frame())
++
++
++@pytest.mark.npu_test
++@pytest.mark.model_test
++@pytest.mark.l3
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++def test_ascend_ranker_without_training_weights(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
++) -> None:
++    pytest.importorskip("torch_npu")
++    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "npu")
++    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr,vllm_gr_ascend")
++    from vllm_gr.entrypoints.ranking import GRModelRouter, RankingRequest
++    from vllm_gr.models.adapters.hstu import HSTUFeatures
++    from vllm_gr.platforms import npu_platform_plugin
++
++    assert npu_platform_plugin() is not None
++    write_hstu_checkpoint(tmp_path, heads=2)
++    a = RankingRequest("a", HSTUFeatures(7, [(11, 1)]), [2, 1, 2])
++    b = RankingRequest("b", HSTUFeatures(9, [(2, 3), (1, 0)]), [3, 1])
++    c = RankingRequest("c", HSTUFeatures(9, [(11, 1)]), [3, 2, 1])
++    with GRModelRouter(
++        tmp_path,
++        mode_type="ranking",
++        model_type="hstu",
++        allow_synthetic_tables=True,
++        dtype="half",
++        async_scheduling=asynchronous,
++        max_model_len=8,
++        max_num_batched_tokens=32,
++        max_num_seqs=3,
++    ) as router:
++        with pytest.raises(ValueError, match="uid"):
++            router.dispatch([a, RankingRequest("bad", HSTUFeatures(16, []), [1])])
++        singles = {row.request_id: router.dispatch([row])[0].scores for row in (a, c)}
++        mixed = {out.request_id: out.scores for out in router.dispatch([a, b, c])}
++        for batch, refs in (([c, a], singles), ([c, b, a], mixed)):
++            for req, out in zip(batch, router.dispatch(batch), strict=True):
++                assert req.request_id == out.request_id
++                assert tuple(req.candidate_ids) == out.candidate_ids
++                assert out.scores == pytest.approx(refs[req.request_id], abs=0.002)
++                assert len(out.scores) == len(req.candidate_ids)
++                assert all(0 <= s <= 1 for s in out.scores)
