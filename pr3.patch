@@ -164,15 +164,18 @@ index 16472d6171f2695ed51ea93df0ec00e12e42bcf9..2d659a20f9739cbea34448da486121b1
  - [Asynchronous scheduling](feature/async_scheduling.md) explains batch ownership, native request reservation and the CUDA and Ascend stage handoff.
 
 diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
-index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed77af5fe02 100644
+index 8010524178b8449e44d1a45976fa31dc72eb82a0..f45b0d05e36dce88f2a57a010eaaeca24ccb4adc 100644
 --- a/docs/design/patch_inventory.yaml
 +++ b/docs/design/patch_inventory.yaml
-@@ -80,11 +80,15 @@ patches:
+@@ -80,11 +80,20 @@ patches:
    owner: vllm_gr/engine/arg_utils.py
    installer: vllm_gr.engine.arg_utils.patch_create_engine_config
    activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
-+    Both paths bootstrap matching local ranking providers before HF resolution, verify the resolved identity
-+    and select RankingWorker only for default CUDA pooling workers of provider models.
++    Both native and GR startup load matching local ranking providers before HF resolution and verify
++    the resolved identity. For automatic pooling, the engine passes the model type and resolved worker
++    to the platform's get_ranking_worker_cls hook. CUDA replaces auto or its native default with
++    RankingWorker. Ascend replaces auto or its native default with AscendRankingWorker only for HSTU
++    checkpoints. Explicit worker choices and nondefault workers selected by the platform are preserved.
 +    Registered single-step ranking engines select local completion checks even without GR settings.
      Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
      local admission before publication asks the selected platform and never infers capabilities from device names.
@@ -180,10 +183,12 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed7
    validator_or_test:
    - vllm_gr.engine.arg_utils.validate_engine_args_patch
 +  - tests/engine/test_ranking_providers.py
++  - tests/v1/engine/test_hstu_ascend_pooling.py::test_native_ascend_worker_selection
++  - tests/v1/engine/test_hstu_ascend_pooling.py::test_direct_native_ascend_pooling
    - tests/engine/test_native_engine_args_example.py
    - tests/v1/attention/test_attention_backend_custom.py
    - tests/engine/test_gr_config.py::test_canonical_inputs_produce_identical_worker_configuration
-@@ -107,6 +111,7 @@ patches:
+@@ -107,6 +116,7 @@ patches:
    - vllm_gr.patch._validate_engine_session_hooks
    - tests/v1/beam/test_beam_request_unit.py
    - tests/v1/engine/test_gr_admission_queue.py
@@ -191,7 +196,7 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed7
    - tests/v1/engine/test_gr_inproc_client.py
    - tests/v1/engine/test_inproc_engine_client.py::test_async_beam_queue_admission_counts_all_members
    - tests/entrypoints/beam_search/test_beam_search_online_entry.py
-@@ -115,9 +120,9 @@ patches:
+@@ -115,9 +125,9 @@ patches:
    process_roles:
    - main
    - api_server
@@ -203,7 +208,7 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed7
    removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks
  - id: GR-PATCH-009
    scope: core
-@@ -130,6 +135,7 @@ patches:
+@@ -130,6 +140,7 @@ patches:
      non-Beam CUSTOM attention rank on dense models. Beam and User KV require
      DP size 1 and rank 0. Coordinated CUSTOM MoE DP is unsupported.
      Ordinary configurations call the prepared native or vendor delegate once.
@@ -211,7 +216,7 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed7
      Data-parallel engines without Beam, CUSTOM attention or User KV retain that
      delegate and both rank arguments even when they carry a GR snapshot.
      A cleanup failure takes precedence over a successful process exit.
-@@ -149,6 +155,7 @@ patches:
+@@ -149,6 +160,7 @@ patches:
    validator_or_test:
    - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
    - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
@@ -219,7 +224,7 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed7
    - tests/patch/test_patch_initialization.py::test_engine_core_child_prepares_vendor_delegate_before_capture
    - tests/v1/engine/test_gr_engine_core.py
    - tests/v1/engine/test_gr_engine_core_proc.py
-@@ -290,6 +297,14 @@ patches:
+@@ -290,6 +302,14 @@ patches:
    contract: ascend-jit-before-backend-init
    removal_condition: vLLM supports a backend-level opt-out before wrapper initialization.
  retired_patches:
@@ -235,16 +240,22 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..3cb203268c48fe5dd4e30cf75a84aed7
    historical_target: vllm.logprobs.FlatLogprobs.append_fast
    reason: vLLM 0.36 writes packed prompt and sample logprobs through append_rows.
 diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
-index 4684e6fd29f5f77e88b91e32fb9aec3347460089..83d398184ee4e9397410499c37ea206b6c4af59b 100644
+index 4684e6fd29f5f77e88b91e32fb9aec3347460089..4d50b18e186e49877fe80a9ad710a19aad324d04 100644
 --- a/docs/design/runtime_patch_inventory.md
 +++ b/docs/design/runtime_patch_inventory.md
-@@ -131,6 +131,16 @@ GR serve and `GRLLM` pass a validated snapshot through native
+@@ -131,6 +131,22 @@ GR serve and `GRLLM` pass a validated snapshot through native
  platform settings, selects the native `worker_cls` unless explicitly specified,
  and publishes compact Beam admission limits before Worker startup.
 
-+Both creation paths load a matching local ranking provider before native
-+HF config resolution and verify the resolved identity. Only automatic CUDA
-+pooling workers using the native default switch to `RankingWorker`.
++Both native and GR startup load a matching local ranking provider before
++HF config resolution and verify the resolved identity. For pooling with
++automatic worker selection, the engine passes the model type and resolved
++worker to the platform's `get_ranking_worker_cls` hook. CUDA replaces `auto`
++or its native default with `RankingWorker`. Ascend replaces `auto` or its
++native default with `AscendRankingWorker` only for HSTU checkpoints.
++Explicit worker choices and nondefault workers selected by the platform
++are preserved. The [Ascend startup tests](../../tests/v1/engine/test_hstu_ascend_pooling.py)
++cover worker selection and direct `LLM` and `AsyncLLM` pooling.
 +
 +When a registered pooling model declares `single_step_pooling`, the same
 +hook selects an engine-local subclass of the resolved synchronous or
@@ -255,7 +266,7 @@ index 4684e6fd29f5f77e88b91e32fb9aec3347460089..83d398184ee4e9397410499c37ea206b
  ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
 
  Scope: `core`; backend ID: `null`
-@@ -146,6 +156,17 @@ handling. The native `InprocClient` class remains unchanged. Ordinary
+@@ -146,6 +162,17 @@ handling. The native `InprocClient` class remains unchanged. Ordinary
  engines and multiprocess clients use the original factory. GR submission
  methods remain installed on `SyncMPClient` and `AsyncMPClient`.
 
@@ -273,7 +284,7 @@ index 4684e6fd29f5f77e88b91e32fb9aec3347460089..83d398184ee4e9397410499c37ea206b
  When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
  members alongside native requests. The finish and abort hooks release their
  queue usage before native admission statistics are published.
-@@ -177,6 +198,8 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
+@@ -177,6 +204,8 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
  `vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
 
  Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
@@ -282,7 +293,7 @@ index 4684e6fd29f5f77e88b91e32fb9aec3347460089..83d398184ee4e9397410499c37ea206b
  An ordinary configuration calls the prepared native or vendor delegate once.
  Data-parallel engines without Beam, CUSTOM attention or User KV keep that
  delegate and both rank arguments even when they carry a GR configuration.
-@@ -347,6 +370,8 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
+@@ -347,6 +376,8 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
 
  | ID | Historical target | Why it was removed |
  | --- | --- | --- |
