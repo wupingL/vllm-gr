@@ -417,10 +417,10 @@ index 0000000000000000000000000000000000000000..74fa8070e6e0f136775f9851f42fdc0a
 +            )
 diff --git a/tests/v1/engine/test_hstu_ascend_pooling.py b/tests/v1/engine/test_hstu_ascend_pooling.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..43fb59ee4343aaa8ab2e757f13c6845071714d66
+index 0000000000000000000000000000000000000000..b42a7f6d9e62136866c046d2cd8dab004ff22e15
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_ascend_pooling.py
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,443 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -429,6 +429,10 @@ index 0000000000000000000000000000000000000000..43fb59ee4343aaa8ab2e757f13c68450
 +"""Ascend V2 pooling lifecycle with complete native requests."""
 +
 +import asyncio
++import json
++import multiprocessing
++import sys
++from importlib.metadata import EntryPoint
 +from pathlib import Path
 +from types import SimpleNamespace as NS
 +from typing import Any
@@ -440,6 +444,67 @@ index 0000000000000000000000000000000000000000..43fb59ee4343aaa8ab2e757f13c68450
 +from tests.helpers.hstu import write_hstu_checkpoint
 +from vllm_gr.models.adapters.hstu import HSTUWorkerAdapter
 +from vllm_gr.models.config.hstu import HSTUConfig
++from vllm_gr.platforms.npu.gr.hstu import WORKER
++
++
++def _native_startup(path: Path) -> None:
++    # Isolate the native import doubles from tests using an installed vLLM.
++    sys.modules["vllm.engine.arg_utils"] = Mock()
++    sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
++    from vllm_ascend_native.platform import WORKER_CLS
++    from vllm_gr import ranking_contracts as contracts
++    from vllm_gr import ranking_providers as providers
++    from vllm_gr.engine import arg_utils
++    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
++
++    patch = pytest.MonkeyPatch()
++    entry = EntryPoint(
++        "hstu", "vllm_gr.models.providers.hstu:register", "vllm_gr.ranking_providers"
++    )
++    patch.setattr(providers, "metadata", NS(entry_points=lambda **kw: [entry]))
++    patch.setattr(contracts, "_install_native_models", Mock())
++    patch.setattr(arg_utils, "get_current_gr_platform", AscendGRPlatform)
++    model = NS(hf_config=HSTUConfig(architectures=["HSTUForCausalLM"]), runner_type="pooling")
++
++    def create(requested: str, resolved: str, asynchronous: bool = False) -> Any:
++        config = NS(
++            model_config=model,
++            parallel_config=NS(worker_cls=resolved),
++            scheduler_config=NS(scheduler_cls=None, async_scheduling=asynchronous),
++        )
++        patch.setattr(arg_utils, "origin_create_engine_config", Mock(return_value=config))
++        return arg_utils.create_engine_config(NS(model=str(path), worker_cls=requested))
++
++    for asynchronous in (False, True):
++        config = create("auto", WORKER_CLS, asynchronous)
++        assert config.parallel_config.worker_cls == WORKER
++        expected = "RankingAsyncScheduler" if asynchronous else "RankingScheduler"
++        assert config.scheduler_config.scheduler_cls.endswith(expected)
++    assert create("auto", "auto").parallel_config.worker_cls == WORKER
++    assert create(WORKER_CLS, WORKER_CLS).parallel_config.worker_cls == WORKER_CLS
++    assert create("auto", "custom.Worker").parallel_config.worker_cls == "custom.Worker"
++    assert create("custom.Worker", "custom.Worker").parallel_config.worker_cls == "custom.Worker"
++
++    qwen = dict(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
++    (path / "config.json").write_text(json.dumps(qwen), encoding="utf-8")
++    model.hf_config = NS(**qwen)
++    model.runner_type = "generate"
++    ordinary = create("auto", WORKER_CLS)
++    assert ordinary.parallel_config.worker_cls == WORKER_CLS
++    assert ordinary.scheduler_config.scheduler_cls is None
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++def test_native_ascend_worker_selection(tmp_path: Path) -> None:
++    write_hstu_checkpoint(tmp_path, heads=2)
++    child = multiprocessing.get_context("spawn").Process(target=_native_startup, args=(tmp_path,))
++    child.start()
++    child.join(60)
++    if child.is_alive():
++        child.kill()
++        child.join()
++    assert child.exitcode == 0
 +
 +
 +def _frame() -> Any:
@@ -525,8 +590,6 @@ index 0000000000000000000000000000000000000000..43fb59ee4343aaa8ab2e757f13c68450
 +@pytest.mark.l2
 +def test_worker_restores_provider_before_native_init(monkeypatch: pytest.MonkeyPatch) -> None:
 +    pytest.importorskip("vllm")
-+    from importlib.metadata import EntryPoint
-+
 +    from vllm_gr import ranking_contracts as contracts
 +    from vllm_gr import ranking_providers as providers
 +    from vllm_gr.platforms.npu.gr.ranking import AscendRankingWorker, AscendWorker
@@ -691,6 +754,73 @@ index 0000000000000000000000000000000000000000..43fb59ee4343aaa8ab2e757f13c68450
 +    runner.model.pooler.forward = lambda *args: [torch.ones(3, 1), bad]
 +    with pytest.raises(RuntimeError, match="FP32 pooling score"):
 +        runner.execute_model(_frame())
++
++
++@pytest.mark.npu_test
++@pytest.mark.model_test
++@pytest.mark.l3
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++def test_direct_native_ascend_pooling(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
++) -> None:
++    pytest.importorskip("torch_npu")
++    monkeypatch.setenv("VLLM_GR_TARGET_DEVICE", "npu")
++    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr,vllm_gr_ascend")
++    from vllm.engine.arg_utils import AsyncEngineArgs
++    from vllm.entrypoints.llm import LLM
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.engine.async_llm import AsyncLLM
++
++    from vllm_gr.entrypoints.common.lifecycle import shutdown_sync_engine
++    from vllm_gr.plugin import initialize_runtime
++
++    initialize_runtime()
++    write_hstu_checkpoint(tmp_path, heads=2)
++    options: dict[str, Any] = dict(
++        model=str(tmp_path),
++        runner="pooling",
++        convert="none",
++        worker_cls="auto",
++        skip_tokenizer_init=True,
++        load_format="safetensors",
++        enforce_eager=True,
++        enable_prefix_caching=False,
++        enable_chunked_prefill=False,
++        enable_extensible_kv_cache=False,
++        dtype="half",
++        max_model_len=8,
++        max_num_batched_tokens=32,
++        max_num_seqs=3,
++        additional_config={"hstu_allow_synthetic_tables": True},
++    )
++    prompt = {"prompt_token_ids": [11, 65, 3, 4]}
++    params = PoolingParams(
++        task="token_classify", use_activation=False, extra_kwargs={"uid": 7, "candidate_count": 2}
++    )
++
++    async def encode() -> list[Any]:
++        engine = AsyncLLM.from_engine_args(AsyncEngineArgs(**options))
++        try:
++            assert engine.vllm_config.parallel_config.worker_cls == WORKER
++            assert "token_classify" in await engine.get_supported_tasks()
++            return [out async for out in engine.encode(prompt, params, request_id="native")]
++        finally:
++            engine.shutdown()
++
++    if asynchronous:
++        outputs = asyncio.run(encode())
++    else:
++        llm = LLM(**options)
++        try:
++            assert llm.llm_engine.vllm_config.parallel_config.worker_cls == WORKER
++            outputs = llm.encode(prompt, params, pooling_task="token_classify", use_tqdm=False)
++        finally:
++            shutdown_sync_engine(llm.llm_engine)
++    (output,) = outputs
++    assert output.finished and output.error is None
++    scores = output.outputs.data
++    assert scores.dtype == torch.float32 and scores.shape == (2, 1)
++    assert torch.isfinite(scores).all()
 +
 +
 +@pytest.mark.npu_test

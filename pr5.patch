@@ -1,5 +1,5 @@
 diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
-index b8067ccefb97a0f8978658655a9fae963d191758..b248db6cc977f2d85d4673c27728eb17dc8b8c19 100644
+index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..cb1f998f952e804505ee37aadf96960fc97b02ab 100644
 --- a/docs/design/feature/hstu_pooling.md
 +++ b/docs/design/feature/hstu_pooling.md
 @@ -1,7 +1,7 @@
@@ -22,7 +22,7 @@ index b8067ccefb97a0f8978658655a9fae963d191758..b248db6cc977f2d85d4673c27728eb17
     validate prompts and produce `ranking_batch` in execution order.
     Native end-to-end inference requires both the model and the engine.
  3. The original decoder attention and ranking head produce a token-aligned
-@@ -142,6 +142,39 @@ inputs. Profiling includes skewed candidate-only batches to cover peak padded
+@@ -142,6 +142,40 @@ inputs. Profiling includes skewed candidate-only batches to cover peak padded
  and packed sizes within the scheduler limits.
  Missing metadata on a real request is an error.
 
@@ -31,8 +31,9 @@ index b8067ccefb97a0f8978658655a9fae963d191758..b248db6cc977f2d85d4673c27728eb17
 +Use the [native Ascend runtime](../../getting_started/installation/npu.md)
 +and install the matching `ops_rec` wheel that registers
 +`torch.ops.ops_rec.hstu_forward_v2`. Set the environment before importing
-+vLLM. Use the Python entrypoint above and leave `worker_cls` on automatic
-+selection. The adapter selects `AscendRankingWorker` and a block size of 128.
++vLLM. Leave `worker_cls="auto"` for both the Python entrypoint above and
++direct native `LLM` or `AsyncLLM` startup with the GR plugin loaded. Both
++paths select `AscendRankingWorker` for HSTU pooling and use a block size of 128.
 +
 +Ascend requires single-rank eager execution, FP16 or BF16, an even head
 +count from 2 to 8, and a head dimension divisible by 16 up to 512. Each
@@ -240,6 +241,24 @@ index 0000000000000000000000000000000000000000..51918b8f57289f14859136f9f800d4d3
 +        return _load_hstu_operator(), None
 +    except ImportError as exc:
 +        return None, str(exc)
+diff --git a/vllm_gr/platforms/npu/gr/platform.py b/vllm_gr/platforms/npu/gr/platform.py
+index 05526faee06e5a43ab87ae543716cafa34e9a49a..54d3ca67f599b250ff9c56f9c21f47dfb9b722bc 100644
+--- a/vllm_gr/platforms/npu/gr/platform.py
++++ b/vllm_gr/platforms/npu/gr/platform.py
+@@ -38,6 +38,13 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
+     def get_gr_worker_cls(self) -> str:
+         return "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
+
++    def get_ranking_worker_cls(self, model_type: str, resolved_worker: str) -> str | None:
++        if model_type == "hstu" and resolved_worker in ("auto", WORKER_CLS):
++            from .hstu import WORKER
++
++            return WORKER
++        return None
++
+     def get_stage_adapter(self) -> StageAdapter:
+         from . import runner
+
 diff --git a/vllm_gr/platforms/npu/gr/ranking.py b/vllm_gr/platforms/npu/gr/ranking.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..dfa3ea83b260ea37af8cab043cc86e9f9a6875ab

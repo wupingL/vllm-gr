@@ -1,9 +1,9 @@
 diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8067ccefb97a0f8978658655a9fae963d191758
+index 0000000000000000000000000000000000000000..dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3
 --- /dev/null
 +++ b/docs/design/feature/hstu_pooling.md
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,182 @@
 +# HSTU ranking with native pooling
 +
 +The GR entrypoint scores ordered candidates in one forward per request on
@@ -154,6 +154,19 @@ index 0000000000000000000000000000000000000000..b8067ccefb97a0f8978658655a9fae96
 +separate FBGEMM HSTU extension in the worker environment. Use the standalone
 +`fbgemm_gpu_hstu` build from `fbgemm_gpu/experimental/hstu/` following the
 +[FBGEMM installation instructions](https://github.com/pytorch/FBGEMM/blob/d6249db5f885da62ef43d9d0b31e14e72972f264/fbgemm_gpu/experimental/hstu/README.md).
++
++Before building, switch all three host and CUDA compiler flags to C++20
++for the pinned PyTorch toolchain. From `fbgemm_gpu/experimental/hstu/` at
++the linked revision, run the same check and substitution as the CUDA images.
++
++```bash
++test "$(grep -F -o -- '-std=c++17' setup.py | wc -l)" -eq 3 \
++  && sed -i 's/-std=c++17/-std=c++20/g' setup.py
++```
++
++If the check fails, stop and verify the checkout and flags before building.
++The substitution leaves the architecture and feature flags unchanged.
++
 +The backend imports the top-level `hstu` module. Match `HSTU_ARCH_LIST` to
 +the GPU and enable the checkpoint's head size and runtime dtype. For example,
 +FP16 with head size 64 requires `HSTU_DISABLE_FP16=FALSE` and

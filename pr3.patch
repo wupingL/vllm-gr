@@ -1,9 +1,9 @@
 diff --git a/docs/design/feature/ranking.md b/docs/design/feature/ranking.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..73b3cde6bb3c6b324154e0943b5cc02288bce8bc
+index 0000000000000000000000000000000000000000..f0ec57fcb4279b25b74891c362da4c5c253954d2
 --- /dev/null
 +++ b/docs/design/feature/ranking.md
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,147 @@
 +# Routing GR requests to native pooling
 +
 +Use `GRModelRouter` as the common Python entrypoint for local checkpoints
@@ -100,6 +100,9 @@ index 0000000000000000000000000000000000000000..73b3cde6bb3c6b324154e0943b5cc022
 +parses it, including a local `hf_config_path` and dictionary overrides.
 +Remote configuration discovery stays with vLLM. EngineCore restores the
 +provider from the resolved model type and architecture before delegation.
++For pooling with `worker_cls="auto"`, the GR platform receives the registered
++model type and the worker resolved by vLLM. Its `get_ranking_worker_cls` hook
++can replace the native default or return `None` to keep the resolved worker.
 +For CUDA pooling the default GPU worker becomes `RankingWorker`, which
 +restores the provider before native worker construction. The CUDA GR worker
 +does the same. Explicit or platform-specific workers keep their own
@@ -563,22 +566,21 @@ index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d6
 +        child.join()
 +    assert child.exitcode == 0
 diff --git a/vllm_gr/engine/arg_utils.py b/vllm_gr/engine/arg_utils.py
-index 23c3c4fc8058678931c5ce089dbd839f662e115c..1c45b42c33ddaace8b058769b81d2352959f41b4 100644
+index 23c3c4fc8058678931c5ce089dbd839f662e115c..4b89cbec22780d4730edb4dc9d6a86cd52350723 100644
 --- a/vllm_gr/engine/arg_utils.py
 +++ b/vllm_gr/engine/arg_utils.py
-@@ -28,6 +28,11 @@ from vllm_gr.config.parser import (
+@@ -28,6 +28,10 @@ from vllm_gr.config.parser import (
  )
  from vllm_gr.platforms import get_current_gr_platform
  from vllm_gr.platforms.interface import GRPlatform
 +from vllm_gr.ranking_providers import (
-+    RANKING_WORKER,
 +    ensure_provider_before_native_config,
 +    resolved_identity,
 +)
 
  origin_create_engine_config = EngineArgs.create_engine_config
  logger = logging.getLogger(__name__)
-@@ -90,7 +95,27 @@ def _explicit_native_backends(args: object) -> list[str]:
+@@ -90,7 +94,26 @@ def _explicit_native_backends(args: object) -> list[str]:
      return names
 
 
@@ -589,14 +591,13 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..1c45b42c33ddaace8b058769b81d2352
 +    if selected is not None:
 +        if resolved_identity(config) != selected:
 +            raise ValueError(f"Resolved model does not match ranking provider {selected!r}")
-+        # CUDA resolves "auto" during construction. Keep explicit and platform workers.
-+        if (
-+            automatic
-+            and config.model_config.runner_type == "pooling"
-+            and config.parallel_config.worker_cls in ("auto", "vllm.v1.worker.gpu_worker.Worker")
-+            and get_current_gr_platform().backend_id == "cuda"
-+        ):
-+            config.parallel_config.worker_cls = RANKING_WORKER
++        if automatic and config.model_config.runner_type == "pooling":
++            parallel = config.parallel_config
++            worker = get_current_gr_platform().get_ranking_worker_cls(
++                selected[0], parallel.worker_cls
++            )
++            if worker is not None:
++                parallel.worker_cls = worker
 +    return config
 +
 +
@@ -606,7 +607,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..1c45b42c33ddaace8b058769b81d2352
      requested_backend = getattr(self, "attention_backend", None)
      if requested_backend is None:
          requested_backend = getattr(getattr(self, "attention_config", None), "backend", None)
-@@ -100,7 +125,9 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -100,7 +123,9 @@ def create_engine_config(self, usage_context=None, headless=False):
          key == GR_CONFIG_KEY or isinstance(key, str) and key.startswith("vllm_gr_")
          for key in additional
      ):
@@ -617,7 +618,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..1c45b42c33ddaace8b058769b81d2352
      # Upstream can add kernel selectors to its dictionary during construction.
      # Give each creation its own copy, including when creation raises.
      validate_additional_keys(additional)
-@@ -140,7 +167,7 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -140,7 +165,7 @@ def create_engine_config(self, usage_context=None, headless=False):
      needs_worker = beam_configured or gr_custom
      if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
          native_args.worker_cls = service.get_gr_worker_cls()
@@ -626,7 +627,7 @@ index 23c3c4fc8058678931c5ce089dbd839f662e115c..1c45b42c33ddaace8b058769b81d2352
      worker_decision = _beam_worker_decision_default(
          service,
          beam_width_configured=beam_configured,
-@@ -165,6 +192,7 @@ def create_engine_config(self, usage_context=None, headless=False):
+@@ -165,6 +190,7 @@ def create_engine_config(self, usage_context=None, headless=False):
      from vllm_gr.config.scheduler import select_gr_scheduler
 
      select_gr_scheduler(config)
@@ -1201,6 +1202,39 @@ index 0000000000000000000000000000000000000000..188007cc8dbf437c9510dfa5f1396ecd
 +
 +    def __exit__(self, *exc: Any) -> None:
 +        self.shutdown()
+diff --git a/vllm_gr/platforms/cuda/platform.py b/vllm_gr/platforms/cuda/platform.py
+index c485ef151581821c93ea51a12af47e94a036d61d..d81b46d957471e0b7378e8caa57f223d4160942a 100644
+--- a/vllm_gr/platforms/cuda/platform.py
++++ b/vllm_gr/platforms/cuda/platform.py
+@@ -31,6 +31,13 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
+     def get_gr_worker_cls(self) -> str:
+         return cuda_family.WORKER_CLS
+
++    def get_ranking_worker_cls(self, model_type: str, resolved_worker: str) -> str | None:
++        from vllm_gr.ranking_providers import RANKING_WORKER
++
++        if resolved_worker in ("auto", "vllm.v1.worker.gpu_worker.Worker"):
++            return RANKING_WORKER
++        return None
++
+     def check_and_update_gr_config(self, config: VllmConfig) -> None:
+         cuda_family.check_and_update_gr_config(config, "CUDA")
+
+diff --git a/vllm_gr/platforms/interface.py b/vllm_gr/platforms/interface.py
+index ba831b4a2cd798e00b2357860dd13572af353d4d..225ea0611ab46be083b3ae813d2e76b040986101 100644
+--- a/vllm_gr/platforms/interface.py
++++ b/vllm_gr/platforms/interface.py
+@@ -73,6 +73,10 @@ class GRPlatform(Platform):
+     def get_gr_worker_cls(self) -> str:
+         raise NotImplementedError(f"{self.backend_id} has no GR Worker")
+
++    def get_ranking_worker_cls(self, model_type: str, resolved_worker: str) -> str | None:
++        """Replace the native auto worker for a registered pooling provider, if supported."""
++        return None
++
+     def get_gr_scheduler_cls(self, native_scheduler_cls: type) -> type | None:
+         """Return the platform's static GR composition for a nonstandard scheduler.
+
 diff --git a/vllm_gr/plugin.py b/vllm_gr/plugin.py
 index afb4f7662c071f73cb8a661c42c75c758c08a2d7..ba15dca3cfccbc12a9ea12ee464487284a6d9740 100644
 --- a/vllm_gr/plugin.py

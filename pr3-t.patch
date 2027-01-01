@@ -42,7 +42,7 @@ index 79456a4809a21285abe826a9dddced341d16bb41..2178368d43be880d21bbfbd536ef66c0
      key: l2-gpu-kernels
      depends_on: upload-ready-pipeline
 diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
-index 69e04556880ad4e4e0932c9894f9f0d66c8f082b..eb2e11dbe568e220a50cb3973192a091b63a9dc0 100644
+index 69e04556880ad4e4e0932c9894f9f0d66c8f082b..8a5ea3f64f666b2ac6e74c9f1b275867495a3a5b 100644
 --- a/tests/engine/test_ranking_providers.py
 +++ b/tests/engine/test_ranking_providers.py
 @@ -1,12 +1,15 @@
@@ -180,8 +180,14 @@ index 69e04556880ad4e4e0932c9894f9f0d66c8f082b..eb2e11dbe568e220a50cb3973192a091
          assert configs == {"sample_rank": SampleConfig}
          assert "SampleRanker" in registry.models
 
-@@ -180,7 +215,7 @@ def _cold_start(path, stage):
+@@ -177,18 +212,20 @@ def _cold_start(path, stage):
+     elif stage in ("native", "gr"):
+         sys.modules["vllm.engine.arg_utils"] = Mock()
+         sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
++        sys.modules["vllm.platforms.cuda"] = Mock(CudaPlatform=object, CudaPlatformBase=object)
++        sys.modules["vllm.config.compilation"] = Mock()
          from vllm_gr.engine import arg_utils
++        from vllm_gr.platforms.cuda.platform import CudaGRPlatform
          from vllm_gr.v1.beam.admission import BeamLimits
 
 -        def create(*args):
@@ -189,7 +195,18 @@ index 69e04556880ad4e4e0932c9894f9f0d66c8f082b..eb2e11dbe568e220a50cb3973192a091
              check()
              return config
 
-@@ -216,12 +251,17 @@ def _cold_start(path, stage):
+         arg_utils.origin_create_engine_config = create
+-        platform = Mock(backend_id="cuda", requires_beam_only=False)
+-        platform.get_beam_limits.return_value = BeamLimits(
+-            "cuda", None, False, None, "v2", None, None
+-        )
++        platform = CudaGRPlatform()
++        limits = BeamLimits("cuda", None, False, None, "v2", None, None)
++        patch.setattr(platform, "get_beam_limits", lambda config: limits)
+         patch.setattr(arg_utils, "get_current_gr_platform", lambda: platform)
+         default = "vllm.v1.worker.gpu_worker.Worker"
+         for requested, resolved, expected in [
+@@ -216,12 +253,17 @@ def _cold_start(path, stage):
 
          platforms.get_current_gr_platform = Mock()
          core._resolve_child_entrypoint = lambda platform: (check, None)
@@ -209,7 +226,7 @@ index 69e04556880ad4e4e0932c9894f9f0d66c8f082b..eb2e11dbe568e220a50cb3973192a091
                  check()
                  self.vllm_config = vllm_config
 
-@@ -246,7 +286,7 @@ def _cold_start(path, stage):
+@@ -246,7 +288,7 @@ def _cold_start(path, stage):
  @pytest.mark.parametrize(
      "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
  )
