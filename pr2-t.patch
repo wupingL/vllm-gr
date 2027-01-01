@@ -85,22 +85,25 @@ index 79456a4809a21285abe826a9dddced341d16bb41..4e08c6886e992fd992610803a74d29d0
      key: l2-gpu-engine
      depends_on: upload-ready-pipeline
 diff --git a/docker/Dockerfile.ci b/docker/Dockerfile.ci
-index f8d41037d6e2b449db63f79a48dfdb5ba8e1e965..3ca9c622313aa61a502340896eef85ff3c97a855 100644
+index f8d41037d6e2b449db63f79a48dfdb5ba8e1e965..948e3154e39c9074ce9664804081ca3040933c40 100644
 --- a/docker/Dockerfile.ci
 +++ b/docker/Dockerfile.ci
-@@ -23,6 +23,30 @@ RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc
+@@ -23,6 +23,33 @@ RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc
      && flashinfer download-kernels \
      && python3 -m pip check
 
 +# The HSTU CUDA backend uses the standalone FBGEMM HSTU extension. Pin the
 +# revision documented by the model contract and enable the FP16/head-128 kernels
-+# required by the L4 native-pooling job.
++# required by the L4 native-pooling job. ATen requires C++20 in all three
++# compiler paths (fallback, NVCC and host C++) in the pinned HSTU setup.
 +RUN git clone --filter=blob:none https://github.com/pytorch/FBGEMM.git /tmp/FBGEMM \
 +    && git -C /tmp/FBGEMM fetch --depth 1 origin d6249db5f885da62ef43d9d0b31e14e72972f264 \
 +    && git -C /tmp/FBGEMM checkout --detach FETCH_HEAD \
 +    && git -C /tmp/FBGEMM submodule update --init --recursive \
 +    && python3 -m pip install --no-cache-dir -r /tmp/FBGEMM/fbgemm_gpu/requirements.txt \
 +    && cd /tmp/FBGEMM/fbgemm_gpu/experimental/hstu \
++    && test "$(grep -Fo -- '-std=c++17' setup.py | wc -l)" -eq 3 \
++    && sed -i 's/-std=c++17/-std=c++20/g' setup.py \
 +    && HSTU_DISABLE_BACKWARD=FALSE HSTU_DISABLE_LOCAL=FALSE \
 +       HSTU_DISABLE_CAUSAL=FALSE HSTU_DISABLE_CONTEXT=FALSE \
 +       HSTU_DISABLE_TARGET=FALSE HSTU_DISABLE_ARBITRARY=FALSE \
@@ -120,22 +123,25 @@ index f8d41037d6e2b449db63f79a48dfdb5ba8e1e965..3ca9c622313aa61a502340896eef85ff
  # Use the distro interpreter matching python3-venv, independent of inference PATH.
  RUN /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
 diff --git a/docker/Dockerfile.ci.candidate b/docker/Dockerfile.ci.candidate
-index 6f8e6369660e449f1cb64066344edb842c013259..2ce7a3f4cc6a130c07315f48073cc6843535ee94 100644
+index 6f8e6369660e449f1cb64066344edb842c013259..a32fab6bb1bd4dd38129bf4f44bdd96bfd189f2f 100644
 --- a/docker/Dockerfile.ci.candidate
 +++ b/docker/Dockerfile.ci.candidate
-@@ -40,6 +40,30 @@ RUN python3 -m pip install --no-cache-dir \
+@@ -40,6 +40,33 @@ RUN python3 -m pip install --no-cache-dir \
          -r requirements/cuda.txt -r /tmp/gr-ci-extras.txt \
      && flashinfer download-kernels
 
 +# The HSTU CUDA backend uses the standalone FBGEMM HSTU extension. Pin the
 +# revision documented by the model contract and enable the FP16/head-128 kernels
-+# required by the L4 native-pooling job.
++# required by the L4 native-pooling job. ATen requires C++20 in all three
++# compiler paths (fallback, NVCC and host C++) in the pinned HSTU setup.
 +RUN git clone --filter=blob:none https://github.com/pytorch/FBGEMM.git /tmp/FBGEMM \
 +    && git -C /tmp/FBGEMM fetch --depth 1 origin d6249db5f885da62ef43d9d0b31e14e72972f264 \
 +    && git -C /tmp/FBGEMM checkout --detach FETCH_HEAD \
 +    && git -C /tmp/FBGEMM submodule update --init --recursive \
 +    && python3 -m pip install --no-cache-dir -r /tmp/FBGEMM/fbgemm_gpu/requirements.txt \
 +    && cd /tmp/FBGEMM/fbgemm_gpu/experimental/hstu \
++    && test "$(grep -Fo -- '-std=c++17' setup.py | wc -l)" -eq 3 \
++    && sed -i 's/-std=c++17/-std=c++20/g' setup.py \
 +    && HSTU_DISABLE_BACKWARD=FALSE HSTU_DISABLE_LOCAL=FALSE \
 +       HSTU_DISABLE_CAUSAL=FALSE HSTU_DISABLE_CONTEXT=FALSE \
 +       HSTU_DISABLE_TARGET=FALSE HSTU_DISABLE_ARBITRARY=FALSE \
@@ -154,6 +160,26 @@ index 6f8e6369660e449f1cb64066344edb842c013259..2ce7a3f4cc6a130c07315f48073cc684
  # Keep plotting dependencies, including NumPy, outside the inference environment.
  # Use the distro interpreter matching python3-venv, independent of inference PATH.
  RUN /usr/bin/python3 -I -m venv /opt/vllm-gr-cpu-monitor \
+diff --git a/tests/buildkite/test_cuda_ci_image.py b/tests/buildkite/test_cuda_ci_image.py
+index d31abf1fbc27984302f3c74e416cab07e1f52cff..cd2da26225e520bce94357cb2d4956051e46129d 100644
+--- a/tests/buildkite/test_cuda_ci_image.py
++++ b/tests/buildkite/test_cuda_ci_image.py
+@@ -67,6 +67,15 @@ def test_canary_and_baseline_push_and_pull_distinct_images(
+             assert ref == (f"{repository}:vllm-gr-npu-{commit}-a2" if step is npu else pushed)
+
+
++def test_hstu_build_uses_cxx20_in_both_cuda_images() -> None:
++    for name in ("Dockerfile.ci", "Dockerfile.ci.candidate"):
++        recipe = (REPO_ROOT / "docker" / name).read_text()
++        build = recipe.split("cd /tmp/FBGEMM/fbgemm_gpu/experimental/hstu", 1)[1]
++        setup, _ = build.split("python3 setup.py install", 1)
++        assert "sed -i 's/-std=c++17/-std=c++20/g' setup.py" in setup
++        assert 'HSTU_ARCH_LIST="8.0 9.0 10.0"' in setup
++
++
+ def test_layered_recipe_keeps_source_out_of_dependency_stage() -> None:
+     docker = REPO_ROOT / "docker"
+     original = (docker / "Dockerfile.ci").read_text()
 diff --git a/tests/config/test_hstu.py b/tests/config/test_hstu.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478aee5e6cd
@@ -2930,10 +2956,10 @@ index 0000000000000000000000000000000000000000..e930405397b76f869922abd17bb02841
 +        ranker.shutdown()
 diff --git a/tests/v1/engine/test_hstu_pooling_scheduler.py b/tests/v1/engine/test_hstu_pooling_scheduler.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e4b5c25b2ff12a895d27cb75dfdd786965d68a7b
+index 0000000000000000000000000000000000000000..705e45f13ff58c321a7c6c71c0bf4f5461c7de63
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_pooling_scheduler.py
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,659 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -3471,6 +3497,7 @@ index 0000000000000000000000000000000000000000..e4b5c25b2ff12a895d27cb75dfdd7869
 +        "sampling_params",
 +        "max_model_len",
 +        "mm_features",
++        "prompt_is_token_ids",
 +        "abort_immediately",
 +        "lora_request",
 +    ],
@@ -3486,6 +3513,8 @@ index 0000000000000000000000000000000000000000..e4b5c25b2ff12a895d27cb75dfdd7869
 +        bad.pooling_params.task = None
 +    elif defect == "sampling_params":
 +        bad.sampling_params = SamplingParams(n=1, detokenize=False)
++    elif defect == "prompt_is_token_ids":
++        bad.prompt_is_token_ids = [False]
 +    elif defect == "mm_features":
 +        from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 +
@@ -3592,10 +3621,10 @@ index 0000000000000000000000000000000000000000..e4b5c25b2ff12a895d27cb75dfdd7869
 +            llm_engine_add_request(engine, "bad", {"prompt_token_ids": [1]}, params)
 diff --git a/tests/v1/engine/test_hstu_scheduler.py b/tests/v1/engine/test_hstu_scheduler.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..589c99cb354d38544ad288ac63bd3ac4808a136c
+index 0000000000000000000000000000000000000000..937d8a713dad1328ed19f9a583b9865bd784c4e5
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_scheduler.py
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,111 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -3680,6 +3709,17 @@ index 0000000000000000000000000000000000000000..589c99cb354d38544ad288ac63bd3ac4
 +    assert batch.uids == (1, 2)
 +    assert batch.candidate_num == (3, count)
 +    assert batch.query_start_loc == offsets
++
++
++@pytest.mark.parametrize("mask", [[False], [True]])
++def test_native_validation_rejects_token_masks(mask: list[bool]) -> None:
++    params = SimpleNamespace(task="token_classify", extra_kwargs={"uid": 1, "candidate_count": 1})
++    prompt = {"prompt_token_ids": [8], "prompt_is_token_ids": mask}
++    request = SimpleNamespace(**prompt, pooling_params=params)
++    with pytest.raises(ValueError, match="prompt_is_token_ids"):
++        validate_native_request(HSTUConfig(), prompt, params)
++    with pytest.raises(ValueError, match="prompt_is_token_ids"):
++        validate_native_request(HSTUConfig(), request)
 +
 +
 +@pytest.mark.parametrize("history,count", [(0, 1), (0, 3), (1, 1), (2, 3)])

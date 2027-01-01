@@ -1573,10 +1573,10 @@ index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc4
 +        MODEL_REGISTRY.setdefault(model_type, registration)
 diff --git a/vllm_gr/ranking_providers.py b/vllm_gr/ranking_providers.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ddacfc988239346c180612b6bafac937eb8e8d86
+index 0000000000000000000000000000000000000000..81065c7f353d789678aae249a8ba645c9a0e5c1d
 --- /dev/null
 +++ b/vllm_gr/ranking_providers.py
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,99 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1593,6 +1593,7 @@ index 0000000000000000000000000000000000000000..ddacfc988239346c180612b6bafac937
 +from vllm_gr import ranking_contracts as contracts
 +
 +RANKING_WORKER = "vllm_gr.v1.worker.cuda.ranking_worker.RankingWorker"
++_initialized: dict[str, contracts.ModelRegistration] = {}
 +
 +
 +def ensure_ranking_provider(config: Mapping[str, object]) -> tuple[str, str] | None:
@@ -1610,13 +1611,18 @@ index 0000000000000000000000000000000000000000..ddacfc988239346c180612b6bafac937
 +        raise RuntimeError(f"Multiple ranking providers for {family!r}")
 +    if len(names) != 1:
 +        raise ValueError(f"Expected one architecture for ranking provider {family!r}")
-+    if family not in contracts.MODEL_REGISTRY:
-+        register = matches[0].load()
-+        register()
-+
-+    registration = contracts.MODEL_REGISTRY.get(family)
-+    if registration is None:
-+        raise RuntimeError(f"Ranking provider did not register {family!r}")
++    # A callback can publish a route and then fail. Serialize the whole callback
++    # with registration and remember only registrations whose callback returned.
++    with contracts._registration_lock:
++        registration = contracts.MODEL_REGISTRY.get(family)
++        if registration is None or _initialized.get(family) is not registration:
++            _initialized.pop(family, None)
++            register = matches[0].load()
++            register()
++            registration = contracts.MODEL_REGISTRY.get(family)
++            if registration is None:
++                raise RuntimeError(f"Ranking provider did not register {family!r}")
++            _initialized[family] = registration
 +    if (
 +        names[0] not in registration.architectures
 +        or contracts.GRModelRegistry.resolve(config).mode_type != "ranking"

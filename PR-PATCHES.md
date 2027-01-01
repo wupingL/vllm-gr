@@ -7,14 +7,14 @@ its corresponding implementation.
 
 | Patch | Base | Branch | Result | Files |
 | --- | --- | --- | --- | ---: |
-| `pr3.patch` | `b262fd92` | `feat/hstu-engine-v4` | `009669ef` | 21 |
-| `pr3-t.patch` | `009669ef` | `test/hstu-engine-v4` | `c2bd87b4` | 5 |
-| `pr2.patch` | `009669ef` | `fix/hstu-model-v4` | `08e2cbb0` | 9 |
-| `pr2-t.patch` | `08e2cbb0` | `test/hstu-model-v4` | `1773bdf1` | 19 |
-| `pr4.patch` | `08e2cbb0` | `feat/hstu-examples-and-tools-v4` | `d6ab8145` | 4 |
-| `pr4-t.patch` | `d6ab8145` | `test/hstu-examples-and-tools-v4` | `f03cf5dc` | 5 |
-| `pr5.patch` | `08e2cbb0` | `feat/hstu-npu-v4` | `641963ba` | 8 |
-| `pr5-t.patch` | `641963ba` | `test/hstu-npu-v4` | `529abdf0` | 4 |
+| `pr3.patch` | `b262fd92` | `feat/hstu-engine-v4` | `fb350c0b` | 21 |
+| `pr3-t.patch` | `fb350c0b` | `test/hstu-engine-v4` | `8e036634` | 6 |
+| `pr2.patch` | `fb350c0b` | `fix/hstu-model-v4` | `76341205` | 9 |
+| `pr2-t.patch` | `76341205` | `test/hstu-model-v4` | `03e4fdeb` | 20 |
+| `pr4.patch` | `76341205` | `feat/hstu-examples-and-tools-v4` | `455b539f` | 4 |
+| `pr4-t.patch` | `455b539f` | `test/hstu-examples-and-tools-v4` | `10fad423` | 5 |
+| `pr5.patch` | `76341205` | `feat/hstu-npu-v4` | `cde08417` | 8 |
+| `pr5-t.patch` | `cde08417` | `test/hstu-npu-v4` | `3b995851` | 4 |
 
 To combine all slices in a checkout with the source commits available, apply
 each patch with `git apply --3way` in this order.

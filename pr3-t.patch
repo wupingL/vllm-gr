@@ -41,6 +41,183 @@ index 79456a4809a21285abe826a9dddced341d16bb41..2178368d43be880d21bbfbd536ef66c0
    - label: "Kernels Test"
      key: l2-gpu-kernels
      depends_on: upload-ready-pipeline
+diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
+index 69e04556880ad4e4e0932c9894f9f0d66c8f082b..eb2e11dbe568e220a50cb3973192a091b63a9dc0 100644
+--- a/tests/engine/test_ranking_providers.py
++++ b/tests/engine/test_ranking_providers.py
+@@ -1,12 +1,15 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
+
+ """Exercise provider discovery without an accelerator or a model package."""
+
+ import json
+ import multiprocessing
+ import sys
++from pathlib import Path
+ from types import SimpleNamespace
++from typing import Any
+ from unittest.mock import Mock
+
+ import pytest
+@@ -28,15 +31,18 @@ ROUTE = contracts.ModelRoute("ranking", ADAPTER, "token_classify")
+ REGISTRATION = contracts.ModelRegistration(SampleConfig, {"SampleRanker": "sample:Model"})
+
+
+-def register():
++def register() -> None:
+     contracts.register_ranking_model("sample_rank", registration=REGISTRATION, route=ROUTE)
+
+
+-def _native_registries(monkeypatch):
++NativeRegistries = tuple[dict[str, type], SimpleNamespace]
++
++
++def _native_registries(monkeypatch: pytest.MonkeyPatch) -> NativeRegistries:
+     configs: dict[str, type] = {}
+     models = {}
+
+-    def add_model(name, path):
++    def add_model(name: str, path: str) -> None:
+         module, cls = path.split(":")
+         models[name] = SimpleNamespace(module_name=module, class_name=cls)
+
+@@ -55,14 +61,16 @@ def _native_registries(monkeypatch):
+
+
+ @pytest.fixture
+-def native(monkeypatch):
++def native(monkeypatch: pytest.MonkeyPatch) -> NativeRegistries:
+     monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
+     monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
+     return _native_registries(monkeypatch)
+
+
+ @pytest.mark.l1
+-def test_install_only_selected_registration_and_reject_replacement(native):
++def test_install_only_selected_registration_and_reject_replacement(
++    native: NativeRegistries,
++) -> None:
+     configs, registry = native
+     contracts.MODEL_REGISTRY["unrelated"] = contracts.ModelRegistration(object, {})
+     register()
+@@ -78,7 +86,9 @@ def test_install_only_selected_registration_and_reject_replacement(native):
+
+ @pytest.mark.l1
+ @pytest.mark.parametrize("conflict", ["route", "config", "model", "install"])
+-def test_registration_failure_publishes_no_partial_routes(native, conflict):
++def test_registration_failure_publishes_no_partial_routes(
++    native: NativeRegistries, conflict: str
++) -> None:
+     configs, registry = native
+     if conflict == "route":
+         contracts.GRModelRegistry.register("sample_rank", "Last", contracts.ModelRoute())
+@@ -102,12 +112,14 @@ def test_registration_failure_publishes_no_partial_routes(native, conflict):
+
+
+ @pytest.mark.l1
+-def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, native):
++def test_load_only_exact_match_and_propagate_failures(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
++) -> None:
+     entry = SimpleNamespace(name="sample_rank", load=Mock(side_effect=ImportError("broken")))
+     entries = [entry]
+     monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: entries)
+
+-    def resolve(family, names):
++    def resolve(family: str, names: object) -> contracts.ModelRoute:
+         config = dict(model_type=family, architectures=names)
+         (tmp_path / "config.json").write_text(json.dumps(config))
+         return resolve_model_route(tmp_path)[1]
+@@ -139,7 +151,30 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
+
+
+ @pytest.mark.l1
+-def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
++def test_retry_after_provider_raises_after_registration(
++    monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
++) -> None:
++    def initialize() -> None:
++        register()
++        if broken:
++            raise RuntimeError("initialization failed")
++
++    broken = True
++    entry = SimpleNamespace(name="sample_rank", load=Mock(return_value=initialize))
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [entry])
++    config = {"model_type": "sample_rank", "architectures": ["SampleRanker"]}
++    for _ in range(2):
++        with pytest.raises(RuntimeError, match="initialization failed"):
++            providers.ensure_ranking_provider(config)
++    broken = False
++    for _ in range(2):
++        assert providers.ensure_ranking_provider(config) == ("sample_rank", "SampleRanker")
++    assert entry.load.call_count == 3
++    native[1].register_model.assert_called_once()
++
++
++@pytest.mark.l1
++def test_missing_provider_is_fatal_for_selected_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+     monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [])
+     config = SimpleNamespace(
+         model_config=SimpleNamespace(hf_config=SampleConfig()),
+@@ -151,7 +186,7 @@ def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
+     providers.ensure_provider_from_vllm_config(config)
+
+
+-def _cold_start(path, stage):
++def _cold_start(path: Path, stage: str) -> None:
+     # A fresh interpreter per entry point. Stub only the external runtime boundaries.
+     sys.path.insert(0, str(path))
+     patch = pytest.MonkeyPatch()
+@@ -160,7 +195,7 @@ def _cold_start(path, stage):
+     parallel = SimpleNamespace(worker_cls=providers.RANKING_WORKER)
+     config = SimpleNamespace(model_config=model, parallel_config=parallel)
+
+-    def check(*args, **kwargs):
++    def check(*args: Any, **kwargs: Any) -> None:
+         assert configs == {"sample_rank": SampleConfig}
+         assert "SampleRanker" in registry.models
+
+@@ -180,7 +215,7 @@ def _cold_start(path, stage):
+         from vllm_gr.engine import arg_utils
+         from vllm_gr.v1.beam.admission import BeamLimits
+
+-        def create(*args):
++        def create(*args: Any) -> SimpleNamespace:
+             check()
+             return config
+
+@@ -216,12 +251,17 @@ def _cold_start(path, stage):
+
+         platforms.get_current_gr_platform = Mock()
+         core._resolve_child_entrypoint = lambda platform: (check, None)
+-        core._use_gr_core = lambda *args: check() or False
++
++        def use_gr_core(*args: Any) -> bool:
++            check()
++            return False
++
++        core._use_gr_core = use_gr_core
+         core.run_engine_core(vllm_config=config)
+     else:
+
+         class Worker:
+-            def __init__(self, vllm_config):
++            def __init__(self, vllm_config: Any) -> None:
+                 check()
+                 self.vllm_config = vllm_config
+
+@@ -246,7 +286,7 @@ def _cold_start(path, stage):
+ @pytest.mark.parametrize(
+     "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
+ )
+-def test_cold_start(tmp_path, stage):
++def test_cold_start(tmp_path: Path, stage: str) -> None:
+     dist = tmp_path / "sample-1.0.dist-info"
+     dist.mkdir()
+     (dist / "entry_points.txt").write_text(
 diff --git a/tests/entrypoints/test_ranking_pipeline.py b/tests/entrypoints/test_ranking_pipeline.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..24d73a1900fd7cbda0c5655a6df091ff3a6401dd

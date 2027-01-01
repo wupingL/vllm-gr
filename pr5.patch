@@ -63,7 +63,7 @@ index b8067ccefb97a0f8978658655a9fae963d191758..b248db6cc977f2d85d4673c27728eb17
 
  After [CUDA setup](../../getting_started/installation/gpu.md), install the
 diff --git a/vllm_gr/models/adapters/hstu.py b/vllm_gr/models/adapters/hstu.py
-index 92fff447bee80f4a5fad470345908958bd8fa534..ea7ea85132da0ae328bbfc458c8d2ca3f95cca8a 100644
+index 72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db..213bc9e20283957cd0b964a5a0d9c7660bab569b 100644
 --- a/vllm_gr/models/adapters/hstu.py
 +++ b/vllm_gr/models/adapters/hstu.py
 @@ -163,7 +163,11 @@ def _validate_loaded_config(config: HSTUConfig, loaded: Any) -> None:
@@ -109,6 +109,28 @@ index 92fff447bee80f4a5fad470345908958bd8fa534..ea7ea85132da0ae328bbfc458c8d2ca3
          if 2 * len(features.history) + count > max_model_len:
              raise ValueError(
                  f"request {request.request_id!r} exceeds max_model_len={max_model_len}"
+@@ -406,6 +419,9 @@ def validate_request(
+
+ def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None) -> None:
+     """Validate one rendered prompt or native request independently of its neighbors."""
++    from vllm_gr.platforms import npu_platform_plugin
++    from vllm_gr.platforms.npu.gr.hstu import MAX_CANDIDATES
++
+     # Native Request replaces masked token IDs with zeros after admission.
+     mask = (
+         prompt.get("prompt_is_token_ids")
+@@ -434,7 +450,10 @@ def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None)
+         raise ValueError("HSTU requires token_classify pooling with prompt token IDs")
+     if getattr(params, "late_interaction_params", None) is not None:
+         raise ValueError("HSTU candidate scores do not support late_interaction_params")
+-    validate_request(config, tokens, getattr(params, "extra_kwargs", None))
++    _, count = validate_request(config, tokens, getattr(params, "extra_kwargs", None))
++    # Native callers bypass HSTUInputAdapter.encode on both frontends.
++    if count > MAX_CANDIDATES and npu_platform_plugin() is not None:
++        raise ValueError(f"Ascend HSTU allows up to {MAX_CANDIDATES} candidates")
+
+
+ @dataclass(frozen=True, slots=True)
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
 index 5d8f7e11670be3098a31f24b1d5a4b15f34d8ed8..5be70a0407e828c21907fa7cc365efbfc44001a7 100644
 --- a/vllm_gr/models/model/hstu.py
@@ -151,10 +173,10 @@ index e65484cc67f3615e2a782a94abde646f4ea547b3..874185b8dc519c482d26a6b0e9b083bc
              validate_request=validate_native_request,
 diff --git a/vllm_gr/platforms/npu/gr/hstu.py b/vllm_gr/platforms/npu/gr/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..35e13de43aa517c072966b3cca2dac3b5435425a
+index 0000000000000000000000000000000000000000..51918b8f57289f14859136f9f800d4d37675f7b7
 --- /dev/null
 +++ b/vllm_gr/platforms/npu/gr/hstu.py
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,63 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -193,23 +215,31 @@ index 0000000000000000000000000000000000000000..35e13de43aa517c072966b3cca2dac3b
 +
 +
 +@cache
-+def hstu_operator() -> tuple[Any, str | None]:
++def _load_hstu_operator() -> Any:
 +    # The wheel registers its own torch operator. Calling it directly in eager
 +    # mode keeps this backend independent of CUDA's custom-op schema.
 +    try:
 +        import torch_npu  # noqa: F401
 +    except (ImportError, OSError) as exc:
-+        return None, f"torch-npu is unavailable: {exc}"
++        raise ImportError(f"torch-npu is unavailable: {exc}") from exc
 +    try:
 +        import ops_rec  # noqa: F401
 +    except (ImportError, OSError) as exc:
-+        return None, f"ops_rec is unavailable: {exc}"
++        raise ImportError(f"ops_rec is unavailable: {exc}") from exc
 +    try:
 +        import torch
 +
-+        return torch.ops.ops_rec.hstu_forward_v2, None
-+    except AttributeError:
-+        return None, "torch.ops.ops_rec.hstu_forward_v2 is unavailable"
++        return torch.ops.ops_rec.hstu_forward_v2
++    except AttributeError as exc:
++        raise ImportError("torch.ops.ops_rec.hstu_forward_v2 is unavailable") from exc
++
++
++def hstu_operator() -> tuple[Any, str | None]:
++    """Cache only successful lookups so late vendor registration can recover."""
++    try:
++        return _load_hstu_operator(), None
++    except ImportError as exc:
++        return None, str(exc)
 diff --git a/vllm_gr/platforms/npu/gr/ranking.py b/vllm_gr/platforms/npu/gr/ranking.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..dfa3ea83b260ea37af8cab043cc86e9f9a6875ab

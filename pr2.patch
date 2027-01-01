@@ -221,10 +221,10 @@ index 0000000000000000000000000000000000000000..eacb64ded1109eaea4729dae7abb1e00
 +]
 diff --git a/vllm_gr/models/adapters/hstu.py b/vllm_gr/models/adapters/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..92fff447bee80f4a5fad470345908958bd8fa534
+index 0000000000000000000000000000000000000000..72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db
 --- /dev/null
 +++ b/vllm_gr/models/adapters/hstu.py
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,486 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -633,6 +633,14 @@ index 0000000000000000000000000000000000000000..92fff447bee80f4a5fad470345908958
 +
 +def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None) -> None:
 +    """Validate one rendered prompt or native request independently of its neighbors."""
++    # Native Request replaces masked token IDs with zeros after admission.
++    mask = (
++        prompt.get("prompt_is_token_ids")
++        if isinstance(prompt, dict)
++        else getattr(prompt, "prompt_is_token_ids", None)
++    )
++    if mask is not None:
++        raise ValueError("HSTU token prompts do not support prompt_is_token_ids")
 +    if isinstance(prompt, dict):
 +        if prompt.get("type", "token") != "token" or "prompt_embeds" in prompt:
 +            raise ValueError("HSTU requires prompt token IDs")

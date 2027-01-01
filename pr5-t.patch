@@ -103,10 +103,10 @@ index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c
 +    )
 diff --git a/tests/platforms/test_hstu_ascend.py b/tests/platforms/test_hstu_ascend.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a212cd30005a1451447cd8f6b1f15b789ce4ec70
+index 0000000000000000000000000000000000000000..45b4d1d7a9391a060c135905248722e6c1bd9390
 --- /dev/null
 +++ b/tests/platforms/test_hstu_ascend.py
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,166 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -123,10 +123,15 @@ index 0000000000000000000000000000000000000000..a212cd30005a1451447cd8f6b1f15b78
 +import pytest
 +import torch
 +
-+from vllm_gr.models.adapters.hstu import HSTUFeatures, HSTUInputAdapter
++from vllm_gr.models.adapters.hstu import (
++    HSTUFeatures,
++    HSTUInputAdapter,
++    validate_native_request,
++)
 +from vllm_gr.models.config.hstu import HSTUConfig
 +from vllm_gr.platforms.npu.gr.hstu import (
 +    WORKER,
++    _load_hstu_operator,
 +    configure_pooling,
 +    hstu_operator,
 +    validate_heads,
@@ -206,15 +211,39 @@ index 0000000000000000000000000000000000000000..a212cd30005a1451447cd8f6b1f15b78
 +    assert cuda["block_size"] == 32 and "worker_cls" not in cuda
 +
 +
++@pytest.mark.parametrize("prebuilt", [False, True])
++def test_native_candidate_limit_is_ascend_only(
++    monkeypatch: pytest.MonkeyPatch, prebuilt: bool
++) -> None:
++    cfg = HSTUConfig(max_seq_len=1024)
++
++    def validate(count: int) -> None:
++        params = SimpleNamespace(
++            task="token_classify", extra_kwargs={"uid": 1, "candidate_count": count}
++        )
++        prompt = {"prompt_token_ids": [1, 4097] + [3] * count}
++        if prebuilt:
++            validate_native_request(cfg, SimpleNamespace(**prompt, pooling_params=params))
++        else:
++            validate_native_request(cfg, prompt, params)
++
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: "ascend")
++    validate(512)
++    with pytest.raises(ValueError, match="512 candidates"):
++        validate(513)
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: None)
++    validate(513)
++
++
 +@pytest.fixture(autouse=True)
 +def reset_probe() -> Any:
-+    hstu_operator.cache_clear()
++    _load_hstu_operator.cache_clear()
 +    yield
-+    hstu_operator.cache_clear()
++    _load_hstu_operator.cache_clear()
 +
 +
 +@pytest.mark.parametrize("failure", [ImportError("wheel missing"), OSError("library missing")])
-+def test_ops_rec_unavailable_once(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
++def test_ops_rec_import_retried(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
 +    monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
 +    original = builtins.__import__
 +    calls = []
@@ -230,14 +259,20 @@ index 0000000000000000000000000000000000000000..a212cd30005a1451447cd8f6b1f15b78
 +        op, reason = hstu_operator()
 +        assert op is None and reason is not None
 +        assert "ops_rec" in reason and str(failure) in reason
-+    assert calls == ["ops_rec"]
++    assert calls == ["ops_rec", "ops_rec"]
 +
 +
-+def test_missing_registration(monkeypatch: pytest.MonkeyPatch) -> None:
++def test_late_registration_recovers_and_caches_success(monkeypatch: pytest.MonkeyPatch) -> None:
 +    for name in ("ops_rec", "torch_npu"):
 +        monkeypatch.setitem(sys.modules, name, ModuleType(name))
-+    monkeypatch.setattr(torch.ops, "ops_rec", SimpleNamespace())
++    namespace = SimpleNamespace()
++    monkeypatch.setattr(torch.ops, "ops_rec", namespace)
 +    assert hstu_operator() == (None, "torch.ops.ops_rec.hstu_forward_v2 is unavailable")
++    op = object()
++    namespace.hstu_forward_v2 = op
++    assert hstu_operator() == (op, None)
++    del namespace.hstu_forward_v2
++    assert hstu_operator() == (op, None)
 diff --git a/tests/v1/attention/test_hstu_ascend_attention.py b/tests/v1/attention/test_hstu_ascend_attention.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..74fa8070e6e0f136775f9851f42fdc0ae585edec
@@ -382,10 +417,10 @@ index 0000000000000000000000000000000000000000..74fa8070e6e0f136775f9851f42fdc0a
 +            )
 diff --git a/tests/v1/engine/test_hstu_ascend_pooling.py b/tests/v1/engine/test_hstu_ascend_pooling.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..63ad8cffc42edc374a8d4532bc83cb04ae96bdc1
+index 0000000000000000000000000000000000000000..43fb59ee4343aaa8ab2e757f13c6845071714d66
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_ascend_pooling.py
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,313 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -393,9 +428,11 @@ index 0000000000000000000000000000000000000000..63ad8cffc42edc374a8d4532bc83cb04
 +# mypy: disallow_untyped_decorators=False
 +"""Ascend V2 pooling lifecycle with complete native requests."""
 +
++import asyncio
 +from pathlib import Path
 +from types import SimpleNamespace as NS
 +from typing import Any
++from unittest.mock import AsyncMock, Mock
 +
 +import pytest
 +import torch
@@ -431,6 +468,57 @@ index 0000000000000000000000000000000000000000..63ad8cffc42edc374a8d4532bc83cb04
 +        total_num_scheduled_tokens=10,
 +        finished_req_ids=set(),
 +    )
++
++
++@pytest.mark.cpu_test
++@pytest.mark.l2
++@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
++@pytest.mark.parametrize("prebuilt", [False, True], ids=["raw", "prebuilt"])
++def test_candidate_limit_before_native_submission(
++    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, prebuilt: bool
++) -> None:
++    pytest.importorskip("vllm")
++    from vllm.exceptions import VLLMValidationError
++
++    from vllm_gr import ranking_contracts as contracts
++    from vllm_gr.models.providers.hstu import register
++    from vllm_gr.v1.engine import beam_session_client as client
++
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    monkeypatch.setattr(contracts, "_install_native_models", Mock())
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: "ascend")
++    register()
++    model = NS(
++        hf_config=HSTUConfig(max_seq_len=1024),
++        architecture="HSTUForCausalLM",
++        runner_type="pooling",
++        max_model_len=1024,
++    )
++    engine = NS(
++        vllm_config=NS(model_config=model),
++        output_processor=NS(request_states={}, parent_requests={}),
++    )
++    key = "async_llm_public_add_request" if asynchronous else "llm_engine_add_request"
++    native = AsyncMock() if asynchronous else Mock()
++    monkeypatch.setitem(client._FRONTEND_NATIVE, key, native)
++
++    def submit(count: int) -> None:
++        row = _frame().scheduled_new_reqs[0]
++        row.prompt_token_ids = [3] * count
++        row.pooling_params.extra_kwargs["candidate_count"] = count
++        prompt = row if prebuilt else {"prompt_token_ids": row.prompt_token_ids}
++        args = (engine, row.req_id, prompt, row.pooling_params)
++        if asynchronous:
++            asyncio.run(client.async_llm_public_add_request(*args))
++        else:
++            client.llm_engine_add_request(*args)
++
++    with pytest.raises(VLLMValidationError, match="512 candidates"):
++        submit(513)
++    native.assert_not_called()
++    submit(512)
++    native.assert_called_once()
 +
 +
 +@pytest.mark.cpu_test
