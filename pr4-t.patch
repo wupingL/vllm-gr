@@ -143,10 +143,10 @@ index 0000000000000000000000000000000000000000..2335d983389777f4b697531340872eb9
 +        ]
 diff --git a/tests/examples/ranking/test_offline_ranking.py b/tests/examples/ranking/test_offline_ranking.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dc92d9efacdabad9cb21324fcb1f911f278d7fc4
+index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a8679066234979b
 --- /dev/null
 +++ b/tests/examples/ranking/test_offline_ranking.py
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,382 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -216,6 +216,8 @@ index 0000000000000000000000000000000000000000..dc92d9efacdabad9cb21324fcb1f911f
 +    # Two history pairs and two candidates use all six positions, no decode slot.
 +    config = {
 +        "model_type": "hstu",
++        "mode_type": "ranking",
++        "architectures": ["HSTUForCausalLM"],
 +        "max_position_embeddings": 6,
 +        "synthetic_tables": ["user"] if development else [],
 +    }
@@ -381,7 +383,8 @@ index 0000000000000000000000000000000000000000..dc92d9efacdabad9cb21324fcb1f911f
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 +) -> None:
 +    (tmp_path / "config.json").write_text(
-+        '{"model_type":"hstu","synthetic_tables":["item"]}', encoding="utf-8"
++        '{"model_type":"hstu","mode_type":"ranking","architectures":["HSTUForCausalLM"],"synthetic_tables":["item"]}',
++        encoding="utf-8",
 +    )
 +    monkeypatch.setattr(sys, "argv", ["example", "--model-path", str(tmp_path), "--num-users", "1"])
 +    monkeypatch.setattr(example, "configure_runtime", lambda: None)
@@ -414,11 +417,13 @@ index 0000000000000000000000000000000000000000..dc92d9efacdabad9cb21324fcb1f911f
 +
 +    tables = ("item", "user", "category")
 +    config = HSTUConfig(
++        mode_type="ranking",
++        architectures=["HSTUForCausalLM"],
 +        task_config={
 +            "embedding_configs": [
 +                {"table_name": name, "vocab_size": 4, "dim": 2} for name in tables
 +            ]
-+        }
++        },
 +    )
 +    config.to_json_file(tmp_path / "config.json", use_diff=False)
 +    save_file(
@@ -465,7 +470,9 @@ index 0000000000000000000000000000000000000000..dc92d9efacdabad9cb21324fcb1f911f
 +    from vllm_gr.models.config.hstu import HSTUConfig
 +
 +    factory, _ = _setup_benchmark(tmp_path, monkeypatch)
-+    config = HSTUConfig(max_seq_len=6).to_dict()
++    config = HSTUConfig(
++        mode_type="ranking", architectures=["HSTUForCausalLM"], max_seq_len=6
++    ).to_dict()
 +    for table in config["task_config"]["embedding_configs"]:
 +        if table["table_name"] == "user":
 +            table["vocab_size"] = 2
@@ -524,10 +531,10 @@ index 0000000000000000000000000000000000000000..dc92d9efacdabad9cb21324fcb1f911f
 +    assert all(action in (0, 1, 32, 33) for _, action in second.features.history)
 diff --git a/tests/tools/test_convert_hstu.py b/tests/tools/test_convert_hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0803c94c0f7b7af61030449cb16dd812554220c
+index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d45e94173
 --- /dev/null
 +++ b/tests/tools/test_convert_hstu.py
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,678 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -784,6 +791,7 @@ index 0000000000000000000000000000000000000000..d0803c94c0f7b7af61030449cb16dd81
 +    assert ("Synthetic tables (development only)" in capsys.readouterr().out) == synthesize
 +    config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
 +    assert config["architectures"] == ["HSTUForCausalLM"] and config["model_type"] == "hstu"
++    assert config["mode_type"] == "ranking"
 +    assert config["torch_dtype"] == "bfloat16"
 +    assert config["num_position_buckets"] == 8192
 +    assert config["action_weights"] == [1, 2, 4, 8, 32]

@@ -1,5 +1,5 @@
 diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
-index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..cb1f998f952e804505ee37aadf96960fc97b02ab 100644
+index a4c88cc0aa585b1206228d653931c607ef26f242..4bf03ca8cd5faf45b8a2cb684b427d115b81177f 100644
 --- a/docs/design/feature/hstu_pooling.md
 +++ b/docs/design/feature/hstu_pooling.md
 @@ -1,7 +1,7 @@
@@ -11,7 +11,7 @@ index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..cb1f998f952e804505ee37aadf96960f
  and `architectures=["HSTUForCausalLM"]`. The registry binds that existing
  checkpoint name to `HSTUForPooling`, which inherits the original scorer and
  weight names.
-@@ -76,8 +76,8 @@ The user feature threshold `task_config.user_embedding_min_length` applies to
+@@ -81,8 +81,8 @@ The user feature threshold `task_config.user_embedding_min_length` applies to
     `PoolingParams.extra_kwargs` as `uid` and `candidate_count`.
  2. Each call to `LLM.encode` uses the native `pooling` runner and the
     `token_classify` task. The scheduler owns admission, batching and completion.
@@ -22,7 +22,7 @@ index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..cb1f998f952e804505ee37aadf96960f
     validate prompts and produce `ranking_batch` in execution order.
     Native end-to-end inference requires both the model and the engine.
  3. The original decoder attention and ranking head produce a token-aligned
-@@ -142,6 +142,40 @@ inputs. Profiling includes skewed candidate-only batches to cover peak padded
+@@ -147,6 +147,40 @@ inputs. Profiling includes skewed candidate-only batches to cover peak padded
  and packed sizes within the scheduler limits.
  Missing metadata on a real request is an error.
 
@@ -64,10 +64,10 @@ index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..cb1f998f952e804505ee37aadf96960f
 
  After [CUDA setup](../../getting_started/installation/gpu.md), install the
 diff --git a/vllm_gr/models/adapters/hstu.py b/vllm_gr/models/adapters/hstu.py
-index 72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db..213bc9e20283957cd0b964a5a0d9c7660bab569b 100644
+index 5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71..437823430aab8b3b72bd29d85b08d943dec87487 100644
 --- a/vllm_gr/models/adapters/hstu.py
 +++ b/vllm_gr/models/adapters/hstu.py
-@@ -163,7 +163,11 @@ def _validate_loaded_config(config: HSTUConfig, loaded: Any) -> None:
+@@ -164,7 +164,11 @@ def _validate_loaded_config(config: HSTUConfig, loaded: Any) -> None:
  class HSTUInputAdapter:
      """Bind HSTU-specific options and validation to a local checkpoint."""
 
@@ -79,7 +79,7 @@ index 72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db..213bc9e20283957cd0b964a5a0d9c766
          # Validate the same local config and weights that the worker will load.
          for key in (
              "hf_config_path",
-@@ -187,13 +191,20 @@ class HSTUInputAdapter:
+@@ -188,13 +192,20 @@ class HSTUInputAdapter:
          # Keep the default batch small unless a workload supplies its own limits.
          step_tokens = kwargs.get("max_num_batched_tokens")
          kwargs.setdefault("max_num_seqs", min(8, step_tokens) if type(step_tokens) is int else 8)
@@ -101,7 +101,7 @@ index 72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db..213bc9e20283957cd0b964a5a0d9c766
          # Authorization must come from the caller, never from checkpoint fields.
          additional = kwargs.get("additional_config", {})
          if not isinstance(additional, Mapping):
-@@ -252,6 +263,8 @@ class HSTUInputAdapter:
+@@ -253,6 +264,8 @@ class HSTUInputAdapter:
          config = self.config
          features = self._features(request)
          count = len(request.candidate_ids)
@@ -110,7 +110,7 @@ index 72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db..213bc9e20283957cd0b964a5a0d9c766
          if 2 * len(features.history) + count > max_model_len:
              raise ValueError(
                  f"request {request.request_id!r} exceeds max_model_len={max_model_len}"
-@@ -406,6 +419,9 @@ def validate_request(
+@@ -407,6 +420,9 @@ def validate_request(
 
  def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None) -> None:
      """Validate one rendered prompt or native request independently of its neighbors."""
@@ -120,7 +120,7 @@ index 72ec8cad6ae25bf47f2e1701dd1ebc7a16e878db..213bc9e20283957cd0b964a5a0d9c766
      # Native Request replaces masked token IDs with zeros after admission.
      mask = (
          prompt.get("prompt_is_token_ids")
-@@ -434,7 +450,10 @@ def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None)
+@@ -435,7 +451,10 @@ def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None)
          raise ValueError("HSTU requires token_classify pooling with prompt token IDs")
      if getattr(params, "late_interaction_params", None) is not None:
          raise ValueError("HSTU candidate scores do not support late_interaction_params")

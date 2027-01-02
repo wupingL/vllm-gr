@@ -1,9 +1,9 @@
 diff --git a/tests/helpers/hstu.py b/tests/helpers/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c6531a855
+index 0000000000000000000000000000000000000000..3979366355e0e0b48fa137057c4f25e41a4f9d3a
 --- /dev/null
 +++ b/tests/helpers/hstu.py
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,98 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -25,6 +25,7 @@ index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c
 +    tables = {"item": 64, "user": 16, "category": 8}
 +    version = "synthetic-1"
 +    cfg = HSTUConfig(
++        mode_type="ranking",
 +        architectures=["HSTUForCausalLM"],
 +        hidden_size=128,
 +        num_hidden_layers=1,
@@ -103,7 +104,7 @@ index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c
 +    )
 diff --git a/tests/platforms/test_hstu_ascend.py b/tests/platforms/test_hstu_ascend.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..45b4d1d7a9391a060c135905248722e6c1bd9390
+index 0000000000000000000000000000000000000000..598f6bc16b10eea9ea1ec4d10f8518e0c41751dc
 --- /dev/null
 +++ b/tests/platforms/test_hstu_ascend.py
 @@ -0,0 +1,166 @@
@@ -179,7 +180,7 @@ index 0000000000000000000000000000000000000000..45b4d1d7a9391a060c135905248722e6
 +    }
 +    assert entry.single_step_pooling
 +    route = contracts.GRModelRegistry.resolve(
-+        {"model_type": "hstu", "architectures": ["HSTUForCausalLM"]}
++        {"model_type": "hstu", "mode_type": "ranking", "architectures": ["HSTUForCausalLM"]}
 +    )
 +    assert route.input_adapter is HSTUInputAdapter
 +
@@ -417,10 +418,10 @@ index 0000000000000000000000000000000000000000..74fa8070e6e0f136775f9851f42fdc0a
 +            )
 diff --git a/tests/v1/engine/test_hstu_ascend_pooling.py b/tests/v1/engine/test_hstu_ascend_pooling.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b42a7f6d9e62136866c046d2cd8dab004ff22e15
+index 0000000000000000000000000000000000000000..8a0037a251e4a1a0390f7df7d8df59bd7eff5177
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_ascend_pooling.py
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,454 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -464,7 +465,10 @@ index 0000000000000000000000000000000000000000..b42a7f6d9e62136866c046d2cd8dab00
 +    patch.setattr(providers, "metadata", NS(entry_points=lambda **kw: [entry]))
 +    patch.setattr(contracts, "_install_native_models", Mock())
 +    patch.setattr(arg_utils, "get_current_gr_platform", AscendGRPlatform)
-+    model = NS(hf_config=HSTUConfig(architectures=["HSTUForCausalLM"]), runner_type="pooling")
++    model = NS(
++        hf_config=HSTUConfig(mode_type="ranking", architectures=["HSTUForCausalLM"]),
++        runner_type="pooling",
++    )
 +
 +    def create(requested: str, resolved: str, asynchronous: bool = False) -> Any:
 +        config = NS(
@@ -555,7 +559,7 @@ index 0000000000000000000000000000000000000000..b42a7f6d9e62136866c046d2cd8dab00
 +    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: "ascend")
 +    register()
 +    model = NS(
-+        hf_config=HSTUConfig(max_seq_len=1024),
++        hf_config=HSTUConfig(mode_type="ranking", max_seq_len=1024),
 +        architecture="HSTUForCausalLM",
 +        runner_type="pooling",
 +        max_model_len=1024,
@@ -594,7 +598,11 @@ index 0000000000000000000000000000000000000000..b42a7f6d9e62136866c046d2cd8dab00
 +    from vllm_gr import ranking_providers as providers
 +    from vllm_gr.platforms.npu.gr.ranking import AscendRankingWorker, AscendWorker
 +
-+    cfg = NS(model_config=NS(hf_config=HSTUConfig(architectures=["HSTUForCausalLM"])))
++    cfg = NS(
++        model_config=NS(
++            hf_config=HSTUConfig(mode_type="ranking", architectures=["HSTUForCausalLM"])
++        )
++    )
 +    group = "vllm_gr.ranking_providers"
 +    entries = [EntryPoint("hstu", "vllm_gr.models.providers.hstu:register", group)]
 +    monkeypatch.setattr(providers, "metadata", NS(entry_points=lambda **kw: entries))
@@ -643,7 +651,11 @@ index 0000000000000000000000000000000000000000..b42a7f6d9e62136866c046d2cd8dab00
 +            return scores
 +
 +    cfg = NS(
-+        model_config=NS(hf_config=HSTUConfig(input_item_vocab_size=64, num_attention_heads=2)),
++        model_config=NS(
++            hf_config=HSTUConfig(
++                mode_type="ranking", input_item_vocab_size=64, num_attention_heads=2
++            )
++        ),
 +        compilation_config=NS(static_forward_context={}, fast_moe_cold_start=False),
 +    )
 +    engine = AscendRankingRunner(cfg, torch.device("cpu"))

@@ -1,8 +1,8 @@
 diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
-index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..b95c5b98bff5195e58efd11ed3f009a063227c4e 100644
+index a4c88cc0aa585b1206228d653931c607ef26f242..c886c0ca665c38a17b15b04709153dc60c207844 100644
 --- a/docs/design/feature/hstu_pooling.md
 +++ b/docs/design/feature/hstu_pooling.md
-@@ -31,6 +31,29 @@ A service can pass decoded requests to the same router. The optional
+@@ -36,6 +36,30 @@ A service can pass decoded requests to the same router. The optional
  The router does not add an HTTP endpoint.
  Applications that only serve HSTU can call `Ranker.rank` directly.
 
@@ -10,6 +10,7 @@ index dc6fb0a825622bcf5ada6ea6cef85d1ff7eef4e3..b95c5b98bff5195e58efd11ed3f009a0
 +
 +Run the [converter](../../../tools/model_converters/convert_hstu.py) from the
 +repository root with the training checkpoint and its embedding tables.
++The converter writes `"mode_type": "ranking"` to `config.json`.
 +Adjust the vocabulary sizes to match the training data. Then run the
 +[offline example](../../../examples/offline_inference/ranking/offline_ranking.py)
 +on CUDA with the same installed provider as the workers.
@@ -705,10 +706,10 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    main()
 diff --git a/tools/model_converters/convert_hstu.py b/tools/model_converters/convert_hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a1b9e9bf086a5decb558309a3e3d871a7bc0158
+index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec86b97061e
 --- /dev/null
 +++ b/tools/model_converters/convert_hstu.py
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,609 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
@@ -1275,6 +1276,7 @@ index 0000000000000000000000000000000000000000..3a1b9e9bf086a5decb558309a3e3d871
 +    config = {
 +        "architectures": ["HSTUForCausalLM"],
 +        "model_type": "hstu",
++        "mode_type": "ranking",
 +        "use_random_model": False,
 +        "embedding_version": version,
 +        "synthetic_tables": synthetic_tables,

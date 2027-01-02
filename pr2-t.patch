@@ -182,10 +182,10 @@ index d31abf1fbc27984302f3c74e416cab07e1f52cff..cd2da26225e520bce94357cb2d495605
      original = (docker / "Dockerfile.ci").read_text()
 diff --git a/tests/config/test_hstu.py b/tests/config/test_hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478aee5e6cd
+index 0000000000000000000000000000000000000000..2f53616a5a1709de62d42f037f54eeba4e8f7697
 --- /dev/null
 +++ b/tests/config/test_hstu.py
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,305 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -208,7 +208,7 @@ index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478
 +
 +
 +def test_config_round_trip() -> None:
-+    cfg = HSTUConfig(max_seq_len=120, input_item_vocab_size=100)
++    cfg = HSTUConfig(mode_type="ranking", max_seq_len=120, input_item_vocab_size=100)
 +    assert cfg.max_position_embeddings == 120
 +    assert cfg.action_weights == [1, 2, 4, 8, 16]
 +    data = cfg.to_dict()
@@ -220,6 +220,7 @@ index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478
 +        ("category", 128, 512),
 +    ]
 +    restored = HSTUConfig.from_dict(data)
++    assert data["mode_type"] == restored.mode_type == "ranking"
 +    assert restored.task_config == cfg.task_config
 +    assert restored.input_item_vocab_size == 100
 +    assert HSTUConfig(max_seq_len=1, max_position_embeddings=32).max_position_embeddings == 32
@@ -424,7 +425,7 @@ index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478
 +
 +
 +def test_registry_scope(hstu_provider) -> None:
-+    hf_config = HSTUConfig(architectures=["HSTUForCausalLM"])
++    hf_config = HSTUConfig(mode_type="ranking", architectures=["HSTUForCausalLM"])
 +    cfg = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
 +    entry = model_registration(cfg)
 +    assert entry is hstu_provider
@@ -440,14 +441,14 @@ index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478
 +    direct_architecture = SimpleNamespace(
 +        model_config=SimpleNamespace(
 +            architecture="HSTUForCausalLM",
-+            hf_config=HSTUConfig(),
++            hf_config=HSTUConfig(mode_type="ranking"),
 +        )
 +    )
 +    assert ranking_model_registration(direct_architecture) is entry
 +
 +    other_architecture = SimpleNamespace(
 +        model_config=SimpleNamespace(
-+            hf_config=HSTUConfig(architectures=["OtherForCausalLM"]),
++            hf_config=HSTUConfig(mode_type="ranking", architectures=["OtherForCausalLM"]),
 +        )
 +    )
 +    assert model_registration(other_architecture) is entry
@@ -464,9 +465,10 @@ index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478
 +
 +@pytest.mark.usefixtures("hstu_provider")
 +def test_raw_ranking_config_classification() -> None:
-+    assert ranking_model_requested_from_config(
-+        {"model_type": "hstu", "architectures": ["HSTUForCausalLM"]}
-+    )
++    config = {"model_type": "hstu", "architectures": ["HSTUForCausalLM"]}
++    assert ranking_model_requested_from_config({**config, "mode_type": "ranking"})
++    assert not ranking_model_requested_from_config(config)
++    assert not ranking_model_requested_from_config({**config, "mode_type": "generation"})
 +    assert not ranking_model_requested_from_config(
 +        {"model_type": "other", "architectures": ["OtherForCausalLM"]}
 +    )
@@ -488,12 +490,12 @@ index 0000000000000000000000000000000000000000..ae50afe29f50d30bd87db74ed33b5478
 +@pytest.mark.usefixtures("hstu_provider")
 +def test_raw_ranking_config_rejects_ambiguous_model_identity(config) -> None:
 +    with pytest.raises(ValueError):
-+        ranking_model_requested_from_config(config)
++        ranking_model_requested_from_config({**config, "mode_type": "ranking"})
 diff --git a/tests/conftest.py b/tests/conftest.py
-index 05cfa1475012b203ff713ce9724328d791034f51..f69d0c8a28480a7944320bb0af5d859af8c20c7c 100644
+index 05cfa1475012b203ff713ce9724328d791034f51..86183c20f60b4086d1ef71651c479c6ea0ab234f 100644
 --- a/tests/conftest.py
 +++ b/tests/conftest.py
-@@ -54,3 +54,31 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
+@@ -54,3 +54,33 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
  @pytest.fixture  # type: ignore
  def loops(request: pytest.FixtureRequest) -> int:
      return int(request.config.getoption("--loops"))
@@ -523,14 +525,16 @@ index 05cfa1475012b203ff713ce9724328d791034f51..f69d0c8a28480a7944320bb0af5d859a
 +    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
 +    # Native registry writes have separate conflict and idempotence coverage.
 +    monkeypatch.setattr(contracts, "_install_native_models", Mock())
-+    providers.ensure_ranking_provider({"model_type": "hstu", "architectures": ["HSTUForCausalLM"]})
++    providers.ensure_ranking_provider(
++        {"model_type": "hstu", "mode_type": "ranking", "architectures": ["HSTUForCausalLM"]}
++    )
 +    return contracts.MODEL_REGISTRY["hstu"]
 diff --git a/tests/engine/test_hstu_config.py b/tests/engine/test_hstu_config.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..eb6631791b69cca7cfbf3785bfb7c6101385e4d8
+index 0000000000000000000000000000000000000000..4b0ea898af438965012566f2559fbd1388ecd928
 --- /dev/null
 +++ b/tests/engine/test_hstu_config.py
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,273 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -575,6 +579,7 @@ index 0000000000000000000000000000000000000000..eb6631791b69cca7cfbf3785bfb7c610
 +        max_seq_len=64,
 +        num_attention_heads=4,
 +        head_dim=128,
++        mode_type="ranking",
 +        architectures=["HSTUForCausalLM"],
 +        embedding_version=version,
 +        synthetic_tables=list(synthetic),
@@ -706,6 +711,7 @@ index 0000000000000000000000000000000000000000..eb6631791b69cca7cfbf3785bfb7c610
 +@pytest.mark.parametrize(
 +    "overrides",
 +    [
++        {"mode_type": "generation"},
 +        {"action_weights": [1, 2]},
 +        {"action_weights": [1.0, 2.0, 4.0, 8.0, 16.0]},
 +        {"input_item_vocab_size": 4096.0},
@@ -719,6 +725,7 @@ index 0000000000000000000000000000000000000000..eb6631791b69cca7cfbf3785bfb7c610
 +        {"contextual_seq_len": 1.0},
 +    ],
 +    ids=[
++        "mode",
 +        "actions",
 +        "float-actions",
 +        "float-item-vocab",
@@ -803,10 +810,10 @@ index 0000000000000000000000000000000000000000..eb6631791b69cca7cfbf3785bfb7c610
 +        validate_pooling_config(config)
 diff --git a/tests/entrypoints/test_hstu_ranking_api.py b/tests/entrypoints/test_hstu_ranking_api.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9da068107fae22084d8ba71cfaf0659bc6a0141
+index 0000000000000000000000000000000000000000..85c4922ebcaf3197f39361a7c935645b665c61c0
 --- /dev/null
 +++ b/tests/entrypoints/test_hstu_ranking_api.py
-@@ -0,0 +1,805 @@
+@@ -0,0 +1,835 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -873,6 +880,7 @@ index 0000000000000000000000000000000000000000..b9da068107fae22084d8ba71cfaf0659
 +) -> HSTUConfig:
 +    tables = {"item": 4096, "user": 1024, "category": 128}
 +    cfg = HSTUConfig(
++        mode_type="ranking",
 +        architectures=["HSTUForCausalLM"],
 +        input_item_vocab_size=5000,
 +        max_seq_len=8,
@@ -1203,7 +1211,9 @@ index 0000000000000000000000000000000000000000..b9da068107fae22084d8ba71cfaf0659
 +        GRModelRouter(tmp_path, mode_type="generation")
 +    for family, architecture in (("hstu", "Other"), ("other", "HSTUForCausalLM")):
 +        (tmp_path / "config.json").write_text(
-+            json.dumps({"model_type": family, "architectures": [architecture]}),
++            json.dumps(
++                {"mode_type": "ranking", "model_type": family, "architectures": [architecture]}
++            ),
 +            encoding="utf-8",
 +        )
 +        with pytest.raises(ValueError):
@@ -1600,7 +1610,34 @@ index 0000000000000000000000000000000000000000..b9da068107fae22084d8ba71cfaf0659
 +    assert native.llm.call_count == 1
 +
 +
-+@pytest.mark.parametrize("mode", ["generation", "unknown", None])
++@pytest.mark.parametrize("mode", [None, "generation"])
++def test_registered_hstu_requires_explicit_ranking(
++    native: Mock, tmp_path: Path, mode: str | None, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from vllm_gr.entrypoints.router import resolve_model_route
++    from vllm_gr.ranking_contracts import ranking_gr_model
++
++    path = tmp_path / "config.json"
++    config = json.loads(path.read_text(encoding="utf-8"))
++    if mode is None:
++        del config["mode_type"]
++    else:
++        config["mode_type"] = mode
++    path.write_text(json.dumps(config), encoding="utf-8")
++    ensure = Mock(side_effect=AssertionError("unexpected ranking bootstrap"))
++    monkeypatch.setattr("vllm_gr.entrypoints.router.ensure_ranking_provider", ensure)
++    assert resolve_model_route(tmp_path)[1].mode_type == "generation"
++    hf = HSTUConfig.from_pretrained(tmp_path, local_files_only=True)
++    assert not ranking_gr_model(SimpleNamespace(model_config=SimpleNamespace(hf_config=hf)))
++    with pytest.raises(ValueError, match="mode_type"):
++        GRModelRouter(tmp_path, mode_type="ranking")
++    with pytest.raises(ValueError, match="ranking checkpoint"):
++        Ranker(tmp_path)
++    native.initialize.assert_not_called()
++    native.llm.assert_not_called()
++
++
++@pytest.mark.parametrize("mode", ["unknown", None])
 +def test_checkpoint_mode_cannot_override_registration(
 +    native: Mock, tmp_path: Path, mode: str | None
 +) -> None:
@@ -1614,10 +1651,10 @@ index 0000000000000000000000000000000000000000..b9da068107fae22084d8ba71cfaf0659
 +    native.llm.assert_not_called()
 diff --git a/tests/helpers/hstu.py b/tests/helpers/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c6531a855
+index 0000000000000000000000000000000000000000..3979366355e0e0b48fa137057c4f25e41a4f9d3a
 --- /dev/null
 +++ b/tests/helpers/hstu.py
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,98 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1639,6 +1676,7 @@ index 0000000000000000000000000000000000000000..fb59e844f9a8844c13317256a05fe84c
 +    tables = {"item": 64, "user": 16, "category": 8}
 +    version = "synthetic-1"
 +    cfg = HSTUConfig(
++        mode_type="ranking",
 +        architectures=["HSTUForCausalLM"],
 +        hidden_size=128,
 +        num_hidden_layers=1,
@@ -2956,10 +2994,10 @@ index 0000000000000000000000000000000000000000..e930405397b76f869922abd17bb02841
 +        ranker.shutdown()
 diff --git a/tests/v1/engine/test_hstu_pooling_scheduler.py b/tests/v1/engine/test_hstu_pooling_scheduler.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..705e45f13ff58c321a7c6c71c0bf4f5461c7de63
+index 0000000000000000000000000000000000000000..a18aed8397577079624c906fad06ba9d77bea25d
 --- /dev/null
 +++ b/tests/v1/engine/test_hstu_pooling_scheduler.py
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,661 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -3236,7 +3274,7 @@ index 0000000000000000000000000000000000000000..705e45f13ff58c321a7c6c71c0bf4f54
 +        model_config=SimpleNamespace(
 +            runner_type="pooling",
 +            architecture="HSTUForCausalLM",
-+            hf_config=HSTUConfig(),
++            hf_config=HSTUConfig(mode_type="ranking"),
 +            max_model_len=8,
 +        ),
 +        parallel_config=SimpleNamespace(
@@ -3606,7 +3644,9 @@ index 0000000000000000000000000000000000000000..705e45f13ff58c321a7c6c71c0bf4f54
 +    )
 +
 +    model = SimpleNamespace(
-+        runner_type="pooling", architecture="HSTUForCausalLM", hf_config=HSTUConfig()
++        runner_type="pooling",
++        architecture="HSTUForCausalLM",
++        hf_config=HSTUConfig(mode_type="ranking"),
 +    )
 +    # No output processor or core is installed. A handoff would fail this test.
 +    engine = SimpleNamespace(vllm_config=SimpleNamespace(model_config=model))

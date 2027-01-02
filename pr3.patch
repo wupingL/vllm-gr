@@ -1,24 +1,27 @@
 diff --git a/docs/design/feature/ranking.md b/docs/design/feature/ranking.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0ec57fcb4279b25b74891c362da4c5c253954d2
+index 0000000000000000000000000000000000000000..10e754441632df344715dad0859a456a71111854
 --- /dev/null
 +++ b/docs/design/feature/ranking.md
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,153 @@
 +# Routing GR requests to native pooling
 +
 +Use `GRModelRouter` as the common Python entrypoint for local checkpoints
-+and application requests. At startup it reads `config.json`, loads the
-+matching provider and resolves the pair of `model_type` and architecture
-+in `GRModelRegistry`. Direct `Ranker` construction uses the same lookup.
++and application requests. Ranking requires an explicit `"mode_type": "ranking"`
++in `config.json`. Only then does the router load the matching provider and
++resolve the ranking route by `model_type` and architecture in `GRModelRegistry`.
++Direct `Ranker` construction uses the same lookup and rejects native routes.
 +
 +| Resolved mode | Engine | Request handling |
 +| --- | --- | --- |
 +| `ranking` | `Ranker` | Score a sequence of `RankingRequest` objects with native pooling |
 +| `generation` | `GRLLM` | Default to `generate` or pass `beam_search`, `embed`, `encode` or `score` as the task |
 +
-+The optional `mode_type` in the checkpoint and the optional `model_type`
-+and `mode_type` arguments at startup or dispatch must match the resolved
-+route. A request cannot switch engines. A known GR family with an unknown
++An omitted `mode_type` or `"mode_type": "generation"` keeps the native path,
++even if a previous checkpoint registered a ranking route for the same pair.
++Native checkpoints can omit `architectures` or set it to `null`. Optional
++`model_type` and `mode_type` arguments at startup or dispatch must match the
++resolved route. A request cannot switch engines. A known GR family with an unknown
 +architecture or a registered architecture under a different family is rejected.
 +Unregistered native architectures retain their normal GRLLM behavior.
 +The service supplies decoded inputs to this Python API.
@@ -63,7 +66,8 @@ index 0000000000000000000000000000000000000000..f0ec57fcb4279b25b74891c362da4c5c
 +In the model package, name the entry point after the exact checkpoint
 +`model_type`. The engine loads only that entry point. Duplicate names,
 +provider errors and mismatched architectures stop startup. A checkpoint
-+without a matching provider keeps its existing route.
++declaring ranking needs a matching route, either from a provider or from
++direct registration.
 +
 +```toml
 +[project.entry-points."vllm_gr.ranking_providers"]
@@ -91,15 +95,16 @@ index 0000000000000000000000000000000000000000..f0ec57fcb4279b25b74891c362da4c5c
 +    )
 +```
 +
-+The config class must declare the same `model_type`. The checkpoint
-+must name one registered architecture. Repeating an identical registration
++The config class must preserve `mode_type` and declare the same `model_type`.
++The ranking checkpoint must name one registered architecture. Repeating an identical registration
 +is safe. The engine checks for conflicts and installs the native targets
 +before publishing the GR registration and routes.
 +
 +Native EngineArgs startup checks the local HF configuration before vLLM
 +parses it, including a local `hf_config_path` and dictionary overrides.
-+Remote configuration discovery stays with vLLM. EngineCore restores the
-+provider from the resolved model type and architecture before delegation.
++The effective configuration must explicitly select ranking. Remote
++configuration discovery stays with vLLM. EngineCore and workers restore
++the provider only when the resolved HF config retains `mode_type="ranking"`.
 +For pooling with `worker_cls="auto"`, the GR platform receives the registered
 +model type and the worker resolved by vLLM. Its `get_ranking_worker_cls` hook
 +can replace the native default or return `None` to keep the resolved worker.
@@ -113,7 +118,8 @@ index 0000000000000000000000000000000000000000..f0ec57fcb4279b25b74891c362da4c5c
 +The factory receives a checkpoint path and a private, mutable dictionary of
 +engine options. Consume model-only options before returning the adapter.
 +For a native model that needs only a frontend adapter, register the exact
-+architecture directly before creating the router.
++architecture directly before creating the router. The BERT checkpoint must
++also declare `"mode_type": "ranking"`.
 +
 +```python
 +from vllm_gr.ranking_contracts import GRModelRegistry, ModelRoute
@@ -164,15 +170,15 @@ index 16472d6171f2695ed51ea93df0ec00e12e42bcf9..2d659a20f9739cbea34448da486121b1
  - [Asynchronous scheduling](feature/async_scheduling.md) explains batch ownership, native request reservation and the CUDA and Ascend stage handoff.
 
 diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
-index 8010524178b8449e44d1a45976fa31dc72eb82a0..f45b0d05e36dce88f2a57a010eaaeca24ccb4adc 100644
+index 8010524178b8449e44d1a45976fa31dc72eb82a0..aee5483f54bb1e09ec67e923449fd435fac98d08 100644
 --- a/docs/design/patch_inventory.yaml
 +++ b/docs/design/patch_inventory.yaml
 @@ -80,11 +80,20 @@ patches:
    owner: vllm_gr/engine/arg_utils.py
    installer: vllm_gr.engine.arg_utils.patch_create_engine_config
    activation: the frontend installs the creation hook; only engines carrying GR settings run GR finalization.
-+    Both native and GR startup load matching local ranking providers before HF resolution and verify
-+    the resolved identity. For automatic pooling, the engine passes the model type and resolved worker
++    Native and GR startup load a matching local provider before HF resolution only for explicit
++    mode_type=ranking and verify the resolved mode and identity. For automatic pooling, the engine passes the model type and resolved worker
 +    to the platform's get_ranking_worker_cls hook. CUDA replaces auto or its native default with
 +    RankingWorker. Ascend replaces auto or its native default with AscendRankingWorker only for HSTU
 +    checkpoints. Explicit worker choices and nondefault workers selected by the platform are preserved.
@@ -212,7 +218,7 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..f45b0d05e36dce88f2a57a010eaaeca2
      non-Beam CUSTOM attention rank on dense models. Beam and User KV require
      DP size 1 and rank 0. Coordinated CUSTOM MoE DP is unsupported.
      Ordinary configurations call the prepared native or vendor delegate once.
-+    Restore the selected ranking provider from the resolved model identity before deciding to delegate.
++    Restore the provider only for explicit mode_type=ranking and the resolved identity before delegation.
      Data-parallel engines without Beam, CUSTOM attention or User KV retain that
      delegate and both rank arguments even when they carry a GR snapshot.
      A cleanup failure takes precedence over a successful process exit.
@@ -240,15 +246,16 @@ index 8010524178b8449e44d1a45976fa31dc72eb82a0..f45b0d05e36dce88f2a57a010eaaeca2
    historical_target: vllm.logprobs.FlatLogprobs.append_fast
    reason: vLLM 0.36 writes packed prompt and sample logprobs through append_rows.
 diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
-index 4684e6fd29f5f77e88b91e32fb9aec3347460089..4d50b18e186e49877fe80a9ad710a19aad324d04 100644
+index 4684e6fd29f5f77e88b91e32fb9aec3347460089..1a312c88a2c85887ef79fb6b4eb4abd259c7eb4e 100644
 --- a/docs/design/runtime_patch_inventory.md
 +++ b/docs/design/runtime_patch_inventory.md
-@@ -131,6 +131,22 @@ GR serve and `GRLLM` pass a validated snapshot through native
+@@ -131,6 +131,23 @@ GR serve and `GRLLM` pass a validated snapshot through native
  platform settings, selects the native `worker_cls` unless explicitly specified,
  and publishes compact Beam admission limits before Worker startup.
 
-+Both native and GR startup load a matching local ranking provider before
-+HF config resolution and verify the resolved identity. For pooling with
++Only a local config explicitly declaring `mode_type="ranking"` triggers
++provider loading before HF config resolution in native and GR startup.
++The engine verifies the resolved mode and identity. For pooling with
 +automatic worker selection, the engine passes the model type and resolved
 +worker to the platform's `get_ranking_worker_cls` hook. CUDA replaces `auto`
 +or its native default with `RankingWorker`. Ascend replaces `auto` or its
@@ -266,7 +273,7 @@ index 4684e6fd29f5f77e88b91e32fb9aec3347460089..4d50b18e186e49877fe80a9ad710a19a
  ### GR-PATCH-007 — EngineCore Client and AsyncLLM Extensions
 
  Scope: `core`; backend ID: `null`
-@@ -146,6 +162,17 @@ handling. The native `InprocClient` class remains unchanged. Ordinary
+@@ -146,6 +163,17 @@ handling. The native `InprocClient` class remains unchanged. Ordinary
  engines and multiprocess clients use the original factory. GR submission
  methods remain installed on `SyncMPClient` and `AsyncMPClient`.
 
@@ -284,16 +291,16 @@ index 4684e6fd29f5f77e88b91e32fb9aec3347460089..4d50b18e186e49877fe80a9ad710a19a
  When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
  members alongside native requests. The finish and abort hooks release their
  queue usage before native admission statistics are published.
-@@ -177,6 +204,8 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
+@@ -177,6 +205,8 @@ Installer: `vllm_gr.patch.install_engine_session_hooks` calls
  `vllm_gr.v1.engine.engine_core_patch.patch_engine_core_process_entrypoint`.
 
  Only `EngineCoreProc.run_engine_core` is replaced on the native Core classes.
-+It restores the selected ranking provider from the resolved model identity
++It restores the provider for an explicit ranking mode and resolved model identity
 +before deciding whether to use a GR Core or delegate.
  An ordinary configuration calls the prepared native or vendor delegate once.
  Data-parallel engines without Beam, CUSTOM attention or User KV keep that
  delegate and both rank arguments even when they carry a GR configuration.
-@@ -347,6 +376,8 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
+@@ -347,6 +377,8 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
 
  | ID | Historical target | Why it was removed |
  | --- | --- | --- |
@@ -304,10 +311,10 @@ index 4684e6fd29f5f77e88b91e32fb9aec3347460089..4d50b18e186e49877fe80a9ad710a19a
  | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d66c8f082b
+index 0000000000000000000000000000000000000000..19b1c9002c1ad180aba037b53b7723e42a3f48ba
 --- /dev/null
 +++ b/tests/engine/test_ranking_providers.py
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,274 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -330,6 +337,7 @@ index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d6
 +
 +class SampleConfig:
 +    model_type = "sample_rank"
++    mode_type = "ranking"
 +    architectures = ["SampleRanker"]
 +
 +
@@ -418,11 +426,12 @@ index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d6
 +    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: entries)
 +
 +    def resolve(family, names):
-+        config = dict(model_type=family, architectures=names)
++        config = dict(model_type=family, architectures=names, mode_type="ranking")
 +        (tmp_path / "config.json").write_text(json.dumps(config))
 +        return resolve_model_route(tmp_path)[1]
 +
-+    assert resolve("sample", ["Native"]).mode_type == "generation"
++    with pytest.raises(ValueError, match="mode_type"):
++        resolve("sample", ["Native"])
 +    for family, names in [(" sample_rank", ["X"]), ("sample_rank", [" X"]), ("sample_rank", "X")]:
 +        with pytest.raises(ValueError):
 +            resolve(family, names)
@@ -440,7 +449,9 @@ index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d6
 +    with pytest.raises(ValueError, match="architectures"):
 +        resolve("sample_rank", ["X"])
 +    model = SimpleNamespace(
-+        hf_config=SimpleNamespace(model_type="sample_rank", architectures=["SampleRanker", "X"])
++        hf_config=SimpleNamespace(
++            mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker", "X"]
++        )
 +    )
 +    with pytest.raises(ValueError, match="one architecture"):
 +        providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
@@ -567,7 +578,9 @@ index 0000000000000000000000000000000000000000..69e04556880ad4e4e0932c9894f9f0d6
 +        "from tests.engine.test_ranking_providers import register\n"
 +    )
 +    (tmp_path / "config.json").write_text(
-+        json.dumps(dict(model_type="sample_rank", architectures=["SampleRanker"]))
++        json.dumps(
++            dict(mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker"])
++        )
 +    )
 +    child = multiprocessing.get_context("spawn").Process(target=_cold_start, args=(tmp_path, stage))
 +    child.start()
@@ -1095,10 +1108,10 @@ index 0000000000000000000000000000000000000000..5d8f2e92cd36558b67351684cea7f2b9
 +        shutdown_sync_engine(self._llm.llm_engine)
 diff --git a/vllm_gr/entrypoints/router.py b/vllm_gr/entrypoints/router.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..188007cc8dbf437c9510dfa5f1396ecd5e5ef87e
+index 0000000000000000000000000000000000000000..b6119b0dac770e76cbd40ec8ebba2377a8a6610f
 --- /dev/null
 +++ b/vllm_gr/entrypoints/router.py
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,119 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1110,7 +1123,7 @@ index 0000000000000000000000000000000000000000..188007cc8dbf437c9510dfa5f1396ecd
 +from pathlib import Path
 +from typing import Any
 +
-+from vllm_gr.ranking_contracts import GRModelRegistry, ModelRoute
++from vllm_gr.ranking_contracts import GRModelRegistry, ModelRoute, validate_model_type
 +from vllm_gr.ranking_providers import ensure_ranking_provider
 +
 +_NATIVE_TASKS = ("generate", "beam_search", "embed", "encode", "score")
@@ -1122,11 +1135,16 @@ index 0000000000000000000000000000000000000000..188007cc8dbf437c9510dfa5f1396ecd
 +        config = json.load(handle)
 +    if not isinstance(config, dict):
 +        raise ValueError("model config.json must contain a JSON object")
-+    ensure_ranking_provider(config)
++    family = validate_model_type(config.get("model_type"))
++    if config.get("architectures") is None:
++        config.pop("architectures", None)
++    mode = config.get("mode_type", "generation")
++    if mode == "ranking":
++        ensure_ranking_provider(config)
 +    route = GRModelRegistry.resolve(config)
-+    if "mode_type" in config and config["mode_type"] != route.mode_type:
++    if mode != route.mode_type:
 +        raise ValueError("checkpoint mode_type does not match its registered route")
-+    return config["model_type"], route
++    return family, route
 +
 +
 +class GRModelRouter:
@@ -1273,10 +1291,10 @@ index afb4f7662c071f73cb8a661c42c75c758c08a2d7..ba15dca3cfccbc12a9ea12ee46448728
 
 diff --git a/vllm_gr/ranking_contracts.py b/vllm_gr/ranking_contracts.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc409477bb7
+index 0000000000000000000000000000000000000000..6ff83bdf17eae5c3774465533c9fd69899ebd314
 --- /dev/null
 +++ b/vllm_gr/ranking_contracts.py
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,355 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1425,7 +1443,15 @@ index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc4
 +_registration_lock = RLock()
 +
 +
++def validate_model_type(family: object) -> str:
++    if not isinstance(family, str) or not family or family.strip() != family:
++        raise ValueError("model config requires a non-empty model_type without padding")
++    return family
++
++
 +def validate_architectures(names: object) -> list[str]:
++    if names is None:  # Native HF configs can serialize the default null.
++        return []
 +    if not isinstance(names, list) or any(
 +        not isinstance(name, str) or not name or name.strip() != name for name in names
 +    ):
@@ -1461,6 +1487,9 @@ index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc4
 +        if isinstance(family, str) and len(names) == 1:
 +            route = cls._routes.get((family, names[0]))
 +            if route is not None:
++                # A process-local registration cannot opt another checkpoint into ranking.
++                if route.mode_type == "ranking" and config.get("mode_type") != "ranking":
++                    return _NATIVE_ROUTE
 +                return route
 +        # A GR-owned family or a registered architecture cannot silently fall
 +        # back. Other architectures of a native family retain vLLM routing.
@@ -1499,12 +1528,17 @@ index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc4
 +    vllm_config: object | None,
 +) -> ModelRegistration | None:
 +    """Return the model registration when the resolved architecture ranks."""
++    model = getattr(vllm_config, "model_config", None)
++    mode = getattr(getattr(model, "hf_config", None), "mode_type", None)
++    if mode != "ranking":
++        return None
 +    registration = model_registration(vllm_config)
 +    architecture = _resolved_architecture(vllm_config)
 +    if registration is None or architecture not in registration.architectures:
 +        return None
 +    route = GRModelRegistry.resolve(
 +        {
++            "mode_type": mode,
 +            "model_type": getattr(registration.config_cls, "model_type", None),
 +            "architectures": [architecture],
 +        }
@@ -1618,10 +1652,10 @@ index 0000000000000000000000000000000000000000..9353ca98599df1e723bfb768ff5c2bc4
 +        MODEL_REGISTRY.setdefault(model_type, registration)
 diff --git a/vllm_gr/ranking_providers.py b/vllm_gr/ranking_providers.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..81065c7f353d789678aae249a8ba645c9a0e5c1d
+index 0000000000000000000000000000000000000000..55b3af508fe52736f766a75ab3557ced2d8eb474
 --- /dev/null
 +++ b/vllm_gr/ranking_providers.py
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,104 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1643,9 +1677,9 @@ index 0000000000000000000000000000000000000000..81065c7f353d789678aae249a8ba645c
 +
 +def ensure_ranking_provider(config: Mapping[str, object]) -> tuple[str, str] | None:
 +    """Load only the matching entry point. A provider must register its own family."""
-+    family = config.get("model_type")
-+    if not isinstance(family, str) or not family or family.strip() != family:
-+        raise ValueError("model config requires a non-empty model_type without padding")
++    if config.get("mode_type") != "ranking":
++        return None
++    family = contracts.validate_model_type(config.get("model_type"))
 +    names = contracts.validate_architectures(config.get("architectures", []))
 +    matches = [
 +        ep for ep in metadata.entry_points(group="vllm_gr.ranking_providers") if ep.name == family
@@ -1694,16 +1728,17 @@ index 0000000000000000000000000000000000000000..81065c7f353d789678aae249a8ba645c
 +    overrides = getattr(args, "hf_overrides", None)
 +    if isinstance(overrides, Mapping):
 +        config.update(overrides)
-+    if not config.get("model_type"):
++    if config.get("mode_type") != "ranking" or not config.get("model_type"):
 +        return None  # Native config parsers may infer a family.
-+    if config.get("architectures") is None:
-+        config.pop("architectures", None)  # Native HF configs can serialize the default null.
 +    return ensure_ranking_provider(config)
 +
 +
 +def resolved_identity(vllm_config: Any) -> tuple[str, str | None] | None:
 +    model = getattr(vllm_config, "model_config", None)
-+    family = getattr(getattr(model, "hf_config", None), "model_type", None)
++    hf_config = getattr(model, "hf_config", None)
++    if getattr(hf_config, "mode_type", None) != "ranking":
++        return None
++    family = getattr(hf_config, "model_type", None)
 +    if not isinstance(family, str) or not family:
 +        return None
 +    return family, contracts._resolved_architecture(vllm_config)
@@ -1716,7 +1751,11 @@ index 0000000000000000000000000000000000000000..81065c7f353d789678aae249a8ba645c
 +    if identity is not None:
 +        family, architecture = identity
 +        selected = ensure_ranking_provider(
-+            {"model_type": family, "architectures": [architecture] if architecture else []}
++            {
++                "mode_type": vllm_config.model_config.hf_config.mode_type,
++                "model_type": family,
++                "architectures": [architecture] if architecture else [],
++            }
 +        )
 +    parallel = getattr(vllm_config, "parallel_config", None)
 +    if selected is None and getattr(parallel, "worker_cls", None) == RANKING_WORKER:
