@@ -1,196 +1,3 @@
-diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
-new file mode 100644
-index 0000000000000000000000000000000000000000..a4c88cc0aa585b1206228d653931c607ef26f242
---- /dev/null
-+++ b/docs/design/feature/hstu_pooling.md
-@@ -0,0 +1,187 @@
-+# HSTU ranking with native pooling
-+
-+The GR entrypoint scores ordered candidates in one forward per request on
-+CUDA with vLLM ModelRunner V2. A local checkpoint uses `model_type="hstu"`
-+and `architectures=["HSTUForCausalLM"]`. The registry binds that existing
-+checkpoint name to `HSTUForPooling`, which inherits the original scorer and
-+weight names.
-+
-+Set `"mode_type": "ranking"` in the checkpoint's `config.json`. When writing
-+a checkpoint with `HSTUConfig`, pass `mode_type="ranking"` explicitly.
-+Older checkpoints that omit the field or declare `"generation"` use the
-+native path. Passing a mode to the router cannot opt a checkpoint into ranking.
-+
-+Install this revision of vLLM-GR in the frontend and worker environments.
-+Refresh existing editable installs so the `hstu` entry point appears in
-+`vllm_gr.ranking_providers`. The engine selects the
-+[ranking provider](ranking.md#registering-a-ranking-provider) from the
-+checkpoint and calls `vllm_gr.models.providers.hstu:register`. Importing
-+`HSTUFeatures` alone leaves the registries unchanged.
-+
-+```python
-+from vllm_gr.entrypoints.ranking import GRModelRouter, RankingRequest
-+from vllm_gr.models.adapters.hstu import HSTUFeatures
-+
-+rows = [
-+    RankingRequest("a", HSTUFeatures(uid=7, history=[(10, 1)]), [42, 42, 15]),
-+    RankingRequest("b", HSTUFeatures(uid=3, history=[]), [12]),
-+]
-+with GRModelRouter(model="converted-hstu", model_type="hstu") as router:
-+    outputs = router.dispatch(rows, model_type="hstu", task="ranking")
-+    print(outputs[0].candidate_ids, outputs[0].scores)
-+```
-+
-+A service can pass decoded requests to the same router. The optional
-+`model_type` on a request must match the local checkpoint selected at startup.
-+The router does not add an HTTP endpoint.
-+Applications that only serve HSTU can call `Ranker.rank` directly.
-+
-+## Checkpoint requirements
-+
-+Use a local directory with `config.json` and one `model.safetensors` file.
-+Avoid glob metacharacters (`*`, `?`, `[`) in the directory path. The native
-+loader uses glob patterns, so HSTU rejects ambiguous paths.
-+Keep the directory unchanged until startup completes. The frontend rejects
-+model redirection to another directory and compares SHA-256 digests of both
-+files before validation and after native loading. This adds two sequential
-+reads of the checkpoint. Each worker also checks the directory and file
-+identities, sizes and modification times across loading. Publish updates in
-+a separate directory and start a new engine for the new revision.
-+
-+The converter accepts the training tables and writes their `embedding_version`
-+and `synthetic_tables` declarations to both artifacts. Each table in the
-+configuration carries its version. The frontend checks the metadata and table
-+shapes before engine startup. The worker requires `load_format="safetensors"`
-+and repeats the checks on the resolved checkpoint before loading. The model
-+validates the weights, action bits and required buffers during loading.
-+A version label does not prove the training provenance of the tensors.
-+
-+For development only, pass `--allow-synthetic-tables` to the converter and
-+offline example, or `allow_synthetic_tables=True` to the Python frontend.
-+The frontend passes this opt-in to the worker via native
-+`additional_config={"hstu_allow_synthetic_tables": True}`. Direct native
-+callers must set that flag explicitly for synthetic or unversioned tables.
-+The option cannot waive inconsistent metadata, supply a missing tensor at
-+runtime or enable `use_random_model`.
-+
-+For legacy checkpoints, a serialized `vocab_size` equal to the item table
-+size expands to cover the encoded action IDs. Other undersized vocabularies
-+are rejected. All token IDs must fit non-negative int32. Recheck length
-+limits when migrating from v3. A history event now occupies two prompt tokens.
-+The checkpoint and loaded model must both use `contextual_seq_len=1`.
-+The user feature threshold `task_config.user_embedding_min_length` applies to
-+`H + K` and must be an integer from 0 through 2,147,483,647 inclusive.
-+
-+## Data flow
-+
-+1. `Ranker` validates all requests before submission. A history of H events
-+   becomes H pairs of item ID and `input_item_vocab_size + action_mask`.
-+   Append the K candidate IDs in their original order. Budget `2 * H + K`
-+   prompt tokens, including duplicates. The user ID and K travel in
-+   `PoolingParams.extra_kwargs` as `uid` and `candidate_count`.
-+2. Each call to `LLM.encode` uses the native `pooling` runner and the
-+   `token_classify` task. The scheduler owns admission, batching and completion.
-+   The GR engine supplies the shared ModelRunner V2 state for models using
-+   `RankingModelMixin`. The model supplies `HSTUWorkerAdapter` to read UID and K,
-+   validate prompts and produce `ranking_batch` in execution order.
-+   Native end-to-end inference requires both the model and the engine.
-+3. The original decoder attention and ranking head produce a token-aligned
-+   score column. Scattering and `HSTUPooler` reuse the same immutable candidate
-+   slices prepared with the host offsets. The pooler checks the output view,
-+   row lengths, UIDs and candidate counts before consuming the layout once.
-+   The final linear projection uses vLLM's resolved `head_dtype` (FP32 by
-+   default for pooling) and sigmoid always runs in FP32. Native pooling handles device
-+   copies and returns one floating-point tensor of shape `[K, 1]` per request.
-+4. The frontend checks the numeric request order within each native call
-+   and validates each FP32 CPU score column before restoring caller order. Scores correspond to
-+   candidate positions, including repeated IDs. Ranking does not sort or
-+   deduplicate candidates. Check each row's `error` before reading scores.
-+   See [single-step completion](ranking.md#single-step-completion).
-+
-+## Call budgets
-+
-+Pass `budget=RankingBudget(...)` to `Ranker` or `GRModelRouter`. Import
-+`RankingBudget` and `RankingBudgetError` from `vllm_gr.entrypoints.ranking`.
-+An exceeded limit raises `RankingBudgetError` before submitting the batch.
-+Limits are optional, independent of native per-step scheduling and inclusive.
-+
-+| Field | Quantity across one rank call |
-+| --- | --- |
-+| `max_batch_size` | Number of requests |
-+| `max_total_candidates` | Total candidate positions, including duplicates |
-+| `max_request_tokens`, `max_total_tokens` | Maximum or sum of raw prompt lengths, `2 * H + K` |
-+| `max_padded_tokens` | `batch_size * (max(H + K) + contextual_seq_len)` |
-+| `max_feature_bytes`, `max_workspace_bytes` | Estimated embedding and temporary tensor bytes for the padded batch |
-+
-+The byte estimates assume FP16/BF16 features and FP32 scores. They exclude
-+model weights, KV storage, hardware-specific kernel workspaces and allocator
-+overhead. Use device measurements for actual peak memory.
-+
-+## Execution limits
-+
-+A rank call submits one `LLM.encode` batch. Each row can have a different H
-+and K. vLLM may schedule multiple steps according to its native limits.
-+The model packs rows with per-request offsets and selects the last K scores
-+independently for each row. The attention scale depends on
-+`max(H) + max(K) + contextual_seq_len` across the execution batch.
-+Mixing shapes can change a request's score. To keep the scale consistent
-+with singleton execution, submit each distinct pair `(H, K)` in a separate
-+rank call.
-+
-+The ranker serializes calls on one engine. If cancellation or a keyboard
-+interrupt escapes encoding, it closes the engine. Create a new ranker
-+before retrying. Both synchronous and asynchronous scheduling follow vLLM.
-+
-+Direct vLLM users must load the GR plugin. Supply token IDs with `uid` and
-+`candidate_count` in `PoolingParams.extra_kwargs`. Both frontend paths
-+validate individual requests before registration. An invalid row can abort
-+the full offline encode call. Direct EngineCore submissions bypass frontend
-+validation and are unsupported.
-+
-+Use eager execution, complete uncached prompts and a token budget at least
-+as large as the resolved model length. The entrypoint disables chunked
-+prefill, prefix caching and extensible KV cache. KV transfer, JIT warmup, speculative
-+decoding, context or pipeline parallelism, Beam and User KV are incompatible.
-+Only native profiling batches without registered requests may use synthetic
-+inputs. Profiling includes skewed candidate-only batches to cover peak padded
-+and packed sizes within the scheduler limits.
-+Missing metadata on a real request is an error.
-+
-+## CUDA validation
-+
-+After [CUDA setup](../../getting_started/installation/gpu.md), install the
-+separate FBGEMM HSTU extension in the worker environment. Use the standalone
-+`fbgemm_gpu_hstu` build from `fbgemm_gpu/experimental/hstu/` following the
-+[FBGEMM installation instructions](https://github.com/pytorch/FBGEMM/blob/d6249db5f885da62ef43d9d0b31e14e72972f264/fbgemm_gpu/experimental/hstu/README.md).
-+
-+Before building, switch all three host and CUDA compiler flags to C++20
-+for the pinned PyTorch toolchain. From `fbgemm_gpu/experimental/hstu/` at
-+the linked revision, run the same check and substitution as the CUDA images.
-+
-+```bash
-+test "$(grep -F -o -- '-std=c++17' setup.py | wc -l)" -eq 3 \
-+  && sed -i 's/-std=c++17/-std=c++20/g' setup.py
-+```
-+
-+If the check fails, stop and verify the checkout and flags before building.
-+The substitution leaves the architecture and feature flags unchanged.
-+
-+The backend imports the top-level `hstu` module. Match `HSTU_ARCH_LIST` to
-+the GPU and enable the checkpoint's head size and runtime dtype. For example,
-+FP16 with head size 64 requires `HSTU_DISABLE_FP16=FALSE` and
-+`HSTU_DISABLE_HDIM64=FALSE` when building. FP16 is disabled by default in
-+the linked standalone build.
-+
-+Verify the import in the worker environment before running the tests.
-+
-+```bash
-+python -c "from hstu import hstu_attn_varlen_func; assert callable(hstu_attn_varlen_func)"
-+```
-+
-+The first CUDA forward also runs a numerical probe for the actual device,
-+dtype and head size. An import alone cannot verify the compiled kernels.
-+
-+For accuracy checks, compare candidate scores and Top-K positions with
-+training outputs for the same checkpoint, inputs and execution batch shapes.
-+Use rows with equal H and K and different candidate IDs to verify that
-+reordering requests preserves the association between candidates and scores.
 diff --git a/pyproject.toml b/pyproject.toml
 index 34c4f52b256aaae14584c24082c7b842077d8cc9..60952cf3f9284186f41f189ecec830d7feaa79b7 100644
 --- a/pyproject.toml
@@ -207,42 +14,20 @@ index 34c4f52b256aaae14584c24082c7b842077d8cc9..60952cf3f9284186f41f189ecec830d7
 
 diff --git a/vllm_gr/models/adapters/__init__.py b/vllm_gr/models/adapters/__init__.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..eacb64ded1109eaea4729dae7abb1e00b1fe4237
+index 0000000000000000000000000000000000000000..f32c1e763cf8de7ce8a57ab03bb9a6d953af3b82
 --- /dev/null
 +++ b/vllm_gr/models/adapters/__init__.py
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,4 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
-+"""Compatibility exports for the shared ranking contracts."""
-+
-+from vllm_gr.ranking_contracts import (
-+    FeaturesT,
-+    RankingInputAdapter,
-+    RankingModelMixin,
-+    RankingPrompt,
-+    RankingRequest,
-+    RankingResources,
-+    RankingWorkerAdapter,
-+    RowT,
-+)
-+
-+__all__ = [
-+    "FeaturesT",
-+    "RankingInputAdapter",
-+    "RankingModelMixin",
-+    "RankingPrompt",
-+    "RankingRequest",
-+    "RankingResources",
-+    "RankingWorkerAdapter",
-+    "RowT",
-+]
++"""Model-specific ranking adapters."""
 diff --git a/vllm_gr/models/adapters/hstu.py b/vllm_gr/models/adapters/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71
+index 0000000000000000000000000000000000000000..d5199f5312584305691d744160b2eefd2adbba03
 --- /dev/null
 +++ b/vllm_gr/models/adapters/hstu.py
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,443 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -258,12 +43,9 @@ index 0000000000000000000000000000000000000000..5b6c12af6143bcb4b7f8c35f4cb13e9f
 +from pathlib import Path
 +from typing import TYPE_CHECKING, Any
 +
++from vllm_gr.engine.ranking import validate_single_step_pooling
 +from vllm_gr.models.config.hstu import HSTUConfig
-+from vllm_gr.ranking_contracts import (
-+    RankingPrompt,
-+    RankingRequest,
-+    RankingResources,
-+)
++from vllm_gr.ranking.contracts import RankingPrompt, RankingRequest, RankingResources
 +
 +if TYPE_CHECKING:
 +    import torch
@@ -385,8 +167,11 @@ index 0000000000000000000000000000000000000000..5b6c12af6143bcb4b7f8c35f4cb13e9f
 +def _validate_loaded_config(config: HSTUConfig, loaded: Any) -> None:
 +    if (
 +        not isinstance(loaded, HSTUConfig)
++        or getattr(config, "mode_type", None) != "ranking"
 +        or getattr(loaded, "mode_type", None) != "ranking"
 +        or loaded.use_random_model
++        or type(loaded.max_position_embeddings) is not int
++        or not 0 < loaded.max_position_embeddings <= config.max_position_embeddings
 +        or type(loaded.contextual_seq_len) is not int
 +        or loaded.contextual_seq_len != config.contextual_seq_len
 +        or type(loaded.num_attention_heads) is not int
@@ -536,15 +321,9 @@ index 0000000000000000000000000000000000000000..5b6c12af6143bcb4b7f8c35f4cb13e9f
 +        raise ValueError("HSTU pooling requires eager execution without JIT warmup")
 +    if cache.enable_extensible_kv_cache:
 +        raise ValueError("HSTU pooling requires enable_extensible_kv_cache=False")
-+    if cache.enable_prefix_caching or scheduler.enable_chunked_prefill:
-+        raise ValueError("HSTU pooling requires prefix caching and chunked prefill off")
++    validate_single_step_pooling(vllm_config)
 +    if scheduler.long_prefill_token_threshold > 0:
 +        raise ValueError("HSTU does not support partial long prefills")
-+    if scheduler.max_num_batched_tokens < model.max_model_len:
-+        raise ValueError("HSTU requires max_num_batched_tokens >= max_model_len")
-+    scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
-+    if scheduled is not None and scheduled < model.max_model_len:
-+        raise ValueError("HSTU requires max_num_scheduled_tokens >= max_model_len")
 +    if model.max_model_len > model.hf_config.max_position_embeddings:
 +        raise ValueError("HSTU max_model_len exceeds max_position_embeddings")
 +    if vllm_config.parallel_config.pipeline_parallel_size != 1:
@@ -651,35 +430,17 @@ index 0000000000000000000000000000000000000000..5b6c12af6143bcb4b7f8c35f4cb13e9f
 +
 +
 +def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None) -> None:
-+    """Validate one rendered prompt or native request independently of its neighbors."""
-+    # Native Request replaces masked token IDs with zeros after admission.
-+    mask = (
-+        prompt.get("prompt_is_token_ids")
-+        if isinstance(prompt, dict)
-+        else getattr(prompt, "prompt_is_token_ids", None)
-+    )
-+    if mask is not None:
-+        raise ValueError("HSTU token prompts do not support prompt_is_token_ids")
++    """Check HSTU layout and table bounds. The frontend checks the pooling envelope."""
 +    if isinstance(prompt, dict):
-+        if prompt.get("type", "token") != "token" or "prompt_embeds" in prompt:
++        # The HSTU input contract excludes even an explicit null embeds field.
++        if "prompt_embeds" in prompt:
 +            raise ValueError("HSTU requires prompt token IDs")
 +        tokens = prompt.get("prompt_token_ids")
 +    else:
-+        if getattr(prompt, "mm_features", None):
-+            raise ValueError("HSTU token prompts do not support mm_features")
-+        if getattr(prompt, "prompt_embeds", None) is not None or getattr(
-+            prompt, "resumable", False
-+        ):
-+            raise ValueError("HSTU requires a complete token prompt")
 +        tokens = getattr(prompt, "prompt_token_ids", None)
 +        params = getattr(prompt, "pooling_params", None)
-+    # Only dictionary prompts go through native pooling task inference.
-+    task = getattr(params, "task", None)
-+    infer_task = isinstance(prompt, dict) and task is None
-+    if not tokens or (not infer_task and task != "token_classify"):
-+        raise ValueError("HSTU requires token_classify pooling with prompt token IDs")
-+    if getattr(params, "late_interaction_params", None) is not None:
-+        raise ValueError("HSTU candidate scores do not support late_interaction_params")
++    if not tokens:
++        raise ValueError("HSTU requires prompt token IDs")
 +    validate_request(config, tokens, getattr(params, "extra_kwargs", None))
 +
 +
@@ -710,26 +471,6 @@ index 0000000000000000000000000000000000000000..5b6c12af6143bcb4b7f8c35f4cb13e9f
 +
 +    def dummy_inputs(self) -> dict[str, Any]:
 +        return {"hstu_synthetic": True}
-+
-+
-+def select_candidate_scores(
-+    scores: torch.Tensor,
-+    lengths: Sequence[int],
-+    parameters: Sequence[object],
-+) -> list[torch.Tensor]:
-+    """Return views into this forward's fresh score tensor in execution order."""
-+    if scores.shape != (sum(lengths), 1) or not scores.is_floating_point():
-+        raise ValueError("expected a floating-point score column aligned to prompt tokens")
-+    offsets = [0]
-+    counts = []
-+    uids = []
-+    for length, extra in zip(lengths, parameters, strict=True):
-+        uid, count = _parameters(extra, length)
-+        uids.append(uid)
-+        counts.append(count)
-+        offsets.append(offsets[-1] + length)
-+    batch = RankingBatch(tuple(counts), tuple(uids), tuple(offsets))
-+    return [scores[span] for span in batch.candidate_slices]
 diff --git a/vllm_gr/models/config/__init__.py b/vllm_gr/models/config/__init__.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..1b7828b2783ee17e64adf691b4348d58f31f461d
@@ -974,7 +715,7 @@ index 0000000000000000000000000000000000000000..3e0b3c6c23425a530cbb341538a211ac
 +"""Model implementations registered by vLLM-GR."""
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5d8f7e11670be3098a31f24b1d5a4b15f34d8ed8
+index 0000000000000000000000000000000000000000..fa4a3823b66841283a05bedaaef7b6fd29a66ce2
 --- /dev/null
 +++ b/vllm_gr/models/model/hstu.py
 @@ -0,0 +1,1010 @@
@@ -1029,7 +770,7 @@ index 0000000000000000000000000000000000000000..5d8f7e11670be3098a31f24b1d5a4b15
 +    validate_pooling_config,
 +)
 +from vllm_gr.models.config.hstu import HSTUConfig
-+from vllm_gr.ranking_contracts import RankingModelMixin, get_model_attention_backend
++from vllm_gr.ranking.contracts import RankingModelMixin, get_model_attention_backend
 +from vllm_gr.v1.attention.backends.hstu_attn import (
 +    attach_hstu_attention_metadata,
 +    build_hstu_attention_metadata,
@@ -1990,16 +1731,20 @@ index 0000000000000000000000000000000000000000..5d8f7e11670be3098a31f24b1d5a4b15
 +        return scores
 diff --git a/vllm_gr/models/providers/hstu.py b/vllm_gr/models/providers/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e65484cc67f3615e2a782a94abde646f4ea547b3
+index 0000000000000000000000000000000000000000..77c9d389c0c5b9284b5185645e019dc636fabc51
 --- /dev/null
 +++ b/vllm_gr/models/providers/hstu.py
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,38 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
 +"""Ranking provider for HSTU checkpoints."""
 +
-+from vllm_gr.ranking_contracts import ModelRegistration, ModelRoute, register_ranking_model
++from vllm_gr.ranking.contracts import (
++    ModelRegistration,
++    ModelRoute,
++    register_ranking_model,
++)
 +
 +
 +def register() -> None:

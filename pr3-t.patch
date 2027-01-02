@@ -21,10 +21,10 @@ index 77c1aa728bf3188d2fb66c7fb9fcfffed76ee4b3..b7531983cf350d5245fe0a8741a1312b
      key: l3-gpu-kernels
      depends_on: upload-merge-pipeline
 diff --git a/.buildkite/test-cuda-ready.yml b/.buildkite/test-cuda-ready.yml
-index 79456a4809a21285abe826a9dddced341d16bb41..2178368d43be880d21bbfbd536ef66c002a90687 100644
+index 79456a4809a21285abe826a9dddced341d16bb41..062a056cdd0a7a9e8dea16c6edad04975d3e840b 100644
 --- a/.buildkite/test-cuda-ready.yml
 +++ b/.buildkite/test-cuda-ready.yml
-@@ -48,6 +48,16 @@ steps:
+@@ -48,6 +48,17 @@ steps:
        -n 4 --durations=10 -sv
        -m '(l1) and (cpu_test and not gpu_test and not npu_test and not mlu_test)' tests
 
@@ -37,87 +37,199 @@ index 79456a4809a21285abe826a9dddced341d16bb41..2178368d43be880d21bbfbd536ef66c0
 +      pytest --strict-test-levels -sv
 +      -m 'l2 and cpu_test and not gpu_test and not npu_test and not mlu_test'
 +      tests/v1/engine/test_ranking_pooling_scheduler.py
++      tests/entrypoints/test_ranking_pipeline.py
 +
    - label: "Kernels Test"
      key: l2-gpu-kernels
      depends_on: upload-ready-pipeline
+diff --git a/tests/contract/test_upstream_patch_contracts.py b/tests/contract/test_upstream_patch_contracts.py
+index ca969303b45eb83948b5b536514cd7451d73e480..55a004dc827ce0e6eb5f6c13f35824091562de0f 100644
+--- a/tests/contract/test_upstream_patch_contracts.py
++++ b/tests/contract/test_upstream_patch_contracts.py
+@@ -4,6 +4,7 @@
+
+ from __future__ import annotations
+
++import ast
+ import inspect
+ from pathlib import Path
+
+@@ -11,9 +12,6 @@ import pytest
+ import regex as re
+ import yaml
+
+-from tests.helpers.native_platform import native_platform
+-from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
+-
+
+ def _parameter_names(callable_obj: object) -> list[str]:
+     return list(inspect.signature(callable_obj).parameters)
+@@ -48,10 +46,23 @@ def test_patch_inventories_are_aligned_and_complete() -> None:
+         section = runtime_inventory.split(f"### {patch['id']}", 1)[1].split("\n### ", 1)[0]
+         backend_id = patch["backend_id"] or "null"
+         assert f"Scope: `{patch['scope']}`; backend ID: `{backend_id}`" in section
+-
+-
+-class _SyntheticAscendPlatform(AscendGRPlatform.native_platform_type):
+-    pass
++        if patch["id"] == "GR-PATCH-007":
++            assert "ranking_session_client.py" in patch["owner"]
++            assert f"Owner: `{patch['owner']}`" in section
++        # Check references without importing device-specific test modules.
++        for ref in patch["validator_or_test"]:
++            if not ref.startswith("tests/"):
++                continue
++            filename, _, node = ref.partition("::")
++            path = Path(filename)
++            assert path.is_file(), ref
++            if node:
++                tree = ast.parse(path.read_text(encoding="utf-8"), filename)
++                assert node.partition("[")[0] in {
++                    item.name
++                    for item in tree.body
++                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
++                }, ref
+
+
+ @pytest.mark.l1
+@@ -61,9 +72,14 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
+ ) -> None:
+     import vllm.platforms
+
++    from tests.helpers.native_platform import native_platform
+     from vllm_gr.patch import CORE_PATCH_IDS
+     from vllm_gr.platforms import get_current_gr_platform
+     from vllm_gr.platforms.compat import SUPPORTED_VLLM_VERSION
++    from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
++
++    class _SyntheticAscendPlatform(AscendGRPlatform.native_platform_type):
++        pass
+
+     inventory = yaml.safe_load(Path("docs/design/patch_inventory.yaml").read_text(encoding="utf-8"))
+     patches = inventory["patches"]
 diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
-index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..a1f2e2ede18685506fb22f61e4d2e00b198e3db7 100644
---- a/tests/engine/test_ranking_providers.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a8d3c1ed595aa833be1bd827c84b75e2ac035e2
+--- /dev/null
 +++ b/tests/engine/test_ranking_providers.py
-@@ -1,12 +1,15 @@
- # SPDX-License-Identifier: Apache-2.0
- # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+@@ -0,0 +1,531 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
-
- """Exercise provider discovery without an accelerator or a model package."""
-
- import json
- import multiprocessing
- import sys
++
++"""Exercise provider discovery without an accelerator or a model package."""
++
++import json
++import multiprocessing
++import sys
 +from pathlib import Path
- from types import SimpleNamespace
++from types import SimpleNamespace
 +from typing import Any
- from unittest.mock import Mock
-
- import pytest
-@@ -29,15 +32,18 @@ ROUTE = contracts.ModelRoute("ranking", ADAPTER, "token_classify")
- REGISTRATION = contracts.ModelRegistration(SampleConfig, {"SampleRanker": "sample:Model"})
-
-
--def register():
++from unittest.mock import Mock
++
++import pytest
++
++from vllm_gr.entrypoints.router import resolve_model_route
++from vllm_gr.ranking import contracts, providers
++
++pytestmark = pytest.mark.cpu_test
++
++
++class SampleConfig:
++    model_type = "sample_rank"
++    mode_type = "ranking"
++    architectures = ["SampleRanker"]
++
++
++ADAPTER = Mock()
++ROUTE = contracts.ModelRoute("ranking", ADAPTER, "token_classify")
++REGISTRATION = contracts.ModelRegistration(
++    SampleConfig, {"SampleRanker": "sample:Model"}, single_step_pooling=True
++)
++
++
 +def register() -> None:
-     contracts.register_ranking_model("sample_rank", registration=REGISTRATION, route=ROUTE)
-
-
--def _native_registries(monkeypatch):
++    contracts.register_ranking_model("sample_rank", registration=REGISTRATION, route=ROUTE)
++
++
 +NativeRegistries = tuple[dict[str, type], SimpleNamespace]
 +
 +
 +def _native_registries(monkeypatch: pytest.MonkeyPatch) -> NativeRegistries:
-     configs: dict[str, type] = {}
-     models = {}
-
--    def add_model(name, path):
++    configs: dict[str, type] = {}
++    models = {}
++
 +    def add_model(name: str, path: str) -> None:
-         module, cls = path.split(":")
-         models[name] = SimpleNamespace(module_name=module, class_name=cls)
-
-@@ -56,14 +62,16 @@ def _native_registries(monkeypatch):
-
-
- @pytest.fixture
--def native(monkeypatch):
++        module, cls = path.split(":")
++        models[name] = SimpleNamespace(module_name=module, class_name=cls)
++
++    registry = SimpleNamespace(models=models, register_model=Mock(side_effect=add_model))
++    auto = SimpleNamespace(register=configs.__setitem__)
++    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoConfig=auto))
++    monkeypatch.setitem(
++        sys.modules,
++        "transformers.models.auto.configuration_auto",
++        SimpleNamespace(CONFIG_MAPPING=configs),
++    )
++    monkeypatch.setitem(
++        sys.modules, "vllm.model_executor.models", SimpleNamespace(ModelRegistry=registry)
++    )
++    return configs, registry
++
++
++@pytest.fixture
 +def native(monkeypatch: pytest.MonkeyPatch) -> NativeRegistries:
-     monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
-     monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
-     return _native_registries(monkeypatch)
-
-
- @pytest.mark.l1
--def test_install_only_selected_registration_and_reject_replacement(native):
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    monkeypatch.setattr(providers, "_initialized", {})
++    return _native_registries(monkeypatch)
++
++
++@pytest.mark.l1
 +def test_install_only_selected_registration_and_reject_replacement(
 +    native: NativeRegistries,
 +) -> None:
-     configs, registry = native
-     contracts.MODEL_REGISTRY["unrelated"] = contracts.ModelRegistration(object, {})
-     register()
-@@ -79,7 +87,9 @@ def test_install_only_selected_registration_and_reject_replacement(native):
-
- @pytest.mark.l1
- @pytest.mark.parametrize("conflict", ["route", "config", "model", "install"])
--def test_registration_failure_publishes_no_partial_routes(native, conflict):
++    configs, registry = native
++    contracts.MODEL_REGISTRY["unrelated"] = contracts.ModelRegistration(object, {})
++    register()
++    register()
++    assert configs == {"sample_rank": SampleConfig}
++    registry.register_model.assert_called_once_with("SampleRanker", "sample:Model")
++    other = contracts.ModelRegistration(SampleConfig, {"SampleRanker": "other:Model"})
++    with pytest.raises(ValueError, match="conflicting model"):
++        contracts.register_ranking_model("sample_rank", registration=other, route=ROUTE)
++    assert contracts.MODEL_REGISTRY["sample_rank"] == REGISTRATION
++    assert contracts.GRModelRegistry._routes == {("sample_rank", "SampleRanker"): ROUTE}
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("conflict", ["route", "config", "model", "install"])
 +def test_registration_failure_publishes_no_partial_routes(
 +    native: NativeRegistries, conflict: str
 +) -> None:
-     configs, registry = native
-     if conflict == "route":
-         contracts.GRModelRegistry.register("sample_rank", "Last", contracts.ModelRoute())
-@@ -103,12 +113,86 @@ def test_registration_failure_publishes_no_partial_routes(native, conflict):
-
-
- @pytest.mark.l1
--def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, native):
++    configs, registry = native
++    if conflict == "route":
++        contracts.GRModelRegistry.register("sample_rank", "Last", contracts.ModelRoute())
++    elif conflict == "config":
++        configs["sample_rank"] = object
++    elif conflict == "model":
++        registry.models["Last"] = SimpleNamespace(module_name="other", class_name="Model")
++    else:
++        registry.register_model.side_effect = RuntimeError("native failure")
++    before = contracts.GRModelRegistry._routes.copy()
++    registration = contracts.ModelRegistration(
++        SampleConfig, {"First": "sample:Model", "Last": "sample:Model"}
++    )
++    with pytest.raises((ValueError, RuntimeError), match="conflict|Conflicting|native failure"):
++        contracts.register_ranking_model("sample_rank", registration=registration, route=ROUTE)
++    assert contracts.MODEL_REGISTRY == {}
++    assert contracts.GRModelRegistry._routes == before
++    if conflict != "install":
++        registry.register_model.assert_not_called()
++        assert SampleConfig not in configs.values()
++
++
++@pytest.mark.l1
 +@pytest.mark.parametrize("registered", [False, True], ids=["before", "after"])
 +@pytest.mark.parametrize("mode", [None, "generation"])
 +@pytest.mark.parametrize(
@@ -172,6 +284,20 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..a1f2e2ede18685506fb22f61e4d2e00b
 +
 +
 +@pytest.mark.l1
++@pytest.mark.parametrize("content", [b"model_type: native\n", b"\xff\xfe"], ids=["yaml", "binary"])
++def test_native_bootstrap_defers_custom_formats(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
++) -> None:
++    path = tmp_path / "model.config"
++    path.write_bytes(content)
++    discover = Mock()
++    monkeypatch.setattr(providers, "ensure_ranking_provider", discover)
++    args = SimpleNamespace(hf_config_path=path, config_format="custom")
++    assert providers.ensure_provider_before_native_config(args) is None
++    discover.assert_not_called()
++
++
++@pytest.mark.l1
 +def test_native_bootstrap_uses_effective_mode(
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
 +) -> None:
@@ -181,8 +307,14 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..a1f2e2ede18685506fb22f61e4d2e00b
 +    config = dict(model_type="sample_rank", architectures=["SampleRanker"])
 +    path.write_text(json.dumps(config))
 +    args = SimpleNamespace(hf_config_path=path, hf_overrides={"mode_type": "ranking"})
-+    assert providers.ensure_provider_before_native_config(args) == ("sample_rank", "SampleRanker")
++    with pytest.raises(ValueError, match="explicitly declare"):
++        providers.ensure_provider_before_native_config(args)
++    assert entry.load.call_count == 0
 +    path.write_text(json.dumps(dict(config, mode_type="ranking")))
++    assert providers.ensure_provider_before_native_config(SimpleNamespace(hf_config_path=path)) == (
++        "sample_rank",
++        "SampleRanker",
++    )
 +    args.hf_overrides = {"mode_type": "generation"}
 +    assert providers.ensure_provider_before_native_config(args) is None
 +    assert resolve_model_route(tmp_path) == ("sample_rank", ROUTE)
@@ -193,29 +325,47 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..a1f2e2ede18685506fb22f61e4d2e00b
 +def test_load_only_exact_match_and_propagate_failures(
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
 +) -> None:
-     entry = SimpleNamespace(name="sample_rank", load=Mock(side_effect=ImportError("broken")))
-     entries = [entry]
-     monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: entries)
-
--    def resolve(family, names):
++    entry = SimpleNamespace(name="sample_rank", load=Mock(side_effect=ImportError("broken")))
++    entries = [entry]
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: entries)
++
 +    def resolve(family: str, names: object) -> contracts.ModelRoute:
-         config = dict(model_type=family, architectures=names, mode_type="ranking")
-         (tmp_path / "config.json").write_text(json.dumps(config))
-         return resolve_model_route(tmp_path)[1]
-@@ -118,6 +202,8 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
-     for family, names in [(" sample_rank", ["X"]), ("sample_rank", [" X"]), ("sample_rank", "X")]:
-         with pytest.raises(ValueError):
-             resolve(family, names)
++        config = dict(model_type=family, architectures=names, mode_type="ranking")
++        (tmp_path / "config.json").write_text(json.dumps(config))
++        return resolve_model_route(tmp_path)[1]
++
++    with pytest.raises(ValueError, match="mode_type"):
++        resolve("sample", ["Native"])
++    for family, names in [(" sample_rank", ["X"]), ("sample_rank", [" X"]), ("sample_rank", "X")]:
++        with pytest.raises(ValueError):
++            resolve(family, names)
 +    with pytest.raises(ValueError, match="one architecture"):
 +        resolve("sample_rank", None)
-     entries.append(entry)
-     with pytest.raises(RuntimeError, match="Multiple"):
-         resolve("sample_rank", ["X"])
-@@ -143,7 +229,34 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
-
-
- @pytest.mark.l1
--def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
++    entries.append(entry)
++    with pytest.raises(RuntimeError, match="Multiple"):
++        resolve("sample_rank", ["X"])
++    entry.load.assert_not_called()
++    entries.pop()
++    with pytest.raises(ImportError, match="broken"):
++        resolve("sample_rank", ["X"])
++    entry.load.side_effect = None
++    with pytest.raises(RuntimeError, match="did not register"):
++        resolve("sample_rank", ["X"])
++    entry.load.return_value = register
++    with pytest.raises(ValueError, match="architectures"):
++        resolve("sample_rank", ["X"])
++    model = SimpleNamespace(
++        hf_config=SimpleNamespace(
++            mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker", "X"]
++        )
++    )
++    with pytest.raises(ValueError, match="one architecture"):
++        providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
++    model.architecture = "SampleRanker"
++    providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
++
++
++@pytest.mark.l1
 +def test_retry_after_provider_raises_after_registration(
 +    monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
 +) -> None:
@@ -243,89 +393,263 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..a1f2e2ede18685506fb22f61e4d2e00b
 +
 +
 +@pytest.mark.l1
++@pytest.mark.parametrize("binding", ["config", "model"])
++def test_cached_provider_rechecks_native_ownership(
++    monkeypatch: pytest.MonkeyPatch, native: NativeRegistries, binding: str
++) -> None:
++    configs, registry = native
++    entry = SimpleNamespace(name="sample_rank", load=Mock(return_value=register))
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [entry])
++    config = dict(mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker"])
++    for _ in range(2):
++        assert providers.ensure_ranking_provider(config) == ("sample_rank", "SampleRanker")
++    if binding == "config":
++        configs["sample_rank"] = object
++    else:
++        registry.models["SampleRanker"] = SimpleNamespace(module_name="other", class_name="Other")
++    with pytest.raises(RuntimeError, match="Conflicting Transformers|Conflicting vLLM"):
++        providers.ensure_ranking_provider(config)
++    entry.load.assert_called_once()
++    registry.register_model.assert_called_once()
++
++
++@pytest.mark.l1
 +def test_missing_provider_is_fatal_for_selected_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-     monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [])
-     config = SimpleNamespace(
-         model_config=SimpleNamespace(hf_config=SampleConfig()),
-@@ -155,7 +268,7 @@ def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
-     providers.ensure_provider_from_vllm_config(config)
-
-
--def _cold_start(path, stage):
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [])
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(hf_config=SampleConfig()),
++        parallel_config=SimpleNamespace(worker_cls=providers.RANKING_WORKER),
++    )
++    with pytest.raises(RuntimeError, match="Missing ranking provider"):
++        providers.ensure_provider_from_vllm_config(config)
++    config.parallel_config.worker_cls = "native.Worker"
++    providers.ensure_provider_from_vllm_config(config)
++
++
++def _check_worker_metadata(state_cls: type, model_config: Any) -> None:
++    import numpy as np
++
++    adapter = Mock(pooling_task="token_classify")
++    adapter.parse_request.side_effect = lambda config, tokens, extra: extra["uid"]
++    adapter.batch_inputs.return_value = {}
++    state = state_cls(
++        model=SimpleNamespace(ranking_worker_adapter=adapter), model_config=model_config
++    )
++    for index, key in enumerate(("A", "B")):
++        params = SimpleNamespace(task="token_classify", extra_kwargs={"uid": 10 + index})
++        state.add_request(
++            index,
++            SimpleNamespace(
++                req_id=key,
++                pooling_params=params,
++                sampling_params=None,
++                prompt_token_ids=[4, 7],
++                prefill_token_ids=[4, 7],
++                prompt_embeds=None,
++                num_computed_tokens=0,
++            ),
++        )
++    batch = SimpleNamespace(
++        req_ids=["B", "A"],
++        num_tokens=4,
++        query_start_loc_np=np.array([0, 2, 4]),
++        num_scheduled_tokens=np.array([2, 2]),
++        num_computed_tokens_np=np.array([0, 0]),
++        prefill_len_np=np.array([2, 2]),
++    )
++    state.prepare_inputs(batch, None)
++    adapter.batch_inputs.assert_called_once_with([11, 10], (0, 2, 4))
++    dummy = SimpleNamespace(req_ids=["profile"], prefill_len_np=np.zeros(1))
++    for name in ("input_ids", "positions", "inputs_embeds", "intermediate_tensors"):
++        adapter.batch_inputs.return_value = {name: object()}
++        adapter.dummy_inputs.return_value = {name: object()}
++        with pytest.raises(ValueError, match="cannot overwrite"):
++            state.prepare_inputs(batch, None)
++        with pytest.raises(ValueError, match="cannot overwrite"):
++            state.prepare_inputs(dummy, SimpleNamespace(req_id_to_index={}))
++    adapter.batch_inputs.reset_mock()
++    adapter.batch_inputs.return_value = {}
++    batch.num_computed_tokens_np[0] = 1
++    with pytest.raises(ValueError, match="uncached prompt"):
++        state.prepare_inputs(batch, None)
++    batch.num_computed_tokens_np[0] = 0
++    state.remove_request("A")
++    with pytest.raises(ValueError, match="no registered pooling metadata"):
++        state.prepare_inputs(batch, None)
++    adapter.batch_inputs.assert_not_called()
++
++
 +def _cold_start(path: Path, stage: str) -> None:
-     # A fresh interpreter per entry point. Stub only the external runtime boundaries.
-     sys.path.insert(0, str(path))
-     patch = pytest.MonkeyPatch()
-@@ -164,7 +277,7 @@ def _cold_start(path, stage):
-     parallel = SimpleNamespace(worker_cls=providers.RANKING_WORKER)
-     config = SimpleNamespace(model_config=model, parallel_config=parallel)
-
--    def check(*args, **kwargs):
++    # A fresh interpreter per entry point. Stub only the external runtime boundaries.
++    sys.path.insert(0, str(path))
++    patch = pytest.MonkeyPatch()
++    configs, registry = _native_registries(patch)
++    model = SimpleNamespace(
++        hf_config=SampleConfig(), runner_type="pooling", model=str(path), max_model_len=8
++    )
++    parallel = SimpleNamespace(worker_cls=providers.RANKING_WORKER)
++    config = SimpleNamespace(
++        model_config=model,
++        parallel_config=parallel,
++        scheduler_config=SimpleNamespace(
++            scheduler_cls=None,
++            async_scheduling=False,
++            enable_chunked_prefill=False,
++            max_num_batched_tokens=8,
++        ),
++        cache_config=SimpleNamespace(enable_prefix_caching=False),
++    )
++
 +    def check(*args: Any, **kwargs: Any) -> None:
-         assert configs == {"sample_rank": SampleConfig}
-         assert "SampleRanker" in registry.models
-
-@@ -181,18 +294,20 @@ def _cold_start(path, stage):
-     elif stage in ("native", "gr"):
-         sys.modules["vllm.engine.arg_utils"] = Mock()
-         sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
++        assert configs == {"sample_rank": SampleConfig}
++        assert "SampleRanker" in registry.models
++
++    assert "sample_provider" not in sys.modules
++    assert not contracts.MODEL_REGISTRY
++    if stage in ("router", "ranker"):
++        from vllm_gr.entrypoints import ranking
++
++        patch.setattr(ranking, "RankingPoolingClient", Mock(return_value=Mock(model_config=model)))
++        ADAPTER.side_effect = lambda *args: Mock(validate_model=check)
++        frontend = ranking.GRModelRouter if stage == "router" else ranking.Ranker
++        discover = Mock(wraps=providers.ensure_ranking_provider)
++        patch.setattr("vllm_gr.entrypoints.router.ensure_ranking_provider", discover)
++        with frontend(path) as instance:
++            ranker = instance.engine if stage == "router" else instance
++            assert ranker.hf_config is model.hf_config
++            with pytest.raises(AttributeError):
++                ranker.hf_config = object()
++            ADAPTER.assert_called_once()
++            discover.assert_called_once()
++    elif stage in ("native", "gr"):
++        sys.modules["vllm.engine.arg_utils"] = Mock()
++        sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
 +        sys.modules["vllm.platforms.cuda"] = Mock(CudaPlatform=object, CudaPlatformBase=object)
 +        sys.modules["vllm.config.compilation"] = Mock()
-         from vllm_gr.engine import arg_utils
++        from vllm_gr.engine import arg_utils
 +        from vllm_gr.platforms.cuda.platform import CudaGRPlatform
-         from vllm_gr.v1.beam.admission import BeamLimits
-
--        def create(*args):
++        from vllm_gr.v1.beam.admission import BeamLimits
++
 +        def create(*args: Any) -> SimpleNamespace:
-             check()
-             return config
-
-         arg_utils.origin_create_engine_config = create
--        platform = Mock(backend_id="cuda", requires_beam_only=False)
--        platform.get_beam_limits.return_value = BeamLimits(
--            "cuda", None, False, None, "v2", None, None
--        )
++            check()
++            return config
++
++        arg_utils.origin_create_engine_config = create
 +        platform = CudaGRPlatform()
 +        limits = BeamLimits("cuda", None, False, None, "v2", None, None)
 +        patch.setattr(platform, "get_beam_limits", lambda config: limits)
-         patch.setattr(arg_utils, "get_current_gr_platform", lambda: platform)
-         default = "vllm.v1.worker.gpu_worker.Worker"
-         for requested, resolved, expected in [
-@@ -220,12 +335,17 @@ def _cold_start(path, stage):
-
-         platforms.get_current_gr_platform = Mock()
-         core._resolve_child_entrypoint = lambda platform: (check, None)
--        core._use_gr_core = lambda *args: check() or False
++        patch.setattr(arg_utils, "get_current_gr_platform", lambda: platform)
++        default = "vllm.v1.worker.gpu_worker.Worker"
++        for requested, resolved, expected in [
++            ("auto", "auto", providers.RANKING_WORKER),
++            ("auto", default, providers.RANKING_WORKER),
++            ("custom.Worker", "custom.Worker", "custom.Worker"),
++            (default, default, default),
++            ("auto", "platform.Worker", "platform.Worker"),
++        ]:
++            parallel.worker_cls = resolved
++            args = SimpleNamespace(model="unused", hf_config_path=path, worker_cls=requested)
++            if stage == "gr":
++                args.model = str(path)
++                args.hf_config_path = None
++                args.additional_config = {"vllm_gr": {"gr": {}}}
++                config.additional_config = {}
++            arg_utils.create_engine_config(args)
++            assert parallel.worker_cls == expected
++        model.architecture = "Unexpected"
++        with pytest.raises(ValueError, match="Resolved model"):
++            arg_utils.create_engine_config(args)
++    elif stage == "core":
++        sys.modules["vllm.logger"] = Mock()
++        sys.modules["vllm.v1.engine"] = Mock()
++        from vllm_gr import platforms
++        from vllm_gr.v1.engine import engine_core_patch as core
++
++        platforms.get_current_gr_platform = Mock()
++        core._resolve_child_entrypoint = lambda platform: (check, None)
 +
 +        def use_gr_core(*args: Any) -> bool:
 +            check()
 +            return False
 +
 +        core._use_gr_core = use_gr_core
-         core.run_engine_core(vllm_config=config)
-     else:
-
-         class Worker:
--            def __init__(self, vllm_config):
++        core.run_engine_core(vllm_config=config)
++    else:
++
++        class Worker:
 +            def __init__(self, vllm_config: Any) -> None:
-                 check()
-                 self.vllm_config = vllm_config
-
-@@ -250,7 +370,7 @@ def _cold_start(path, stage):
- @pytest.mark.parametrize(
-     "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
- )
--def test_cold_start(tmp_path, stage):
++                if stage == "worker":
++                    assert contracts.RankingModelMixin.get_model_state_cls() is RankingModelState
++                check()
++                self.vllm_config = vllm_config
++
++        sys.modules["vllm.v1.worker.gpu_worker"] = Mock(Worker=Worker)
++        if stage == "worker":
++
++            class NativeModelState(SimpleNamespace):
++                add_request = Mock()
++                remove_request = Mock()
++                prepare_inputs = Mock(return_value={})
++
++            sys.modules["vllm.logger"] = Mock()
++            sys.modules["vllm.v1.core.sched.output"] = Mock()
++            sys.modules["vllm.v1.worker.gpu.input_batch"] = Mock()
++            sys.modules["vllm.v1.worker.gpu.states"] = Mock()
++            sys.modules["vllm.v1.worker.gpu.model_states.default"] = Mock(
++                DefaultModelState=NativeModelState
++            )
++            from vllm_gr.v1.worker.cuda.worker import RankingWorker
++            from vllm_gr.v1.worker.ranking_v2 import RankingModelState
++
++            with pytest.raises(RuntimeError, match="not registered"):
++                contracts.RankingModelMixin.get_model_state_cls()
++            RankingWorker(vllm_config=config)
++            assert contracts.RankingModelMixin.get_model_state_cls() is RankingModelState
++            _check_worker_metadata(RankingModelState, model)
++        else:
++            sys.modules["vllm.logger"] = Mock()
++            from vllm_gr import platforms
++            from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
++
++            platforms.install_gr_platform_on_worker = Mock()
++            CudaGRWorker(vllm_config=config)
++    check()
++    assert "sample_provider" in sys.modules
++    registry.register_model.assert_called_once()
++
++
++@pytest.mark.l3
++@pytest.mark.parametrize(
++    "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
++)
 +def test_cold_start(tmp_path: Path, stage: str) -> None:
-     dist = tmp_path / "sample-1.0.dist-info"
-     dist.mkdir()
-     (dist / "entry_points.txt").write_text(
++    dist = tmp_path / "sample-1.0.dist-info"
++    dist.mkdir()
++    (dist / "entry_points.txt").write_text(
++        "[vllm_gr.ranking_providers]\nsample_rank = sample_provider:register\n"
++        "unrelated = missing_provider:register\n"
++    )
++    (tmp_path / "sample_provider.py").write_text(
++        "from tests.engine.test_ranking_providers import register\n"
++    )
++    (tmp_path / "config.json").write_text(
++        json.dumps(
++            dict(mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker"])
++        )
++    )
++    child = multiprocessing.get_context("spawn").Process(target=_cold_start, args=(tmp_path, stage))
++    child.start()
++    child.join(60)
++    if child.is_alive():
++        child.kill()
++        child.join()
++    assert child.exitcode == 0
 diff --git a/tests/entrypoints/test_ranking_pipeline.py b/tests/entrypoints/test_ranking_pipeline.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d024cf647516bf31347a0082241cb68438b430da
+index 0000000000000000000000000000000000000000..a5176056dd4737815064e6d09f5a85d23f9b600e
 --- /dev/null
 +++ b/tests/entrypoints/test_ranking_pipeline.py
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,243 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -341,6 +665,7 @@ index 0000000000000000000000000000000000000000..d024cf647516bf31347a0082241cb684
 +from typing import Any
 +from unittest.mock import Mock
 +
++import numpy as np
 +import pytest
 +import torch
 +from transformers import BertConfig
@@ -352,7 +677,7 @@ index 0000000000000000000000000000000000000000..d024cf647516bf31347a0082241cb684
 +    RankingBudgetError,
 +    RankingRequest,
 +)
-+from vllm_gr.ranking_contracts import (
++from vllm_gr.ranking.contracts import (
 +    GRModelRegistry,
 +    ModelRoute,
 +    RankingPrompt,
@@ -518,6 +843,26 @@ index 0000000000000000000000000000000000000000..d024cf647516bf31347a0082241cb684
 +    assert llm.encode.call_count == 2
 +
 +
++@pytest.mark.l2
++@pytest.mark.cpu_test
++def test_ranking_batch_rejects_array_before_encode(monkeypatch: pytest.MonkeyPatch) -> None:
++    from vllm_gr.entrypoints.ranking.pooling import RankingPoolingClient
++
++    monkeypatch.setitem(
++        sys.modules, "vllm.pooling_params", SimpleNamespace(PoolingParams=SimpleNamespace)
++    )
++    client = object.__new__(RankingPoolingClient)
++    client._llm = Mock()
++    client._task = "token_classify"
++    prompts = [
++        RankingPrompt([1], {"features": [{"ids": [4, 9]}]}),
++        RankingPrompt([2], {"features": [{"ids": np.array([4, 9])}]}),
++    ]
++    with pytest.raises(ValueError, match="extra_kwargs"):
++        client.encode(prompts, use_tqdm=False)
++    client._llm.encode.assert_not_called()
++
++
 +@pytest.mark.l3
 +@pytest.mark.gpu_test
 +def test_bert_native_pooling_matches_transformers(tmp_path: Path, bert: Any) -> None:
@@ -549,10 +894,45 @@ index 0000000000000000000000000000000000000000..d024cf647516bf31347a0082241cb684
 +            }
 +        )
 diff --git a/tests/patch/test_patch_initialization.py b/tests/patch/test_patch_initialization.py
-index aca59d58d4a36763c302741d4d6e181e42392c09..8537d268101dd78a44d703e2b0345fbec3a028a8 100644
+index aca59d58d4a36763c302741d4d6e181e42392c09..c2cee99864b36919faacdbd7dba07e4d25b5ed4a 100644
 --- a/tests/patch/test_patch_initialization.py
 +++ b/tests/patch/test_patch_initialization.py
-@@ -474,7 +474,9 @@ def test_client_validator_rejects_missing_client_patch(
+@@ -471,10 +471,44 @@ def test_client_validator_rejects_missing_client_patch(
+     assert validate_engine_clients_patch() == "EngineCore client methods are not fully installed"
+
+
++@pytest.mark.l1  # type: ignore[misc]
++def test_ranking_frontend_wraps_native_methods_once() -> None:
++    from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
++    from vllm.v1.engine.async_llm import AsyncLLM
++    from vllm.v1.engine.llm_engine import LLMEngine
++
++    from vllm_gr.v1.engine import beam_session_client as beam
++    from vllm_gr.v1.engine import ranking_session_client as ranking
++    from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
++
++    methods = (
++        (
++            PoolingIOProcessor,
++            "get_request_factory_offline",
++            ranking.pooling_request_factory_offline,
++        ),
++        (LLMEngine, "add_request", ranking.llm_engine_add_request),
++        (AsyncLLM, "add_request", ranking.async_llm_public_add_request),
++        (AsyncLLM, "_add_request", ranking.async_llm_add_request),
++    )
++    originals = {
++        wrapper.__name__: beam._FRONTEND_NATIVE.get(wrapper.__name__, getattr(owner, name))
++        for owner, name, wrapper in methods
++    }
++    apply_async_llm_patches()
++    apply_async_llm_patches()
++    for owner, name, wrapper in methods:
++        assert getattr(owner, name) is wrapper
++        assert beam._FRONTEND_NATIVE[wrapper.__name__] is originals[wrapper.__name__]
++        assert originals[wrapper.__name__] is not wrapper
++
++
  @pytest.mark.parametrize(
      ("class_name", "method_name"),
      [
@@ -562,7 +942,7 @@ index aca59d58d4a36763c302741d4d6e181e42392c09..8537d268101dd78a44d703e2b0345fbe
          ("AsyncLLM", "_add_request"),
          ("LLMEngine", "add_request"),
      ],
-@@ -482,6 +484,7 @@ def test_client_validator_rejects_missing_client_patch(
+@@ -482,6 +516,7 @@ def test_client_validator_rejects_missing_client_patch(
  def test_async_llm_validator_rejects_missing_merged_submission(
      monkeypatch: pytest.MonkeyPatch, class_name: str, method_name: str
  ) -> None:
@@ -570,7 +950,7 @@ index aca59d58d4a36763c302741d4d6e181e42392c09..8537d268101dd78a44d703e2b0345fbe
      from vllm.v1.engine.async_llm import AsyncLLM
      from vllm.v1.engine.llm_engine import LLMEngine
 
-@@ -492,7 +495,11 @@ def test_async_llm_validator_rejects_missing_merged_submission(
+@@ -492,7 +527,11 @@ def test_async_llm_validator_rejects_missing_merged_submission(
 
      apply_async_llm_patches()
      assert validate_async_llm_patch() is None
@@ -583,12 +963,41 @@ index aca59d58d4a36763c302741d4d6e181e42392c09..8537d268101dd78a44d703e2b0345fbe
      monkeypatch.delattr(owner, method_name)
      assert validate_async_llm_patch() == "GR frontend lifecycle methods are not fully installed"
 
+diff --git a/tests/v1/engine/test_inproc_engine_client.py b/tests/v1/engine/test_inproc_engine_client.py
+index d196f7f9d9904692dc1e3d5e33ae25661179b705..c85783a15fd1d5a3400e6990a50a8cc7913cfab9 100644
+--- a/tests/v1/engine/test_inproc_engine_client.py
++++ b/tests/v1/engine/test_inproc_engine_client.py
+@@ -479,10 +479,10 @@ def test_frontend_rollback_on_admission_error(admission: bool) -> None:
+     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+     from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
+
++    error = GRAdmissionError("beam only") if admission else ValueError("other error")
++
+     def reject(request: Any) -> None:
+-        if admission:
+-            raise GRAdmissionError("beam only")
+-        raise ValueError("other error")
++        raise error
+
+     apply_async_llm_patches()
+     engine = object.__new__(LLMEngine)
+@@ -491,8 +491,9 @@ def test_frontend_rollback_on_admission_error(admission: bool) -> None:
+     engine.vllm_config = engine.input_processor.vllm_config
+     engine.engine_core = SimpleNamespace(add_request=reject)
+     request = _ordinary_request()
+-    with pytest.raises(ValueError, match="beam only" if admission else "other error"):
++    with pytest.raises(ValueError, match="beam only" if admission else "other error") as exc:
+         engine.add_request(request.request_id, request, request.sampling_params)
++    assert exc.value is error
+     assert _frontend_state(engine.output_processor) == ((0, 0, 0) if admission else (1, 1, 0))
+
+
 diff --git a/tests/v1/engine/test_ranking_pooling_scheduler.py b/tests/v1/engine/test_ranking_pooling_scheduler.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b591bbe7c7ab90a4a57e93db2220f56a2f1293bb
+index 0000000000000000000000000000000000000000..e51c7063593f2bdcc2888172952d2eb1436cf9cc
 --- /dev/null
 +++ b/tests/v1/engine/test_ranking_pooling_scheduler.py
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,620 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -596,21 +1005,24 @@ index 0000000000000000000000000000000000000000..b591bbe7c7ab90a4a57e93db2220f56a
 +
 +"""Check registration, admission and completion for a single-step ranking provider."""
 +
++import asyncio
++import sys
++from importlib.util import find_spec
 +from types import SimpleNamespace
 +from typing import Any
-+from unittest.mock import Mock
++from unittest.mock import AsyncMock, Mock
 +
++import numpy as np
 +import pytest
 +import torch
 +
-+from vllm_gr import ranking_contracts
-+from vllm_gr.engine import ranking
 +from vllm_gr.engine.ranking import (
 +    check_ranking_step,
 +    select_ranking_scheduler,
 +    validate_ranking_submission,
 +)
-+from vllm_gr.ranking_contracts import (
++from vllm_gr.ranking import contracts as ranking_contracts
++from vllm_gr.ranking.contracts import (
 +    GRModelRegistry,
 +    ModelRegistration,
 +    ModelRoute,
@@ -647,14 +1059,13 @@ index 0000000000000000000000000000000000000000..b591bbe7c7ab90a4a57e93db2220f56a
 +
 +@pytest.mark.parametrize("asynchronous", [False, True])
 +def test_only_registered_complete_steps_install_local_checks(
-+    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
++    asynchronous: bool, monkeypatch: pytest.MonkeyPatch, ranking_config: Any
 +) -> None:
 +    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
-+    monkeypatch.setattr(ranking, "load_ranking_model_state", lambda: Mock)
-+    _register(single_step_pooling=True)
-+    native = SimpleNamespace(scheduler_cls=None, async_scheduling=asynchronous)
-+    model = SimpleNamespace(runner_type="pooling", architecture="TestScorer", hf_config=Config())
-+    config = SimpleNamespace(model_config=model, scheduler_config=native)
++    monkeypatch.setattr(ranking_contracts, "_load_ranking_model_state", lambda: Mock)
++    config = ranking_config
++    model, native = config.model_config, config.scheduler_config
++    native.async_scheduling = asynchronous
 +    select_ranking_scheduler(config)
 +    assert RankingModelMixin.get_model_state_cls() is Mock
 +    expected = "RankingAsyncScheduler" if asynchronous else "RankingScheduler"
@@ -675,6 +1086,13 @@ index 0000000000000000000000000000000000000000..b591bbe7c7ab90a4a57e93db2220f56a
 +    assert RankingModelMixin.get_model_state_cls() is Mock
 +
 +
++def test_repeated_startup_preserves_explicit_model_state(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(ranking_contracts, "_ranking_model_state", None)
++    ranking_contracts.register_ranking_model_state(Mock)
++    ranking_contracts.register_ranking_model_state()
++    assert RankingModelMixin.get_model_state_cls() is Mock
++
++
 +def test_preflight_uses_returned_ids_and_skips_cancelled_rows() -> None:
 +    live = SimpleNamespace(is_finished=lambda: False)
 +    requests = {"a": live, "b": live, "done": SimpleNamespace(is_finished=lambda: True)}
@@ -687,6 +1105,489 @@ index 0000000000000000000000000000000000000000..b591bbe7c7ab90a4a57e93db2220f56a
 +    output.req_ids.append("a")
 +    with pytest.raises(RuntimeError, match="ambiguous"):
 +        check_ranking_step(requests, step, output)
++
++
++@pytest.fixture
++def ranking_config() -> Any:
++    _register(single_step_pooling=True)
++    model = SimpleNamespace(
++        hf_config=Config(),
++        architecture="TestScorer",
++        runner_type="pooling",
++        max_model_len=2,
++        get_vocab_size=lambda: 64,
++    )
++    return SimpleNamespace(
++        model_config=model,
++        scheduler_config=SimpleNamespace(
++            scheduler_cls=None,
++            async_scheduling=False,
++            enable_chunked_prefill=False,
++            max_num_batched_tokens=8,
++        ),
++        cache_config=SimpleNamespace(enable_prefix_caching=False),
++        parallel_config=SimpleNamespace(local_engines_only=False, data_parallel_size=1),
++    )
++
++
++@pytest.mark.parametrize(
++    "chunked, budget, scheduled, cached, error",
++    [
++        (True, 4, None, False, "enable_chunked_prefill"),
++        (True, 8, None, False, "enable_chunked_prefill"),
++        (False, 4, None, False, "max_num_batched_tokens"),
++        (False, 8, 4, False, "max_num_scheduled_tokens"),
++        (False, 8, None, True, "enable_prefix_caching"),
++    ],
++)
++def test_single_step_rejects_partial_or_cached_prompts(
++    ranking_config: Any, chunked: bool, budget: int, scheduled: int | None, cached: bool, error: str
++) -> None:
++    request = SimpleNamespace(
++        prompt_token_ids=list(range(8)), pooling_params=SimpleNamespace(task="token_classify")
++    )
++    ranking_config.model_config.max_model_len = len(request.prompt_token_ids)
++    validate_ranking_submission(ranking_config, request)
++    scheduler = ranking_config.scheduler_config
++    scheduler.enable_chunked_prefill = chunked
++    scheduler.max_num_batched_tokens = budget
++    scheduler.max_num_scheduled_tokens = scheduled
++    ranking_config.cache_config.enable_prefix_caching = cached
++    with pytest.raises(ValueError, match=error):
++        select_ranking_scheduler(ranking_config)
++    assert ranking_config.scheduler_config.scheduler_cls is None
++
++
++@pytest.fixture
++def frontend(monkeypatch: pytest.MonkeyPatch) -> Any:
++    if find_spec("vllm") is None:
++        monkeypatch.setitem(
++            sys.modules, "vllm.v1.engine", SimpleNamespace(EngineCoreRequest=object)
++        )
++        monkeypatch.setitem(
++            sys.modules, "vllm.exceptions", SimpleNamespace(VLLMValidationError=ValueError)
++        )
++        monkeypatch.setitem(
++            sys.modules, "vllm.v1.engine.exceptions", SimpleNamespace(EngineDeadError=RuntimeError)
++        )
++    from vllm_gr.v1.engine import ranking_session_client
++
++    return ranking_session_client
++
++
++@pytest.mark.parametrize("runner", ["generate", "pooling"])
++def test_non_ranking_frontend_delegates_to_beam_wrappers(
++    monkeypatch: pytest.MonkeyPatch, ranking_config: Any, frontend: Any, runner: str
++) -> None:
++    from vllm_gr.v1.engine import beam_session_client as beam
++
++    ranking_config.model_config.runner_type = runner
++    ranking_config.model_config.architecture = "Unregistered"
++    engine = SimpleNamespace(
++        vllm_config=ranking_config,
++        output_processor=SimpleNamespace(request_states={}, parent_requests={}),
++    )
++    params = SimpleNamespace(n=2, task=None)
++    request = SimpleNamespace(request_id="new", sampling_params=params)
++    sync = Mock(wraps=beam.llm_engine_add_request)
++    private = AsyncMock(wraps=beam.async_llm_add_request)
++    monkeypatch.setattr(beam, "llm_engine_add_request", sync)
++    monkeypatch.setattr(beam, "async_llm_add_request", private)
++    native_sync, native_public, native_private = Mock(), AsyncMock(), AsyncMock()
++    monkeypatch.setitem(beam._FRONTEND_NATIVE, "llm_engine_add_request", native_sync)
++    monkeypatch.setitem(beam._FRONTEND_NATIVE, "async_llm_public_add_request", native_public)
++    monkeypatch.setitem(beam._FRONTEND_NATIVE, "async_llm_add_request", native_private)
++
++    args = (engine, "new", request, params)
++    assert frontend.llm_engine_add_request(*args) is native_sync.return_value
++    sync.assert_called_once_with(*args)
++    native_sync.assert_called_once_with(*args)
++    assert asyncio.run(frontend.async_llm_public_add_request(*args)) is native_public.return_value
++    native_public.assert_awaited_once_with(*args)
++    result = asyncio.run(frontend.async_llm_add_request(engine, request, priority=1))
++    assert result is native_private.return_value
++    private.assert_awaited_once_with(engine, request, priority=1)
++    native_private.assert_awaited_once_with(engine, request, priority=1)
++    assert params.task is None
++
++
++@pytest.mark.parametrize("sync_frontend", [False, True])
++def test_prebuilt_admission_without_provider_validator(
++    ranking_config: Any, sync_frontend: bool
++) -> None:
++    config = ranking_config
++    request = SimpleNamespace(prompt_token_ids=[1, 2], client_index=0, data_parallel_rank=0)
++    with pytest.raises(ValueError, match="pooling_params.task"):
++        validate_ranking_submission(config, request, sync_frontend=sync_frontend)
++    request.pooling_params = SimpleNamespace(task="token_classify")
++    validate_ranking_submission(config, request, sync_frontend=sync_frontend)
++    for field, value, error in (
++        ("sampling_params", object(), "sampling_params"),
++        ("lora_request", object(), "LoRA"),
++        ("abort_immediately", True, "abort_immediately"),
++        ("prompt_token_ids", [1, 2, 3], "max_model_len"),
++        ("data_parallel_rank", 1, "data_parallel_rank"),
++    ):
++        invalid = SimpleNamespace(**(vars(request) | {field: value}))
++        with pytest.raises(ValueError, match=error):
++            validate_ranking_submission(config, invalid, sync_frontend=sync_frontend)
++
++    request.client_index = 2
++    if sync_frontend:
++        with pytest.raises(ValueError, match="client_index"):
++            validate_ranking_submission(config, request, sync_frontend=True)
++    else:
++        validate_ranking_submission(config, request)
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++@pytest.mark.parametrize(
++    "changes, error",
++    [
++        ({"pooling_params": None}, "pooling"),
++        ({"pooling_params": SimpleNamespace()}, "pooling"),
++        ({"pooling_params": SimpleNamespace(task=None)}, "pooling"),
++        ({"pooling_params": SimpleNamespace(task="embed")}, "token_classify"),
++        (
++            {"mm_features": [SimpleNamespace(mm_position=SimpleNamespace(offset=0, length=1))]},
++            "mm_features",
++        ),
++        ({"mm_features": None}, None),
++        ({"mm_features": []}, None),
++        ({"mm_features": {}}, "mm_features"),
++        ({"mm_features": False}, "mm_features"),
++        ({"type": "token", "prompt_token_ids": [4], "mm_features": {}}, "mm_features"),
++        ({"type": "token", "prompt_token_ids": [4], "mm_features": False}, "mm_features"),
++        ({"resumable": True}, "resumable"),
++        ({"prompt_token_ids": None}, "prompt_token_ids"),
++        ({"prompt_token_ids": []}, "prompt_token_ids"),
++        ({"prompt_token_ids": (1, 2)}, "prompt_token_ids"),
++        ({"type": "token", "prompt_token_ids": (1, 2)}, "prompt_token_ids"),
++        ({"prompt_embeds": torch.ones(2, 1)}, "prompt_embeds"),
++        ({"prompt_is_token_ids": [True, False]}, "prompt_is_token_ids"),
++        ({"type": "embeds", "prompt_embeds": torch.ones(2, 1)}, "prompt_embeds"),
++        ({"prompt_token_ids": [-1]}, "vocabulary"),
++        ({"prompt_token_ids": [64]}, "vocabulary"),
++        ({"prompt_token_ids": [0, 63]}, None),
++    ],
++    ids=[
++        "no-params",
++        "no-task",
++        "unresolved",
++        "wrong-task",
++        "multimodal",
++        "no-features",
++        "empty-features",
++        "mapping-features",
++        "bool-features",
++        "rendered-mapping-features",
++        "rendered-bool-features",
++        "resumable",
++        "no-ids",
++        "empty",
++        "tuple",
++        "rendered-tuple",
++        "mixed",
++        "masked",
++        "rendered-embeds",
++        "negative",
++        "vocab-size",
++        "valid-boundaries",
++    ],
++)
++def test_ranking_admission_before_native_frontend(
++    monkeypatch: pytest.MonkeyPatch,
++    ranking_config: Any,
++    frontend: Any,
++    asynchronous: bool,
++    changes: dict[str, Any],
++    error: str | None,
++) -> None:
++    params = SimpleNamespace(task="token_classify")
++    fields = dict(request_id="new", pooling_params=params, prompt_token_ids=[4, 7])
++    request = changes if "type" in changes else SimpleNamespace(**(fields | changes))
++    _check_admission(monkeypatch, ranking_config, frontend, asynchronous, request, params, error)
++
++
++def _check_admission(
++    monkeypatch: pytest.MonkeyPatch,
++    ranking_config: Any,
++    frontend: Any,
++    asynchronous: bool,
++    request: Any,
++    params: Any,
++    error: str | None,
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++
++    processor = SimpleNamespace(request_states={}, parent_requests={}, external_req_ids={})
++    engine = SimpleNamespace(
++        vllm_config=ranking_config, output_processor=processor, engine_core=Mock()
++    )
++    native = AsyncMock() if asynchronous else Mock()
++    monkeypatch.setitem(frontend._FRONTEND_NATIVE, "llm_engine_add_request", native)
++    monkeypatch.setitem(frontend._FRONTEND_NATIVE, "async_llm_public_add_request", native)
++
++    def submit() -> None:
++        if asynchronous:
++            asyncio.run(frontend.async_llm_public_add_request(engine, "new", request, params))
++        else:
++            frontend.llm_engine_add_request(engine, "new", request, params)
++
++    if error is None:
++        submit()
++        native.assert_called_once_with(engine, "new", request, params)
++        return
++    with pytest.raises(VLLMValidationError, match=error):
++        submit()
++    native.assert_not_called()
++    assert not processor.request_states and not processor.parent_requests
++    assert not processor.external_req_ids
++    assert not engine.engine_core.mock_calls
++
++    # A rejected request must leave the same ID available for valid input.
++    params = SimpleNamespace(task="token_classify", extra_kwargs={"ids": [4, 9]})
++    request = SimpleNamespace(request_id="new", pooling_params=params, prompt_token_ids=[1, 2])
++    submit()
++    native.assert_called_once_with(engine, "new", request, params)
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++@pytest.mark.parametrize("prebuilt", [False, True])
++@pytest.mark.parametrize(
++    "activation, error",
++    [(None, None), (False, None), (True, None), (0, "use_activation"), ("false", "use_activation")],
++)
++def test_pooling_activation_before_registration(
++    monkeypatch: pytest.MonkeyPatch,
++    ranking_config: Any,
++    frontend: Any,
++    asynchronous: bool,
++    prebuilt: bool,
++    activation: Any,
++    error: str | None,
++) -> None:
++    params = SimpleNamespace(task="token_classify", use_activation=activation)
++    prompt = (
++        SimpleNamespace(request_id="new", pooling_params=params, prompt_token_ids=[4, 7])
++        if prebuilt
++        else {"prompt_token_ids": [4, 7]}
++    )
++    _check_admission(monkeypatch, ranking_config, frontend, asynchronous, prompt, params, error)
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++@pytest.mark.parametrize("kind", ["raw", "rendered", "prebuilt"])
++@pytest.mark.parametrize(
++    "field,value",
++    [
++        ("dimensions", 2),
++        ("late_chunking_params", SimpleNamespace(chunk_size=2)),
++        ("step_tag_id", 0),
++        ("returned_token_ids", []),
++    ],
++)
++def test_token_classify_options_before_registration(
++    monkeypatch: pytest.MonkeyPatch,
++    ranking_config: Any,
++    frontend: Any,
++    asynchronous: bool,
++    kind: str,
++    field: str,
++    value: Any,
++) -> None:
++    ranking_config.model_config.pooler_config = SimpleNamespace(tok_pooling_type="ALL")
++    params = SimpleNamespace(task="token_classify" if kind == "prebuilt" else None)
++    setattr(params, field, value)
++    prompt: Any = {"prompt_token_ids": [4, 7]}
++    if kind == "rendered":
++        prompt["type"] = "token"
++    elif kind == "prebuilt":
++        prompt = SimpleNamespace(request_id="new", pooling_params=params, **prompt)
++    _check_admission(monkeypatch, ranking_config, frontend, asynchronous, prompt, params, field)
++
++
++def test_step_pooler_accepts_step_options(ranking_config: Any) -> None:
++    ranking_config.model_config.pooler_config = SimpleNamespace(tok_pooling_type="STEP")
++    params = SimpleNamespace(task="token_classify", step_tag_id=0, returned_token_ids=[7])
++    request = SimpleNamespace(prompt_token_ids=[4, 7], pooling_params=params)
++    validate_ranking_submission(ranking_config, request)
++
++
++def test_private_async_admission_before_registration(
++    monkeypatch: pytest.MonkeyPatch, ranking_config: Any, frontend: Any
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++
++    engine = SimpleNamespace(vllm_config=ranking_config)
++    native = AsyncMock()
++    monkeypatch.setitem(frontend._FRONTEND_NATIVE, "async_llm_add_request", native)
++    params = SimpleNamespace(task="token_classify", use_activation=0)
++    request = SimpleNamespace(request_id="new", pooling_params=params, prompt_token_ids=[4, 7])
++    with pytest.raises(VLLMValidationError, match="use_activation"):
++        asyncio.run(frontend.async_llm_add_request(engine, request))
++    params.use_activation = False
++    params.dimensions = 2
++    with pytest.raises(VLLMValidationError, match="dimensions"):
++        asyncio.run(frontend.async_llm_add_request(engine, request))
++    params.dimensions = None
++    request.mm_features = {}
++    with pytest.raises(VLLMValidationError, match="mm_features"):
++        asyncio.run(frontend.async_llm_add_request(engine, request))
++    native.assert_not_called()
++    request.mm_features = []
++    asyncio.run(frontend.async_llm_add_request(engine, request))
++    native.assert_awaited_once_with(engine, request)
++
++
++@pytest.mark.parametrize("rendered", [False, True])
++@pytest.mark.parametrize("task", ["token_embed", None, "token_classify"])
++def test_dictionary_task_precedes_native_inference(
++    monkeypatch: pytest.MonkeyPatch,
++    ranking_config: Any,
++    frontend: Any,
++    rendered: bool,
++    task: str | None,
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++
++    prompt: dict[str, Any] = {"prompt_token_ids": [4, 7]}
++    if rendered:
++        prompt["type"] = "token"
++    processor = SimpleNamespace(request_states={}, parent_requests={})
++    engine = SimpleNamespace(
++        vllm_config=ranking_config, output_processor=processor, engine_core=Mock()
++    )
++
++    def submit(engine: Any, key: str, prompt: Any, params: Any) -> None:
++        # A multi-task native pooler prefers token_embed when no task is set.
++        supported = ("token_embed", "token_classify")
++        resolved = params.task or supported[0]
++        assert resolved in supported
++        processor.request_states[key] = resolved
++        engine.engine_core.add_request(key, resolved)
++
++    monkeypatch.setitem(frontend._FRONTEND_NATIVE, "llm_engine_add_request", submit)
++    params = SimpleNamespace(task=task)
++    if task == "token_embed":
++        with pytest.raises(VLLMValidationError, match="token_classify"):
++            frontend.llm_engine_add_request(engine, "new", prompt, params)
++        assert not processor.request_states and not engine.engine_core.mock_calls
++    else:
++        frontend.llm_engine_add_request(engine, "new", prompt, params)
++        engine.engine_core.add_request.assert_called_once_with("new", "token_classify")
++
++
++@pytest.mark.parametrize("asynchronous", [False, True])
++@pytest.mark.parametrize("prebuilt", [False, True])
++@pytest.mark.parametrize(
++    "metadata, error",
++    [
++        ("cache_query", "late_interaction_params"),
++        ("score_doc", "late_interaction_params"),
++        ({"features": [{"ids": np.array([4, 9], dtype=np.int32)}]}, "extra_kwargs"),
++        ({"features": [{"ids": torch.tensor([4, 9], dtype=torch.int32)}]}, "extra_kwargs"),
++        ({"features": [object()]}, "extra_kwargs"),
++        ({"features": [2**64]}, "extra_kwargs"),
++        ({7: [4, 9]}, "extra_kwargs"),
++        ([4, 9], "extra_kwargs"),
++        ({"features": [{"ids": [4, 9], "active": True, "label": "a", "weight": 0.5}]}, None),
++    ],
++    ids=["cache", "score", "array", "tensor", "object", "overflow", "key", "list", "primitives"],
++)
++def test_pooling_metadata_before_registration(
++    monkeypatch: pytest.MonkeyPatch,
++    ranking_config: Any,
++    frontend: Any,
++    asynchronous: bool,
++    prebuilt: bool,
++    metadata: Any,
++    error: str | None,
++) -> None:
++    params = SimpleNamespace(task="token_classify")
++    if isinstance(metadata, str):
++        params.late_interaction_params = SimpleNamespace(mode=metadata, query_key="q", query_uses=1)
++    else:
++        params.extra_kwargs = metadata
++    prompt = (
++        SimpleNamespace(request_id="new", pooling_params=params, prompt_token_ids=[4, 7])
++        if prebuilt
++        else {"prompt_token_ids": [4, 7]}
++    )
++    _check_admission(monkeypatch, ranking_config, frontend, asynchronous, prompt, params, error)
++
++
++@pytest.mark.parametrize("threshold", [256, 0], ids=["inline", "out-of-band"])
++def test_ranking_metadata_request_codec(ranking_config: Any, threshold: int) -> None:
++    pytest.importorskip("vllm")
++    from vllm.pooling_params import PoolingParams
++    from vllm.v1.engine import EngineCoreRequest
++    from vllm.v1.engine.core_client import _with_packed_prompt
++    from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
++
++    metadata = {"features": [{"ids": [4, 9], "active": True, "label": "a", "weight": 0.5}]}
++    params = PoolingParams(task="token_classify", extra_kwargs=metadata)
++    request = EngineCoreRequest(
++        request_id="new",
++        prompt_token_ids=[4, 7],
++        mm_features=None,
++        sampling_params=None,
++        pooling_params=params,
++        arrival_time=1.0,
++        lora_request=None,
++        cache_salt=None,
++        data_parallel_rank=None,
++    )
++    encoder = MsgpackEncoder(size_threshold=threshold)
++    decoder = MsgpackDecoder(EngineCoreRequest)
++    validate_ranking_submission(ranking_config, request)
++    frames = encoder.encode(_with_packed_prompt(request))
++    assert decoder.decode(frames).pooling_params.extra_kwargs == metadata
++
++    for value, dtype in (
++        (np.array([4, 9], dtype=np.int32), np.dtype(np.int32).str),
++        (torch.tensor([4, 9], dtype=torch.int32), "int32"),
++    ):
++        params.extra_kwargs = {"features": [{"ids": value}]}
++        with pytest.raises(ValueError, match="extra_kwargs"):
++            validate_ranking_submission(ranking_config, request)
++        # Bypass admission to exercise the actual transport hazard.
++        unsafe = encoder.encode(_with_packed_prompt(request))
++        assert len(unsafe) == len(frames) + int(threshold == 0)
++        ids = decoder.decode(unsafe).pooling_params.extra_kwargs["features"][0]["ids"]
++        assert ids[:2] == [dtype, [2]]
++        assert isinstance(ids[2], int if threshold == 0 else memoryview)
++
++
++def test_offline_layout_without_provider_validator(
++    monkeypatch: pytest.MonkeyPatch, ranking_config: Any, frontend: Any
++) -> None:
++    from vllm.exceptions import VLLMValidationError
++
++    original = {"prompt_token_ids": [1, 2]}
++    options = Mock()
++    options.apply_post_tokenization.return_value = {"prompt_token_ids": [2]}
++
++    def factory() -> Any:
++        yield {"prompts": original, "tok_params": options}
++
++    monkeypatch.setitem(
++        frontend._FRONTEND_NATIVE,
++        "pooling_request_factory_offline",
++        Mock(return_value=(factory, 1)),
++    )
++    engine = SimpleNamespace(vllm_config=ranking_config, renderer=SimpleNamespace(tokenizer=None))
++    ctx = SimpleNamespace(tokenization_kwargs={"truncate_prompt_tokens": 1})
++    with pytest.raises(VLLMValidationError, match="preserve"):
++        frontend.pooling_request_factory_offline(engine, ctx)
++    options.apply_post_tokenization.return_value = original
++    assert frontend.pooling_request_factory_offline(engine, ctx) == (factory, 1)
++    assert next(factory())["prompts"]["prompt_token_ids"] == [1, 2]
++
++    ranking_config.model_config.architecture = "Unregistered"
++    options.apply_post_tokenization.reset_mock()
++    assert frontend.pooling_request_factory_offline(engine, ctx) == (factory, 1)
++    options.apply_post_tokenization.assert_not_called()
 +
 +
 +@pytest.mark.parametrize("with_validator", [False, True])
@@ -702,15 +1603,16 @@ index 0000000000000000000000000000000000000000..b591bbe7c7ab90a4a57e93db2220f56a
 +        assert hf_config is model.hf_config
 +        if not params:
 +            raise ValueError("missing segment")
-+        assert params["segment"] == "a"
++        assert params.segment == "a"
 +
 +    _register(validate_request=validate if with_validator else None)
++    params = SimpleNamespace(task="token_classify", segment="a")
 +    if not with_validator:
-+        validate_ranking_submission(config, {}, None)
++        validate_ranking_submission(config, {}, params)
 +        assert config.scheduler_config is original
 +        assert original.async_scheduling and original.scheduler_cls == "custom.Scheduler"
 +        return
-+    validate_ranking_submission(config, {}, {"segment": "a"})
++    validate_ranking_submission(config, {}, params)
 +    with pytest.raises(ValueError, match="missing segment"):
 +        validate_ranking_submission(config, {}, None)
 +    model.runner_type = "generate"

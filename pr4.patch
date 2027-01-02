@@ -1,56 +1,9 @@
-diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
-index a4c88cc0aa585b1206228d653931c607ef26f242..c886c0ca665c38a17b15b04709153dc60c207844 100644
---- a/docs/design/feature/hstu_pooling.md
-+++ b/docs/design/feature/hstu_pooling.md
-@@ -36,6 +36,30 @@ A service can pass decoded requests to the same router. The optional
- The router does not add an HTTP endpoint.
- Applications that only serve HSTU can call `Ranker.rank` directly.
-
-+## Convert and score a checkpoint
-+
-+Run the [converter](../../../tools/model_converters/convert_hstu.py) from the
-+repository root with the training checkpoint and its embedding tables.
-+The converter writes `"mode_type": "ranking"` to `config.json`.
-+Adjust the vocabulary sizes to match the training data. Then run the
-+[offline example](../../../examples/offline_inference/ranking/offline_ranking.py)
-+on CUDA with the same installed provider as the workers.
-+
-+```bash
-+python -m tools.model_converters.convert_hstu --checkpoint training.pt --output-dir converted-hstu
-+python -m examples.offline_inference.ranking.offline_ranking --model-path converted-hstu \
-+  --num-users 2 --history-length 8 --candidate-length 3 --runs 1
-+```
-+
-+Set `HSTU_MODEL_PATH` to the converted directory for the GPU example test.
-+It checks candidate positions and reorders the same mixed batch. For the
-+training parity test, set `VLLM_GR_HSTU_REFERENCE` to a JSON file with
-+`top_k`, `atol`, `rtol` and singleton score lists under `scores.A`, `scores.B`
-+and `scores.C`. Optional `requests` lists three rows in that order, each with
-+`uid`, `history` and `candidate_ids`. A and C share UID, history and candidate
-+count but must have different candidates and distinguishable scores.
-+B uses another shape and is checked separately.
-+
- ## Checkpoint requirements
-
- Use a local directory with `config.json` and one `model.safetensors` file.
-diff --git a/docs/design/index.md b/docs/design/index.md
-index 2d659a20f9739cbea34448da486121b1890000a7..5dd11ecc4978e37610a817a53c2d89504ee8eb6d 100644
---- a/docs/design/index.md
-+++ b/docs/design/index.md
-@@ -15,6 +15,7 @@ settings and supported combinations, see
- ### Requests and scheduling
-
- - [Ranking pipeline](feature/ranking.md) explains startup routing, requests and native pooling.
-+- [HSTU ranking](feature/hstu_pooling.md) describes candidate scoring through native pooling.
- - [Beam batch execution](feature/beam_batch_execution.md) defines what a frontend submits, what EngineCore admits and what the caller receives.
- - [Asynchronous scheduling](feature/async_scheduling.md) explains batch ownership, native request reservation and the CUDA and Ascend stage handoff.
-
 diff --git a/examples/offline_inference/ranking/offline_ranking.py b/examples/offline_inference/ranking/offline_ranking.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55a0e68629
+index 0000000000000000000000000000000000000000..5401295bab8333ff03029ed75137ff6a3fa3b0ac
 --- /dev/null
 +++ b/examples/offline_inference/ranking/offline_ranking.py
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,671 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
@@ -79,6 +32,7 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +
 +if TYPE_CHECKING:
 +    from vllm_gr.entrypoints.ranking import RankingOutput, RankingRequest
++    from vllm_gr.models.config.hstu import HSTUConfig
 +
 +_DEFAULT_ACTION_BITS = 1 | 2 | 4 | 8 | 16
 +_INT32_LIMIT = 2**31
@@ -350,7 +304,7 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    items: list[int] = []
 +    actions: list[int] = []
 +    with _sequence_file(dataset).open(newline="", encoding="utf-8") as handle:
-+        reader = csv.DictReader(handle)
++        reader = csv.DictReader(handle, strict=True)
 +        columns = Counter(reader.fieldnames or ())
 +        duplicates = [name for name, count in columns.items() if count > 1]
 +        if duplicates:
@@ -422,11 +376,8 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    )
 +
 +
-+def build_requests(args: argparse.Namespace, config: dict[str, Any]) -> list[RankingRequest]:
++def build_requests(args: argparse.Namespace, model: HSTUConfig) -> list[RankingRequest]:
 +    """Repeat the requested users as a unit and assign unique row IDs."""
-+    from vllm_gr.models.config.hstu import HSTUConfig
-+
-+    model = HSTUConfig.from_dict(config.copy())
 +    folded = args.history_length + args.candidate_length
 +
 +    # Check both offsets before allocating even the first candidate list.
@@ -535,16 +486,21 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    *,
 +    prompt_tokens: int,
 +    user_ids: list[int],
-+    requests_per_run: int,
++    requests: list[RankingRequest],
 +    max_model_len: int,
 +    latencies_ms: list[float],
 +    returned_candidates: list[int],
 +) -> dict[str, Any]:
 +    ordered = sorted(latencies_ms)
 +    total_seconds = sum(latencies_ms) / 1000.0
++    inputs = hashlib.sha256()
++    for row in requests:
++        payload = (row.features.uid, row.features.history, row.candidate_ids)
++        inputs.update(json.dumps(payload, separators=(",", ":")).encode("ascii"))
 +    report: dict[str, Any] = {
 +        "model_path": str(args.model_path.resolve()),
 +        "dataset": str(args.dataset.resolve()) if args.dataset else None,
++        "input_sha256": inputs.hexdigest(),
 +        "num_users": args.num_users,
 +        "seed": args.seed,
 +        "device": args.device,
@@ -569,7 +525,7 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +            "max": ordered[-1],
 +        },
 +        "total_timed_seconds": total_seconds,
-+        "requests_per_second": requests_per_run * len(latencies_ms) / total_seconds,
++        "requests_per_second": len(requests) * len(latencies_ms) / total_seconds,
 +        "candidates_per_second": sum(returned_candidates) / total_seconds,
 +        "run_details": [
 +            {
@@ -629,14 +585,16 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    output_path = _report_path(args)
 +    configure_runtime()
 +    from vllm_gr.entrypoints.ranking import GRModelRouter
++    from vllm_gr.models.config.hstu import HSTUConfig
 +
 +    config = json.loads((args.model_path / "config.json").read_text(encoding="utf-8"))
 +    if config.get("model_type") != "hstu":
 +        raise ValueError("offline_ranking requires an HSTU checkpoint")
-+    if config.get("synthetic_tables"):
-+        if not args.allow_synthetic_tables:
-+            raise ValueError("synthetic tables require --allow-synthetic-tables for development")
-+        print(f"Development only. Synthetic embedding tables: {config['synthetic_tables']}")
++    if config.get("synthetic_tables") and not args.allow_synthetic_tables:
++        raise ValueError("synthetic tables require --allow-synthetic-tables for development")
++    model = HSTUConfig.from_dict(config)
++    if model.max_position_embeddings + model.contextual_seq_len >= _INT32_LIMIT:
++        raise ValueError("checkpoint capacity plus the contextual token must fit signed int32")
 +    prompt_tokens = 2 * args.history_length + args.candidate_length
 +    max_model_len = (
 +        args.max_model_len
@@ -649,8 +607,13 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +        raise ValueError(
 +            f"model max length {max_model_len} is smaller than required {prompt_tokens}"
 +        )
++    if max_model_len > model.max_position_embeddings:
++        raise ValueError(
++            f"--max-model-len {max_model_len} exceeds checkpoint capacity "
++            f"{model.max_position_embeddings}"
++        )
 +
-+    requests = build_requests(args, config)
++    requests = build_requests(args, model)
 +    request_uids = [row.features.uid for row in requests[: len(requests) // args.batch_size]]
 +    print(
 +        f"device={args.device} runner=pooling uids={request_uids} "
@@ -662,6 +625,14 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    with GRModelRouter(
 +        model_type="hstu", mode_type="ranking", **engine_kwargs(args, max_model_len, len(requests))
 +    ) as router:
++        loaded = router.engine.hf_config
++        # A republished checkpoint can accept the old IDs but sample different ones.
++        if args.num_users and (
++            loaded.task_config != model.task_config or loaded.action_weights != model.action_weights
++        ):
++            requests = build_requests(args, loaded)
++        if loaded.synthetic_tables:
++            print(f"Development only. Synthetic embedding tables: {loaded.synthetic_tables}")
 +        for _ in range(args.warmup_runs):
 +            _validate_outputs(requests, router.dispatch(requests, use_tqdm=False))
 +        for run_index in range(1, args.runs + 1):
@@ -683,13 +654,13 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +        args,
 +        prompt_tokens=prompt_tokens,
 +        user_ids=request_uids,
-+        requests_per_run=len(requests),
++        requests=requests,
 +        max_model_len=max_model_len,
 +        latencies_ms=timings,
 +        returned_candidates=returned_candidates,
 +    )
-+    report["embedding_version"] = config.get("embedding_version")
-+    report["synthetic_tables"] = config.get("synthetic_tables")
++    report["embedding_version"] = loaded.embedding_version
++    report["synthetic_tables"] = loaded.synthetic_tables
 +    report["allow_synthetic_tables"] = args.allow_synthetic_tables
 +    print(json.dumps({"ranking_benchmark": report}, ensure_ascii=False, sort_keys=True))
 +    if output_path is not None:
@@ -706,10 +677,10 @@ index 0000000000000000000000000000000000000000..c619db634b24e0ee7c382df774db0b55
 +    main()
 diff --git a/tools/model_converters/convert_hstu.py b/tools/model_converters/convert_hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec86b97061e
+index 0000000000000000000000000000000000000000..1de409b7233128d5c1c12f67514c4503ebd03147
 --- /dev/null
 +++ b/tools/model_converters/convert_hstu.py
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,630 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
@@ -737,7 +708,6 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +import tempfile
 +from collections.abc import Iterator
 +from contextlib import contextmanager
-+from io import BufferedReader
 +from pathlib import Path
 +
 +import torch
@@ -763,6 +733,7 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +# torchrec calls the uvqk bias `_beta`, vLLM-GR calls it `bias`.
 +_STU_SUFFIXES = {"beta": "bias"}
 +_EMBEDDING_DIM = 512
++_CONTEXTUAL_SEQ_LEN = 1
 +_NUM_LAYERS = 5
 +_HIDDEN_SIZE = 512
 +_HEADS = 4
@@ -808,6 +779,9 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +    for name in ("item_vocab_size", "user_vocab_size", "category_vocab_size", "max_seq_len"):
 +        if getattr(args, name) <= 0:
 +            parser.error(f"--{name.replace('_', '-')} must be positive")
++    # A candidate-only request uses the full raw capacity after folding.
++    if args.max_seq_len + _CONTEXTUAL_SEQ_LEN >= 2**31:
++        parser.error("--max-seq-len plus the contextual token must fit signed int32")
 +    return args
 +
 +
@@ -1074,15 +1048,30 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +        )
 +
 +
-+def _embedding_version(checkpoint: dict, args: argparse.Namespace, handle: BufferedReader) -> str:
++def _load_checkpoint(args: argparse.Namespace) -> tuple[dict, str | None]:
++    with args.checkpoint.open("rb") as source:
++        if args.embedding_version is not None:
++            return torch.load(source, map_location="cpu", weights_only=True), None
++        # An open file can still be rewritten in place. Hash the bytes copied
++        # to a private snapshot without buffering the entire checkpoint in RAM.
++        digest = hashlib.sha256()
++        with tempfile.TemporaryFile() as snapshot:
++            while chunk := source.read(1024 * 1024):
++                digest.update(chunk)
++                snapshot.write(chunk)
++            snapshot.seek(0)
++            checkpoint = torch.load(snapshot, map_location="cpu", weights_only=True)
++        return checkpoint, "sha256:" + digest.hexdigest()
++
++
++def _embedding_version(checkpoint: dict, args: argparse.Namespace, fallback: str | None) -> str:
 +    stored_version = checkpoint.get("embedding_version")
 +    if stored_version is not None and args.embedding_version is not None:
 +        if stored_version != args.embedding_version:
 +            raise ValueError("--embedding-version does not match the checkpoint")
 +    version = args.embedding_version if args.embedding_version is not None else stored_version
 +    if version is None:
-+        handle.seek(0)
-+        return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
++        version = fallback
 +    if not isinstance(version, str) or not version.strip():
 +        raise ValueError("embedding_version must be a nonempty string")
 +    return version
@@ -1201,14 +1190,13 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +        ):
 +            raise ValueError(f"--checkpoint collides with output file {destination}")
 +
-+    with args.checkpoint.open("rb") as handle:
-+        checkpoint = torch.load(handle, map_location="cpu", weights_only=True)
-+        dense = checkpoint.get("dense_dict") if isinstance(checkpoint, dict) else None
-+        if not isinstance(dense, dict):
-+            raise ValueError("checkpoint does not contain dense_dict")
-+        _validate_dense_keys(dense)
-+        _validate_dense_shapes(dense)
-+        version = _embedding_version(checkpoint, args, handle)
++    checkpoint, fallback = _load_checkpoint(args)
++    dense = checkpoint.get("dense_dict") if isinstance(checkpoint, dict) else None
++    if not isinstance(dense, dict):
++        raise ValueError("checkpoint does not contain dense_dict")
++    _validate_dense_keys(dense)
++    _validate_dense_shapes(dense)
++    version = _embedding_version(checkpoint, args, fallback)
 +
 +    declared = checkpoint.get("synthetic_tables", [])
 +    if (
@@ -1243,9 +1231,8 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +    token_vocab_size = args.item_vocab_size + sum(action_weights) + 1
 +    if token_vocab_size > 2**31:
 +        raise ValueError("item vocabulary and encoded action masks must fit int32 token IDs")
-+    weights = convert_dense_dict(dense)
 +    embedding_configs = []
-+    generator = torch.Generator().manual_seed(0)
++    missing_tables = {}
 +    for table_name, vocab_size in (
 +        ("item", args.item_vocab_size),
 +        ("user", args.user_vocab_size),
@@ -1258,17 +1245,22 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +            "dim": _EMBEDDING_DIM,
 +        }
 +        embedding_configs.append(embedding_config)
-+        name = f"_embedding_collection._{table_name}_embedding.weight"
++        name = f"_{table_name}_embedding.weight"
 +        shape = (vocab_size, _EMBEDDING_DIM)
-+        if name in weights:
-+            actual = tuple(weights[name].shape)
++        if name in dense:
++            actual = tuple(dense[name].shape)
 +            if actual != shape:
 +                raise ValueError(
 +                    f"checkpoint {name!r} has shape {actual}; "
 +                    f"--{table_name}-vocab-size {vocab_size} requires {shape}"
 +                )
-+            continue
-+        weights[name] = torch.empty(shape).normal_(
++        else:
++            missing_tables[f"_embedding_collection.{name}"] = shape
++
++    weights = convert_dense_dict(dense)
++    generator = torch.Generator().manual_seed(0)
++    for name, shape in missing_tables.items():
++        weights[name] = torch.empty(shape, dtype=torch.float32).normal_(
 +            mean=0.0,
 +            std=0.02,
 +            generator=generator,
@@ -1288,7 +1280,7 @@ index 0000000000000000000000000000000000000000..7ff4a2fd3b395efac3feafc2159a2ec8
 +        "head_dim": 128,
 +        "num_position_buckets": 8192,
 +        "num_time_buckets": 2048,
-+        "contextual_seq_len": 1,
++        "contextual_seq_len": _CONTEXTUAL_SEQ_LEN,
 +        "preprocessor_hidden_dim": 256,
 +        "action_embedding_dim": 8,
 +        "action_weights": action_weights,

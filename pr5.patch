@@ -1,73 +1,63 @@
-diff --git a/docs/design/feature/hstu_pooling.md b/docs/design/feature/hstu_pooling.md
-index a4c88cc0aa585b1206228d653931c607ef26f242..4bf03ca8cd5faf45b8a2cb684b427d115b81177f 100644
---- a/docs/design/feature/hstu_pooling.md
-+++ b/docs/design/feature/hstu_pooling.md
-@@ -1,7 +1,7 @@
- # HSTU ranking with native pooling
+diff --git a/docs/design/patch_inventory.yaml b/docs/design/patch_inventory.yaml
+index 165bd76721ce1bbc26b12c91b75d5abbb06d6db0..2ddfae33f7008ae043b549bcc8a24cbdb9859b1c 100644
+--- a/docs/design/patch_inventory.yaml
++++ b/docs/design/patch_inventory.yaml
+@@ -83,7 +83,8 @@ patches:
+     Native and GR startup load a matching local provider before HF resolution only for explicit
+     mode_type=ranking and verify the resolved mode and identity. For automatic pooling, the engine passes the model type and resolved worker
+     to the platform's get_ranking_worker_cls hook. CUDA replaces auto or its native default with
+-    RankingWorker. Platforms without a ranking worker override keep the native selection.
++    RankingWorker. Ascend replaces auto or its native default with AscendRankingWorker only for HSTU
++    checkpoints.
+     Explicit worker choices and nondefault workers selected by the platform are preserved.
+     Registered single-step ranking engines select local completion checks even without GR settings.
+     Finalization publishes the selected platform's Beam limits. Remote admission reads that snapshot;
+@@ -92,6 +93,8 @@ patches:
+   validator_or_test:
+   - vllm_gr.engine.arg_utils.validate_engine_args_patch
+   - tests/engine/test_ranking_providers.py
++  - tests/v1/engine/test_hstu_ascend_pooling.py::test_native_ascend_worker_selection
++  - tests/v1/engine/test_hstu_ascend_pooling.py::test_direct_native_ascend_pooling
+   - tests/v1/engine/test_ranking_pooling_scheduler.py::test_only_registered_complete_steps_install_local_checks
+   - tests/engine/test_native_engine_args_example.py
+   - tests/v1/attention/test_attention_backend_custom.py
+diff --git a/docs/design/runtime_patch_inventory.md b/docs/design/runtime_patch_inventory.md
+index e42dd764d99f40ee907053a137d1919f5742ec49..2b8f2366a5b46b0327ae6bcec34dfd6d17e6a92a 100644
+--- a/docs/design/runtime_patch_inventory.md
++++ b/docs/design/runtime_patch_inventory.md
+@@ -136,9 +136,11 @@ provider loading before HF config resolution in native and GR startup.
+ The engine verifies the resolved mode and identity. For pooling with
+ automatic worker selection, the engine passes the model type and resolved
+ worker to the platform's `get_ranking_worker_cls` hook. CUDA replaces `auto`
+-or its native default with `RankingWorker`.
+-Platforms without an override retain native selection. Explicit worker
+-choices and nondefault workers selected by the platform are preserved.
++or its native default with `RankingWorker`. Ascend replaces `auto` or its
++native default with `AscendRankingWorker` only for HSTU checkpoints.
++Explicit worker choices and nondefault workers selected by the platform
++are preserved. The Ascend startup tests (`tests/v1/engine/test_hstu_ascend_pooling.py`)
++cover worker selection and direct `LLM` and `AsyncLLM` pooling.
 
- The GR entrypoint scores ordered candidates in one forward per request on
--CUDA with vLLM ModelRunner V2. A local checkpoint uses `model_type="hstu"`
-+CUDA and Ascend with vLLM ModelRunner V2. A local checkpoint uses `model_type="hstu"`
- and `architectures=["HSTUForCausalLM"]`. The registry binds that existing
- checkpoint name to `HSTUForPooling`, which inherits the original scorer and
- weight names.
-@@ -81,8 +81,8 @@ The user feature threshold `task_config.user_embedding_min_length` applies to
-    `PoolingParams.extra_kwargs` as `uid` and `candidate_count`.
- 2. Each call to `LLM.encode` uses the native `pooling` runner and the
-    `token_classify` task. The scheduler owns admission, batching and completion.
--   The GR engine supplies the shared ModelRunner V2 state for models using
--   `RankingModelMixin`. The model supplies `HSTUWorkerAdapter` to read UID and K,
-+   CUDA uses the shared `RankingModelState`. Ascend uses its native V2 runner
-+   with step-local rows. Both use `HSTUWorkerAdapter` to read UID and K,
-    validate prompts and produce `ranking_batch` in execution order.
-    Native end-to-end inference requires both the model and the engine.
- 3. The original decoder attention and ranking head produce a token-aligned
-@@ -147,6 +147,40 @@ inputs. Profiling includes skewed candidate-only batches to cover peak padded
- and packed sizes within the scheduler limits.
- Missing metadata on a real request is an error.
-
-+## Ascend execution and validation
-+
-+Use the [native Ascend runtime](../../getting_started/installation/npu.md)
-+and install the matching `ops_rec` wheel that registers
-+`torch.ops.ops_rec.hstu_forward_v2`. Set the environment before importing
-+vLLM. Leave `worker_cls="auto"` for both the Python entrypoint above and
-+direct native `LLM` or `AsyncLLM` startup with the GR plugin loaded. Both
-+paths select `AscendRankingWorker` for HSTU pooling and use a block size of 128.
-+
-+Ascend requires single-rank eager execution, FP16 or BF16, an even head
-+count from 2 to 8, and a head dimension divisible by 16 up to 512. Each
-+request can contain at most 512 candidates. A longer prompt is allowed
-+when the history and candidates fit the configured token limits.
-+
-+The runner submits a complete batch directly to the model. Dense attention
-+uses packed Q/K/V and requests no paged KV storage. The kernel launch bound
-+is the longest folded row including context. Normalization uses the sum of
-+the maximum history length, maximum candidate count and context length.
-+The runner copies the pooled scores to the host together, then returns
-+one tensor per request in `ModelRunnerOutput.pooler_output`. The native
-+scheduler handles completion and cancellation.
-+
-+The L2 test compares the mixed-length operator result to a Torch reference.
-+The L3 tests generate a small synthetic checkpoint and exercise synchronous
-+and asynchronous scheduling. These tests require the Ascend test files.
-+
-+```bash
-+export VLLM_GR_TARGET_DEVICE=npu
-+export VLLM_PLUGINS=vllm_gr,vllm_gr_ascend
-+python -m pytest --strict-test-levels -rs -m "npu_test and (l2 or l3)" \
-+  tests/v1/attention/test_hstu_ascend_attention.py \
-+  tests/v1/engine/test_hstu_ascend_pooling.py
-+```
-+
- ## CUDA validation
-
- After [CUDA setup](../../getting_started/installation/gpu.md), install the
+ When a registered pooling model declares `single_step_pooling`, the same
+ hook selects an engine-local subclass of the resolved synchronous or
 diff --git a/vllm_gr/models/adapters/hstu.py b/vllm_gr/models/adapters/hstu.py
-index 5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71..437823430aab8b3b72bd29d85b08d943dec87487 100644
+index d5199f5312584305691d744160b2eefd2adbba03..6435008cec163a955198b78a09d733685d5805b8 100644
 --- a/vllm_gr/models/adapters/hstu.py
 +++ b/vllm_gr/models/adapters/hstu.py
-@@ -164,7 +164,11 @@ def _validate_loaded_config(config: HSTUConfig, loaded: Any) -> None:
+@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any
+
+ from vllm_gr.engine.ranking import validate_single_step_pooling
+ from vllm_gr.models.config.hstu import HSTUConfig
+-from vllm_gr.ranking.contracts import RankingPrompt, RankingRequest, RankingResources
++from vllm_gr.ranking.contracts import (
++    RankingPrompt,
++    RankingRequest,
++    RankingResources,
++)
+
+ if TYPE_CHECKING:
+     import torch
+@@ -164,7 +168,11 @@ def _validate_loaded_config(config: HSTUConfig, loaded: Any) -> None:
  class HSTUInputAdapter:
      """Bind HSTU-specific options and validation to a local checkpoint."""
 
@@ -79,7 +69,7 @@ index 5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71..437823430aab8b3b72bd29d85b08d943
          # Validate the same local config and weights that the worker will load.
          for key in (
              "hf_config_path",
-@@ -188,13 +192,20 @@ class HSTUInputAdapter:
+@@ -188,13 +196,20 @@ class HSTUInputAdapter:
          # Keep the default batch small unless a workload supplies its own limits.
          step_tokens = kwargs.get("max_num_batched_tokens")
          kwargs.setdefault("max_num_seqs", min(8, step_tokens) if type(step_tokens) is int else 8)
@@ -101,7 +91,7 @@ index 5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71..437823430aab8b3b72bd29d85b08d943
          # Authorization must come from the caller, never from checkpoint fields.
          additional = kwargs.get("additional_config", {})
          if not isinstance(additional, Mapping):
-@@ -253,6 +264,8 @@ class HSTUInputAdapter:
+@@ -253,6 +268,8 @@ class HSTUInputAdapter:
          config = self.config
          features = self._features(request)
          count = len(request.candidate_ids)
@@ -110,20 +100,20 @@ index 5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71..437823430aab8b3b72bd29d85b08d943
          if 2 * len(features.history) + count > max_model_len:
              raise ValueError(
                  f"request {request.request_id!r} exceeds max_model_len={max_model_len}"
-@@ -407,6 +420,9 @@ def validate_request(
+@@ -401,6 +418,9 @@ def validate_request(
 
  def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None) -> None:
-     """Validate one rendered prompt or native request independently of its neighbors."""
+     """Check HSTU layout and table bounds. The frontend checks the pooling envelope."""
 +    from vllm_gr.platforms import npu_platform_plugin
 +    from vllm_gr.platforms.npu.gr.hstu import MAX_CANDIDATES
 +
-     # Native Request replaces masked token IDs with zeros after admission.
-     mask = (
-         prompt.get("prompt_is_token_ids")
-@@ -435,7 +451,10 @@ def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None)
-         raise ValueError("HSTU requires token_classify pooling with prompt token IDs")
-     if getattr(params, "late_interaction_params", None) is not None:
-         raise ValueError("HSTU candidate scores do not support late_interaction_params")
+     if isinstance(prompt, dict):
+         # The HSTU input contract excludes even an explicit null embeds field.
+         if "prompt_embeds" in prompt:
+@@ -411,7 +431,10 @@ def validate_native_request(config: HSTUConfig, prompt: Any, params: Any = None)
+         params = getattr(prompt, "pooling_params", None)
+     if not tokens:
+         raise ValueError("HSTU requires prompt token IDs")
 -    validate_request(config, tokens, getattr(params, "extra_kwargs", None))
 +    _, count = validate_request(config, tokens, getattr(params, "extra_kwargs", None))
 +    # Native callers bypass HSTUInputAdapter.encode on both frontends.
@@ -133,7 +123,7 @@ index 5b6c12af6143bcb4b7f8c35f4cb13e9f655f8e71..437823430aab8b3b72bd29d85b08d943
 
  @dataclass(frozen=True, slots=True)
 diff --git a/vllm_gr/models/model/hstu.py b/vllm_gr/models/model/hstu.py
-index 5d8f7e11670be3098a31f24b1d5a4b15f34d8ed8..5be70a0407e828c21907fa7cc365efbfc44001a7 100644
+index fa4a3823b66841283a05bedaaef7b6fd29a66ce2..737ba2e5fcba91e171071f4c173f4b06288341de 100644
 --- a/vllm_gr/models/model/hstu.py
 +++ b/vllm_gr/models/model/hstu.py
 @@ -469,8 +469,8 @@ class HSTUForCausalLM(torch.nn.Module):
@@ -148,23 +138,10 @@ index 5d8f7e11670be3098a31f24b1d5a4b15f34d8ed8..5be70a0407e828c21907fa7cc365efbf
              raise ValueError("dense HSTU ranking mode requires float16 or bfloat16")
          self.config: HSTUConfig = vllm_config.model_config.hf_config
 diff --git a/vllm_gr/models/providers/hstu.py b/vllm_gr/models/providers/hstu.py
-index e65484cc67f3615e2a782a94abde646f4ea547b3..874185b8dc519c482d26a6b0e9b083bcbb369b2c 100644
+index 77c9d389c0c5b9284b5185645e019dc636fabc51..c37a65d689d3154e221ab775cdbbd9d6a60a69bb 100644
 --- a/vllm_gr/models/providers/hstu.py
 +++ b/vllm_gr/models/providers/hstu.py
-@@ -3,7 +3,11 @@
-
- """Ranking provider for HSTU checkpoints."""
-
--from vllm_gr.ranking_contracts import ModelRegistration, ModelRoute, register_ranking_model
-+from vllm_gr.ranking_contracts import (
-+    ModelRegistration,
-+    ModelRoute,
-+    register_ranking_model,
-+)
-
-
- def register() -> None:
-@@ -21,6 +25,7 @@ def register() -> None:
+@@ -25,6 +25,7 @@ def register() -> None:
              config_cls=HSTUConfig,
              architectures={"HSTUForCausalLM": "vllm_gr.models.model.hstu:HSTUForPooling"},
              attention_backends={
@@ -174,10 +151,10 @@ index e65484cc67f3615e2a782a94abde646f4ea547b3..874185b8dc519c482d26a6b0e9b083bc
              validate_request=validate_native_request,
 diff --git a/vllm_gr/platforms/npu/gr/hstu.py b/vllm_gr/platforms/npu/gr/hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..51918b8f57289f14859136f9f800d4d37675f7b7
+index 0000000000000000000000000000000000000000..53bbaad8fd25c59ef2062931515f99fbe050a3d3
 --- /dev/null
 +++ b/vllm_gr/platforms/npu/gr/hstu.py
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,105 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -186,11 +163,53 @@ index 0000000000000000000000000000000000000000..51918b8f57289f14859136f9f800d4d3
 +
 +from __future__ import annotations
 +
++from collections.abc import Iterator
 +from functools import cache
 +from typing import Any
 +
 +MAX_CANDIDATES = 512
 +WORKER = "vllm_gr.platforms.npu.gr.ranking.AscendRankingWorker"
++
++
++def warmup_geometries(model: Any, scheduler: Any) -> Iterator[tuple[list[int], list[int]]]:
++    """Yield raw prompt lengths and candidate counts for peak padded and packed batches."""
++    budget = scheduler.max_num_batched_tokens
++    budget = min(budget, getattr(scheduler, "max_num_scheduled_tokens", None) or budget)
++    rows = min(scheduler.max_num_seqs, budget)
++    active = getattr(scheduler, "max_num_active_seqs", None)
++    if type(active) is int and active > 0:
++        rows = min(rows, active)
++    limit = min(model.max_model_len, MAX_CANDIDATES)
++
++    # Reserve one candidate per other row. Beyond the candidate cap, each
++    # extra folded position costs a complete item/action pair.
++    def widest(n: int) -> tuple[int, int]:
++        tokens = min(model.max_model_len, budget - n + 1)
++        count = min(tokens, limit)
++        return count, (tokens - count) // 2
++
++    context = model.hf_config.contextual_seq_len
++    peak = max(range(1, rows + 1), key=lambda n: n * (sum(widest(n)) + context))
++    count, history = widest(peak)
++    lengths = [count + 2 * history] + [1] * (peak - 1)
++    counts = [count] + [1] * (peak - 1)
++    yield lengths, counts
++
++    # Maximize packed tokens and prediction-head rows by filling candidate
++    # slots across all requests before spending the rest on history pairs.
++    remaining = budget - rows
++    targets = []
++    for _ in range(rows):
++        extra = min(limit - 1, remaining)
++        targets.append(1 + extra)
++        remaining -= extra
++    prompts = []
++    for target in targets:
++        pairs = min(model.max_model_len - target, remaining) // 2
++        prompts.append(target + 2 * pairs)
++        remaining -= 2 * pairs
++    if (prompts, targets) != (lengths, counts):
++        yield prompts, targets
 +
 +
 +def supports_head_size(size: int) -> bool:
@@ -261,10 +280,10 @@ index 05526faee06e5a43ab87ae543716cafa34e9a49a..54d3ca67f599b250ff9c56f9c21f47df
 
 diff --git a/vllm_gr/platforms/npu/gr/ranking.py b/vllm_gr/platforms/npu/gr/ranking.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..dfa3ea83b260ea37af8cab043cc86e9f9a6875ab
+index 0000000000000000000000000000000000000000..57636cc34b47c01bb1cfa775b1bc365241e8d049
 --- /dev/null
 +++ b/vllm_gr/platforms/npu/gr/ranking.py
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,174 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -273,6 +292,7 @@ index 0000000000000000000000000000000000000000..dfa3ea83b260ea37af8cab043cc86e9f
 +
 +from __future__ import annotations
 +
++from itertools import accumulate
 +from typing import TYPE_CHECKING, Any, cast
 +
 +import torch
@@ -282,12 +302,12 @@ index 0000000000000000000000000000000000000000..dfa3ea83b260ea37af8cab043cc86e9f
 +
 +from vllm_ascend_native.worker.model_runner import AscendModelRunner
 +from vllm_ascend_native.worker.worker import AscendWorker
-+from vllm_gr.models.adapters.hstu import validate_pooling_config
-+from vllm_gr.ranking_contracts import ranking_gr_model
-+from vllm_gr.ranking_providers import ensure_provider_from_vllm_config
++from vllm_gr.models.adapters.hstu import RankingBatch, validate_pooling_config
++from vllm_gr.ranking.contracts import ranking_gr_model
++from vllm_gr.ranking.providers import ensure_provider_from_vllm_config
 +from vllm_gr.v1.attention.backends.ascend.hstu_attn import AscendHSTUMetadata
 +
-+from .hstu import MAX_CANDIDATES, validate_heads
++from .hstu import MAX_CANDIDATES, validate_heads, warmup_geometries
 +
 +if TYPE_CHECKING:
 +    from vllm.tasks import SupportedTask
@@ -334,11 +354,26 @@ index 0000000000000000000000000000000000000000..dfa3ea83b260ea37af8cab043cc86e9f
 +
 +    @torch.inference_mode()
 +    def capture_startup_graphs(self) -> bool:
-+        # No KV profiling pass runs for a cache-free model. Warm the eager
-+        # kernel here, bounding the all-candidate dummy layout by the op limit.
-+        size = min(self.model_config.max_model_len, MAX_CANDIDATES)
-+        ids = torch.zeros(size, dtype=torch.int32, device=self.device)
-+        self.get_model()(input_ids=ids, positions=ids.long(), hstu_synthetic=True)
++        # Cache-free pooling has no KV profiling pass. Supply explicit layouts
++        # so the model does not interpret every synthetic token as a candidate.
++        cfg = self.vllm_config
++        for lengths, counts in warmup_geometries(self.model_config, cfg.scheduler_config):
++            offsets = tuple(accumulate(lengths, initial=0))
++            batch = RankingBatch(tuple(counts), (0,) * len(counts), offsets)
++            tokens: list[int] = []
++            positions: list[int] = []
++            for length, count in zip(lengths, counts, strict=True):
++                pairs = (length - count) // 2
++                tokens.extend([0, self.model_config.hf_config.input_item_vocab_size] * pairs)
++                tokens.extend([0] * count)
++                positions.extend(range(length))
++            metadata = AscendHSTUMetadata(self._upload_ints(offsets, torch.int32))
++            with override_forward_context(create_forward_context(metadata, cfg)):
++                self.get_model()(
++                    input_ids=self._upload_ints(tuple(tokens), torch.int32),
++                    positions=self._upload_ints(tuple(positions), torch.int64),
++                    ranking_batch=batch,
++                )
 +        return False
 +
 +    @torch.inference_mode()

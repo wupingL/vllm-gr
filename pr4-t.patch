@@ -1,12 +1,13 @@
 diff --git a/.buildkite/test-cuda-merge.yml b/.buildkite/test-cuda-merge.yml
-index 77c1aa728bf3188d2fb66c7fb9fcfffed76ee4b3..070d4caaf2f26678d4c30df75c89678553178e4c 100644
+index 77c1aa728bf3188d2fb66c7fb9fcfffed76ee4b3..bcead58af58ba35b14e8e682fb13594cc215a083 100644
 --- a/.buildkite/test-cuda-merge.yml
 +++ b/.buildkite/test-cuda-merge.yml
-@@ -58,6 +58,16 @@ steps:
+@@ -57,8 +57,19 @@ steps:
+       pytest
        --run-slow --durations=10 -sv -m 'l3 and gpu_test'
        tests/entrypoints
 
-+  - label: "HSTU conversion host integration"
++  - label: "HSTU conversion and ranking provider host integration"
 +    key: l3-cpu-hstu-conversion
 +    depends_on: upload-merge-pipeline
 +    timeout_in_minutes: 15
@@ -15,15 +16,18 @@ index 77c1aa728bf3188d2fb66c7fb9fcfffed76ee4b3..070d4caaf2f26678d4c30df75c896785
 +      pytest --strict-test-levels -sv
 +      -m 'l3 and cpu_test and not gpu_test and not npu_test and not mlu_test'
 +      tests/tools/test_convert_hstu.py
++      tests/engine/test_ranking_providers.py
 +
    - label: "Decode benchmark (L3 - ad, product)"
      key: l3-decode-benchmark
      depends_on: upload-merge-pipeline
+     timeout_in_minutes: 90
 diff --git a/.buildkite/test-cuda-ready.yml b/.buildkite/test-cuda-ready.yml
 index 79456a4809a21285abe826a9dddced341d16bb41..894566a4035fd7941eb59363212b419faff643c1 100644
 --- a/.buildkite/test-cuda-ready.yml
 +++ b/.buildkite/test-cuda-ready.yml
-@@ -96,6 +96,17 @@ steps:
+@@ -95,8 +95,19 @@ steps:
+       pytest
        --durations=10 -sv -m 'l2 and gpu_test'
        tests/engine
 
@@ -41,12 +45,550 @@ index 79456a4809a21285abe826a9dddced341d16bb41..894566a4035fd7941eb59363212b419f
    - label: "Ops Test"
      key: l2-gpu-ops
      depends_on: upload-ready-pipeline
+     timeout_in_minutes: 25
+diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a8d3c1ed595aa833be1bd827c84b75e2ac035e2
+--- /dev/null
++++ b/tests/engine/test_ranking_providers.py
+@@ -0,0 +1,531 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++# mypy: disallow_untyped_decorators=False
++
++"""Exercise provider discovery without an accelerator or a model package."""
++
++import json
++import multiprocessing
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++from typing import Any
++from unittest.mock import Mock
++
++import pytest
++
++from vllm_gr.entrypoints.router import resolve_model_route
++from vllm_gr.ranking import contracts, providers
++
++pytestmark = pytest.mark.cpu_test
++
++
++class SampleConfig:
++    model_type = "sample_rank"
++    mode_type = "ranking"
++    architectures = ["SampleRanker"]
++
++
++ADAPTER = Mock()
++ROUTE = contracts.ModelRoute("ranking", ADAPTER, "token_classify")
++REGISTRATION = contracts.ModelRegistration(
++    SampleConfig, {"SampleRanker": "sample:Model"}, single_step_pooling=True
++)
++
++
++def register() -> None:
++    contracts.register_ranking_model("sample_rank", registration=REGISTRATION, route=ROUTE)
++
++
++NativeRegistries = tuple[dict[str, type], SimpleNamespace]
++
++
++def _native_registries(monkeypatch: pytest.MonkeyPatch) -> NativeRegistries:
++    configs: dict[str, type] = {}
++    models = {}
++
++    def add_model(name: str, path: str) -> None:
++        module, cls = path.split(":")
++        models[name] = SimpleNamespace(module_name=module, class_name=cls)
++
++    registry = SimpleNamespace(models=models, register_model=Mock(side_effect=add_model))
++    auto = SimpleNamespace(register=configs.__setitem__)
++    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoConfig=auto))
++    monkeypatch.setitem(
++        sys.modules,
++        "transformers.models.auto.configuration_auto",
++        SimpleNamespace(CONFIG_MAPPING=configs),
++    )
++    monkeypatch.setitem(
++        sys.modules, "vllm.model_executor.models", SimpleNamespace(ModelRegistry=registry)
++    )
++    return configs, registry
++
++
++@pytest.fixture
++def native(monkeypatch: pytest.MonkeyPatch) -> NativeRegistries:
++    monkeypatch.setattr(contracts, "MODEL_REGISTRY", {})
++    monkeypatch.setattr(contracts.GRModelRegistry, "_routes", {})
++    monkeypatch.setattr(providers, "_initialized", {})
++    return _native_registries(monkeypatch)
++
++
++@pytest.mark.l1
++def test_install_only_selected_registration_and_reject_replacement(
++    native: NativeRegistries,
++) -> None:
++    configs, registry = native
++    contracts.MODEL_REGISTRY["unrelated"] = contracts.ModelRegistration(object, {})
++    register()
++    register()
++    assert configs == {"sample_rank": SampleConfig}
++    registry.register_model.assert_called_once_with("SampleRanker", "sample:Model")
++    other = contracts.ModelRegistration(SampleConfig, {"SampleRanker": "other:Model"})
++    with pytest.raises(ValueError, match="conflicting model"):
++        contracts.register_ranking_model("sample_rank", registration=other, route=ROUTE)
++    assert contracts.MODEL_REGISTRY["sample_rank"] == REGISTRATION
++    assert contracts.GRModelRegistry._routes == {("sample_rank", "SampleRanker"): ROUTE}
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("conflict", ["route", "config", "model", "install"])
++def test_registration_failure_publishes_no_partial_routes(
++    native: NativeRegistries, conflict: str
++) -> None:
++    configs, registry = native
++    if conflict == "route":
++        contracts.GRModelRegistry.register("sample_rank", "Last", contracts.ModelRoute())
++    elif conflict == "config":
++        configs["sample_rank"] = object
++    elif conflict == "model":
++        registry.models["Last"] = SimpleNamespace(module_name="other", class_name="Model")
++    else:
++        registry.register_model.side_effect = RuntimeError("native failure")
++    before = contracts.GRModelRegistry._routes.copy()
++    registration = contracts.ModelRegistration(
++        SampleConfig, {"First": "sample:Model", "Last": "sample:Model"}
++    )
++    with pytest.raises((ValueError, RuntimeError), match="conflict|Conflicting|native failure"):
++        contracts.register_ranking_model("sample_rank", registration=registration, route=ROUTE)
++    assert contracts.MODEL_REGISTRY == {}
++    assert contracts.GRModelRegistry._routes == before
++    if conflict != "install":
++        registry.register_model.assert_not_called()
++        assert SampleConfig not in configs.values()
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("registered", [False, True], ids=["before", "after"])
++@pytest.mark.parametrize("mode", [None, "generation"])
++@pytest.mark.parametrize(
++    "family,fields",
++    [
++        pytest.param("qwen3", {"architectures": None}, id="native-null"),
++        pytest.param("sample_rank", {}, id="omitted"),
++        pytest.param("sample_rank", {"architectures": None}, id="null"),
++        pytest.param("sample_rank", {"architectures": ["SampleRanker"]}, id="exact"),
++    ],
++)
++def test_native_mode_skips_provider_even_after_registration(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    native: NativeRegistries,
++    family: str,
++    fields: dict[str, object],
++    mode: str | None,
++    registered: bool,
++) -> None:
++    if registered:
++        register()
++    config: dict[str, object] = {"model_type": family, **fields}
++    if mode is not None:
++        config["mode_type"] = mode
++    (tmp_path / "config.json").write_text(json.dumps(config))
++    discover = Mock(side_effect=AssertionError("unexpected provider discovery"))
++    monkeypatch.setattr(providers.metadata, "entry_points", discover)
++    assert providers.ensure_ranking_provider(config) is None
++    ensure = Mock(side_effect=AssertionError("unexpected ranking bootstrap"))
++    monkeypatch.setattr("vllm_gr.entrypoints.router.ensure_ranking_provider", ensure)
++    monkeypatch.setattr(providers, "ensure_ranking_provider", ensure)
++    assert resolve_model_route(tmp_path) == (family, contracts.ModelRoute())
++    assert not contracts.ranking_model_requested_from_config(config)
++    assert providers.ensure_provider_before_native_config(SimpleNamespace(model=tmp_path)) is None
++    resolved = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(**config)))
++    providers.ensure_provider_from_vllm_config(resolved)
++    assert not contracts.ranking_gr_model(resolved)
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("registered", [False, True], ids=["before", "after"])
++@pytest.mark.parametrize("fields", [{}, {"architectures": None}], ids=["omitted", "null"])
++def test_ranking_requires_architecture(
++    native: NativeRegistries, fields: dict[str, object], registered: bool
++) -> None:
++    if registered:
++        register()
++    config = {"model_type": "sample_rank", "mode_type": "ranking", **fields}
++    with pytest.raises(ValueError, match="architecture"):
++        contracts.GRModelRegistry.resolve(config)
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("content", [b"model_type: native\n", b"\xff\xfe"], ids=["yaml", "binary"])
++def test_native_bootstrap_defers_custom_formats(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
++) -> None:
++    path = tmp_path / "model.config"
++    path.write_bytes(content)
++    discover = Mock()
++    monkeypatch.setattr(providers, "ensure_ranking_provider", discover)
++    args = SimpleNamespace(hf_config_path=path, config_format="custom")
++    assert providers.ensure_provider_before_native_config(args) is None
++    discover.assert_not_called()
++
++
++@pytest.mark.l1
++def test_native_bootstrap_uses_effective_mode(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
++) -> None:
++    entry = SimpleNamespace(name="sample_rank", load=Mock(return_value=register))
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [entry])
++    path = tmp_path / "config.json"
++    config = dict(model_type="sample_rank", architectures=["SampleRanker"])
++    path.write_text(json.dumps(config))
++    args = SimpleNamespace(hf_config_path=path, hf_overrides={"mode_type": "ranking"})
++    with pytest.raises(ValueError, match="explicitly declare"):
++        providers.ensure_provider_before_native_config(args)
++    assert entry.load.call_count == 0
++    path.write_text(json.dumps(dict(config, mode_type="ranking")))
++    assert providers.ensure_provider_before_native_config(SimpleNamespace(hf_config_path=path)) == (
++        "sample_rank",
++        "SampleRanker",
++    )
++    args.hf_overrides = {"mode_type": "generation"}
++    assert providers.ensure_provider_before_native_config(args) is None
++    assert resolve_model_route(tmp_path) == ("sample_rank", ROUTE)
++    entry.load.assert_called_once()
++
++
++@pytest.mark.l1
++def test_load_only_exact_match_and_propagate_failures(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
++) -> None:
++    entry = SimpleNamespace(name="sample_rank", load=Mock(side_effect=ImportError("broken")))
++    entries = [entry]
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: entries)
++
++    def resolve(family: str, names: object) -> contracts.ModelRoute:
++        config = dict(model_type=family, architectures=names, mode_type="ranking")
++        (tmp_path / "config.json").write_text(json.dumps(config))
++        return resolve_model_route(tmp_path)[1]
++
++    with pytest.raises(ValueError, match="mode_type"):
++        resolve("sample", ["Native"])
++    for family, names in [(" sample_rank", ["X"]), ("sample_rank", [" X"]), ("sample_rank", "X")]:
++        with pytest.raises(ValueError):
++            resolve(family, names)
++    with pytest.raises(ValueError, match="one architecture"):
++        resolve("sample_rank", None)
++    entries.append(entry)
++    with pytest.raises(RuntimeError, match="Multiple"):
++        resolve("sample_rank", ["X"])
++    entry.load.assert_not_called()
++    entries.pop()
++    with pytest.raises(ImportError, match="broken"):
++        resolve("sample_rank", ["X"])
++    entry.load.side_effect = None
++    with pytest.raises(RuntimeError, match="did not register"):
++        resolve("sample_rank", ["X"])
++    entry.load.return_value = register
++    with pytest.raises(ValueError, match="architectures"):
++        resolve("sample_rank", ["X"])
++    model = SimpleNamespace(
++        hf_config=SimpleNamespace(
++            mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker", "X"]
++        )
++    )
++    with pytest.raises(ValueError, match="one architecture"):
++        providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
++    model.architecture = "SampleRanker"
++    providers.ensure_provider_from_vllm_config(SimpleNamespace(model_config=model))
++
++
++@pytest.mark.l1
++def test_retry_after_provider_raises_after_registration(
++    monkeypatch: pytest.MonkeyPatch, native: NativeRegistries
++) -> None:
++    def initialize() -> None:
++        register()
++        if broken:
++            raise RuntimeError("initialization failed")
++
++    broken = True
++    entry = SimpleNamespace(name="sample_rank", load=Mock(return_value=initialize))
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [entry])
++    config = {
++        "mode_type": "ranking",
++        "model_type": "sample_rank",
++        "architectures": ["SampleRanker"],
++    }
++    for _ in range(2):
++        with pytest.raises(RuntimeError, match="initialization failed"):
++            providers.ensure_ranking_provider(config)
++    broken = False
++    for _ in range(2):
++        assert providers.ensure_ranking_provider(config) == ("sample_rank", "SampleRanker")
++    assert entry.load.call_count == 3
++    native[1].register_model.assert_called_once()
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("binding", ["config", "model"])
++def test_cached_provider_rechecks_native_ownership(
++    monkeypatch: pytest.MonkeyPatch, native: NativeRegistries, binding: str
++) -> None:
++    configs, registry = native
++    entry = SimpleNamespace(name="sample_rank", load=Mock(return_value=register))
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [entry])
++    config = dict(mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker"])
++    for _ in range(2):
++        assert providers.ensure_ranking_provider(config) == ("sample_rank", "SampleRanker")
++    if binding == "config":
++        configs["sample_rank"] = object
++    else:
++        registry.models["SampleRanker"] = SimpleNamespace(module_name="other", class_name="Other")
++    with pytest.raises(RuntimeError, match="Conflicting Transformers|Conflicting vLLM"):
++        providers.ensure_ranking_provider(config)
++    entry.load.assert_called_once()
++    registry.register_model.assert_called_once()
++
++
++@pytest.mark.l1
++def test_missing_provider_is_fatal_for_selected_worker(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [])
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(hf_config=SampleConfig()),
++        parallel_config=SimpleNamespace(worker_cls=providers.RANKING_WORKER),
++    )
++    with pytest.raises(RuntimeError, match="Missing ranking provider"):
++        providers.ensure_provider_from_vllm_config(config)
++    config.parallel_config.worker_cls = "native.Worker"
++    providers.ensure_provider_from_vllm_config(config)
++
++
++def _check_worker_metadata(state_cls: type, model_config: Any) -> None:
++    import numpy as np
++
++    adapter = Mock(pooling_task="token_classify")
++    adapter.parse_request.side_effect = lambda config, tokens, extra: extra["uid"]
++    adapter.batch_inputs.return_value = {}
++    state = state_cls(
++        model=SimpleNamespace(ranking_worker_adapter=adapter), model_config=model_config
++    )
++    for index, key in enumerate(("A", "B")):
++        params = SimpleNamespace(task="token_classify", extra_kwargs={"uid": 10 + index})
++        state.add_request(
++            index,
++            SimpleNamespace(
++                req_id=key,
++                pooling_params=params,
++                sampling_params=None,
++                prompt_token_ids=[4, 7],
++                prefill_token_ids=[4, 7],
++                prompt_embeds=None,
++                num_computed_tokens=0,
++            ),
++        )
++    batch = SimpleNamespace(
++        req_ids=["B", "A"],
++        num_tokens=4,
++        query_start_loc_np=np.array([0, 2, 4]),
++        num_scheduled_tokens=np.array([2, 2]),
++        num_computed_tokens_np=np.array([0, 0]),
++        prefill_len_np=np.array([2, 2]),
++    )
++    state.prepare_inputs(batch, None)
++    adapter.batch_inputs.assert_called_once_with([11, 10], (0, 2, 4))
++    dummy = SimpleNamespace(req_ids=["profile"], prefill_len_np=np.zeros(1))
++    for name in ("input_ids", "positions", "inputs_embeds", "intermediate_tensors"):
++        adapter.batch_inputs.return_value = {name: object()}
++        adapter.dummy_inputs.return_value = {name: object()}
++        with pytest.raises(ValueError, match="cannot overwrite"):
++            state.prepare_inputs(batch, None)
++        with pytest.raises(ValueError, match="cannot overwrite"):
++            state.prepare_inputs(dummy, SimpleNamespace(req_id_to_index={}))
++    adapter.batch_inputs.reset_mock()
++    adapter.batch_inputs.return_value = {}
++    batch.num_computed_tokens_np[0] = 1
++    with pytest.raises(ValueError, match="uncached prompt"):
++        state.prepare_inputs(batch, None)
++    batch.num_computed_tokens_np[0] = 0
++    state.remove_request("A")
++    with pytest.raises(ValueError, match="no registered pooling metadata"):
++        state.prepare_inputs(batch, None)
++    adapter.batch_inputs.assert_not_called()
++
++
++def _cold_start(path: Path, stage: str) -> None:
++    # A fresh interpreter per entry point. Stub only the external runtime boundaries.
++    sys.path.insert(0, str(path))
++    patch = pytest.MonkeyPatch()
++    configs, registry = _native_registries(patch)
++    model = SimpleNamespace(
++        hf_config=SampleConfig(), runner_type="pooling", model=str(path), max_model_len=8
++    )
++    parallel = SimpleNamespace(worker_cls=providers.RANKING_WORKER)
++    config = SimpleNamespace(
++        model_config=model,
++        parallel_config=parallel,
++        scheduler_config=SimpleNamespace(
++            scheduler_cls=None,
++            async_scheduling=False,
++            enable_chunked_prefill=False,
++            max_num_batched_tokens=8,
++        ),
++        cache_config=SimpleNamespace(enable_prefix_caching=False),
++    )
++
++    def check(*args: Any, **kwargs: Any) -> None:
++        assert configs == {"sample_rank": SampleConfig}
++        assert "SampleRanker" in registry.models
++
++    assert "sample_provider" not in sys.modules
++    assert not contracts.MODEL_REGISTRY
++    if stage in ("router", "ranker"):
++        from vllm_gr.entrypoints import ranking
++
++        patch.setattr(ranking, "RankingPoolingClient", Mock(return_value=Mock(model_config=model)))
++        ADAPTER.side_effect = lambda *args: Mock(validate_model=check)
++        frontend = ranking.GRModelRouter if stage == "router" else ranking.Ranker
++        discover = Mock(wraps=providers.ensure_ranking_provider)
++        patch.setattr("vllm_gr.entrypoints.router.ensure_ranking_provider", discover)
++        with frontend(path) as instance:
++            ranker = instance.engine if stage == "router" else instance
++            assert ranker.hf_config is model.hf_config
++            with pytest.raises(AttributeError):
++                ranker.hf_config = object()
++            ADAPTER.assert_called_once()
++            discover.assert_called_once()
++    elif stage in ("native", "gr"):
++        sys.modules["vllm.engine.arg_utils"] = Mock()
++        sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
++        sys.modules["vllm.platforms.cuda"] = Mock(CudaPlatform=object, CudaPlatformBase=object)
++        sys.modules["vllm.config.compilation"] = Mock()
++        from vllm_gr.engine import arg_utils
++        from vllm_gr.platforms.cuda.platform import CudaGRPlatform
++        from vllm_gr.v1.beam.admission import BeamLimits
++
++        def create(*args: Any) -> SimpleNamespace:
++            check()
++            return config
++
++        arg_utils.origin_create_engine_config = create
++        platform = CudaGRPlatform()
++        limits = BeamLimits("cuda", None, False, None, "v2", None, None)
++        patch.setattr(platform, "get_beam_limits", lambda config: limits)
++        patch.setattr(arg_utils, "get_current_gr_platform", lambda: platform)
++        default = "vllm.v1.worker.gpu_worker.Worker"
++        for requested, resolved, expected in [
++            ("auto", "auto", providers.RANKING_WORKER),
++            ("auto", default, providers.RANKING_WORKER),
++            ("custom.Worker", "custom.Worker", "custom.Worker"),
++            (default, default, default),
++            ("auto", "platform.Worker", "platform.Worker"),
++        ]:
++            parallel.worker_cls = resolved
++            args = SimpleNamespace(model="unused", hf_config_path=path, worker_cls=requested)
++            if stage == "gr":
++                args.model = str(path)
++                args.hf_config_path = None
++                args.additional_config = {"vllm_gr": {"gr": {}}}
++                config.additional_config = {}
++            arg_utils.create_engine_config(args)
++            assert parallel.worker_cls == expected
++        model.architecture = "Unexpected"
++        with pytest.raises(ValueError, match="Resolved model"):
++            arg_utils.create_engine_config(args)
++    elif stage == "core":
++        sys.modules["vllm.logger"] = Mock()
++        sys.modules["vllm.v1.engine"] = Mock()
++        from vllm_gr import platforms
++        from vllm_gr.v1.engine import engine_core_patch as core
++
++        platforms.get_current_gr_platform = Mock()
++        core._resolve_child_entrypoint = lambda platform: (check, None)
++
++        def use_gr_core(*args: Any) -> bool:
++            check()
++            return False
++
++        core._use_gr_core = use_gr_core
++        core.run_engine_core(vllm_config=config)
++    else:
++
++        class Worker:
++            def __init__(self, vllm_config: Any) -> None:
++                if stage == "worker":
++                    assert contracts.RankingModelMixin.get_model_state_cls() is RankingModelState
++                check()
++                self.vllm_config = vllm_config
++
++        sys.modules["vllm.v1.worker.gpu_worker"] = Mock(Worker=Worker)
++        if stage == "worker":
++
++            class NativeModelState(SimpleNamespace):
++                add_request = Mock()
++                remove_request = Mock()
++                prepare_inputs = Mock(return_value={})
++
++            sys.modules["vllm.logger"] = Mock()
++            sys.modules["vllm.v1.core.sched.output"] = Mock()
++            sys.modules["vllm.v1.worker.gpu.input_batch"] = Mock()
++            sys.modules["vllm.v1.worker.gpu.states"] = Mock()
++            sys.modules["vllm.v1.worker.gpu.model_states.default"] = Mock(
++                DefaultModelState=NativeModelState
++            )
++            from vllm_gr.v1.worker.cuda.worker import RankingWorker
++            from vllm_gr.v1.worker.ranking_v2 import RankingModelState
++
++            with pytest.raises(RuntimeError, match="not registered"):
++                contracts.RankingModelMixin.get_model_state_cls()
++            RankingWorker(vllm_config=config)
++            assert contracts.RankingModelMixin.get_model_state_cls() is RankingModelState
++            _check_worker_metadata(RankingModelState, model)
++        else:
++            sys.modules["vllm.logger"] = Mock()
++            from vllm_gr import platforms
++            from vllm_gr.v1.worker.cuda.worker import CudaGRWorker
++
++            platforms.install_gr_platform_on_worker = Mock()
++            CudaGRWorker(vllm_config=config)
++    check()
++    assert "sample_provider" in sys.modules
++    registry.register_model.assert_called_once()
++
++
++@pytest.mark.l3
++@pytest.mark.parametrize(
++    "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
++)
++def test_cold_start(tmp_path: Path, stage: str) -> None:
++    dist = tmp_path / "sample-1.0.dist-info"
++    dist.mkdir()
++    (dist / "entry_points.txt").write_text(
++        "[vllm_gr.ranking_providers]\nsample_rank = sample_provider:register\n"
++        "unrelated = missing_provider:register\n"
++    )
++    (tmp_path / "sample_provider.py").write_text(
++        "from tests.engine.test_ranking_providers import register\n"
++    )
++    (tmp_path / "config.json").write_text(
++        json.dumps(
++            dict(mode_type="ranking", model_type="sample_rank", architectures=["SampleRanker"])
++        )
++    )
++    child = multiprocessing.get_context("spawn").Process(target=_cold_start, args=(tmp_path, stage))
++    child.start()
++    child.join(60)
++    if child.is_alive():
++        child.kill()
++        child.join()
++    assert child.exitcode == 0
 diff --git a/tests/examples/ranking/test_hstu_pooling_gpu.py b/tests/examples/ranking/test_hstu_pooling_gpu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2335d983389777f4b697531340872eb9ccd6aa62
+index 0000000000000000000000000000000000000000..99e1c487856d2dbdbd18727d6ab60a8b04dff62a
 --- /dev/null
 +++ b/tests/examples/ranking/test_hstu_pooling_gpu.py
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -78,11 +620,12 @@ index 0000000000000000000000000000000000000000..2335d983389777f4b697531340872eb9
 +
 +
 +def _check_pooling(path: Path) -> None:
++    from tests.helpers.hstu_scores import select_candidate_scores
 +    from vllm_gr.entrypoints.ranking import Ranker, RankingRequest
 +    from vllm_gr.entrypoints.ranking.pooling import RankingPoolingClient
-+    from vllm_gr.models.adapters.hstu import HSTUFeatures, select_candidate_scores
++    from vllm_gr.models.adapters.hstu import HSTUFeatures
 +    from vllm_gr.models.config.hstu import HSTUConfig
-+    from vllm_gr.ranking_contracts import RankingPrompt
++    from vllm_gr.ranking.contracts import RankingPrompt
 +
 +    config = HSTUConfig.from_pretrained(path, local_files_only=True)
 +    first, second = config.action_weights[:2]
@@ -143,10 +686,10 @@ index 0000000000000000000000000000000000000000..2335d983389777f4b697531340872eb9
 +        ]
 diff --git a/tests/examples/ranking/test_offline_ranking.py b/tests/examples/ranking/test_offline_ranking.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a8679066234979b
+index 0000000000000000000000000000000000000000..fa7aa6ca2305e9ff7b5f46ef29e6627ca45be9b4
 --- /dev/null
 +++ b/tests/examples/ranking/test_offline_ranking.py
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,465 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -191,6 +734,23 @@ index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a867906
 +
 +
 +@pytest.mark.l1
++def test_csv_requires_closing_quote(tmp_path: Path) -> None:
++    dataset = tmp_path / "rows.csv"
++    truncated = 'user_id,video_id\n0,"[1,2]'
++    dataset.write_text(truncated, encoding="utf-8")
++    with pytest.raises(csv.Error):
++        example.load_example_request(
++            dataset, history_length=1, candidate_length=1, item_vocab_size=3
++        )
++    dataset.write_text(truncated + '"\n', encoding="utf-8")
++    row = example.load_example_request(
++        dataset, history_length=1, candidate_length=1, item_vocab_size=3
++    )
++    assert row.features.history == ((1, 0),)
++    assert row.candidate_ids == (2,)
++
++
++@pytest.mark.l1
 +def test_short_csv_never_reuses_history_as_candidates(tmp_path: Path) -> None:
 +    dataset = tmp_path / "short.csv"
 +    dataset.write_text('user_id,video_id\n7,"[11,12,13]"\n8,"[14,15]"\n', encoding="utf-8")
@@ -213,6 +773,8 @@ index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a867906
 +def _setup_benchmark(
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, development: bool = False
 +) -> tuple[MagicMock, Path]:
++    from vllm_gr.models.config.hstu import HSTUConfig
++
 +    # Two history pairs and two candidates use all six positions, no decode slot.
 +    config = {
 +        "model_type": "hstu",
@@ -250,6 +812,7 @@ index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a867906
 +    )
 +    monkeypatch.setattr(example, "configure_runtime", lambda: None)
 +    factory = MagicMock()
++    factory.return_value.__enter__.return_value.engine.hf_config = HSTUConfig.from_dict(config)
 +    monkeypatch.setattr(ranking, "GRModelRouter", factory)
 +    return factory, report
 +
@@ -313,6 +876,37 @@ index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a867906
 +    ]
 +    assert len(results) == 4
 +    assert all([item["position"] for item in result] == [1, 0] for result in results)
++
++
++@pytest.mark.l2
++def test_csv_report_fingerprints_ordered_request_contents(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    factory, report = _setup_benchmark(tmp_path, monkeypatch)
++    factory.return_value.__enter__.return_value.dispatch.side_effect = _score
++    dataset = tmp_path / "rows.csv"
++    index = sys.argv.index("--num-users")
++    sys.argv[index : index + 2] = ["--dataset", str(dataset), "--uids", "0,1"]
++
++    def fingerprint(items: str, actions: str) -> str:
++        with dataset.open("w", newline="", encoding="utf-8") as stream:
++            csv.writer(stream).writerows(
++                [
++                    ["user_id", "video_id", "action_weights"],
++                    [0, items, actions],
++                    [1, "[5,6,7,8]", "[]"],
++                ]
++            )
++        example.main()
++        digest = json.loads(report.read_text(encoding="utf-8"))["input_sha256"]
++        assert isinstance(digest, str) and len(digest) == 64
++        return digest
++
++    original = fingerprint("[1,2,3,4]", "[1,2]")
++    assert fingerprint("[1, 2, 3, 4, 5]", "[1,2,0]") == original
++    assert fingerprint("[2,1,3,4]", "[1,2]") != original
++    assert fingerprint("[1,2,3,4]", "[2,1]") != original
++    assert fingerprint("[1,2,4,3]", "[1,2]") != original
 +
 +
 +@pytest.mark.l2
@@ -464,6 +1058,38 @@ index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a867906
 +
 +
 +@pytest.mark.l2
++@pytest.mark.parametrize("capacity", [2**31 - 1, 2**31])
++def test_checkpoint_capacity_includes_contextual_token_before_startup(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: int
++) -> None:
++    factory, _ = _setup_benchmark(tmp_path, monkeypatch)
++    path = tmp_path / "config.json"
++    config = json.loads(path.read_text(encoding="utf-8"))
++    config["max_position_embeddings"] = capacity
++    path.write_text(json.dumps(config), encoding="utf-8")
++    with pytest.raises(ValueError, match="contextual token.*int32"):
++        example.main()
++    factory.assert_not_called()
++
++
++@pytest.mark.l2
++def test_oversized_override_rejected_before_request_allocation(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    factory, _ = _setup_benchmark(tmp_path, monkeypatch)
++    sys.argv[sys.argv.index("--num-users") + 1] = "1"
++    sys.argv[sys.argv.index("--history-length") + 1] = "0"
++    sys.argv[sys.argv.index("--candidate-length") + 1] = "500000000"
++    sys.argv.extend(["--max-model-len", "500000000"])
++    build = MagicMock()
++    monkeypatch.setattr(example, "build_synthetic_requests", build)
++    with pytest.raises(ValueError, match="--max-model-len .* exceeds checkpoint capacity"):
++        example.main()
++    build.assert_not_called()
++    factory.assert_not_called()
++
++
++@pytest.mark.l2
 +def test_two_user_table_checked_before_startup(
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 +) -> None:
@@ -529,12 +1155,47 @@ index 0000000000000000000000000000000000000000..616593829cf55731d5c379065a867906
 +    assert first.candidate_ids != second.candidate_ids
 +    assert second == example.build_synthetic_requests(num_users=1, uid_start=1, **kwargs)[0]
 +    assert all(action in (0, 1, 32, 33) for _, action in second.features.history)
+diff --git a/tests/helpers/hstu_scores.py b/tests/helpers/hstu_scores.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cadd9801cb92f2d4fe73da9e86fa0e4406e826c
+--- /dev/null
++++ b/tests/helpers/hstu_scores.py
+@@ -0,0 +1,29 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
++
++"""Build an HSTU forward layout for tests that supply synthetic token scores."""
++
++from collections.abc import Sequence
++
++import torch
++
++from vllm_gr.models.adapters.hstu import RankingBatch, _parameters
++
++
++def select_candidate_scores(
++    scores: torch.Tensor,
++    lengths: Sequence[int],
++    parameters: Sequence[object],
++) -> list[torch.Tensor]:
++    """Return views into this forward's fresh score tensor in execution order."""
++    offsets = [0]
++    counts = []
++    uids = []
++    for length, extra in zip(lengths, parameters, strict=True):
++        uid, count = _parameters(extra, length)
++        uids.append(uid)
++        counts.append(count)
++        offsets.append(offsets[-1] + length)
++    batch = RankingBatch(tuple(counts), tuple(uids), tuple(offsets))
++    pooled: list[torch.Tensor] = batch.pool(scores, lengths, parameters)
++    return pooled
 diff --git a/tests/tools/test_convert_hstu.py b/tests/tools/test_convert_hstu.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d45e94173
+index 0000000000000000000000000000000000000000..f7dc8497909380252e9ccbb10204676dd32e9bdf
 --- /dev/null
 +++ b/tests/tools/test_convert_hstu.py
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,836 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +# mypy: disallow_untyped_decorators=False
@@ -547,7 +1208,7 @@ index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d
 +import sys
 +from pathlib import Path
 +from typing import Any
-+from unittest.mock import patch
++from unittest.mock import Mock, patch
 +
 +import pytest
 +import torch
@@ -813,12 +1474,44 @@ index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d
 +        assert json.loads(weights.metadata()["synthetic_tables"]) == synthetic
 +        for name, rows in _TABLES.items():
 +            expected = (
-+                torch.empty(rows, 512).normal_(std=0.02, generator=generator)
++                torch.empty(rows, 512, dtype=torch.float32).normal_(std=0.02, generator=generator)
 +                if name in synthetic
 +                else dense[f"_{name}_embedding.weight"]
 +            )
 +            actual = weights.get_tensor(f"_embedding_collection._{name}_embedding.weight")
 +            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++
++
++@pytest.mark.l2
++@pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
++def test_seeded_tables_ignore_default_dtype(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_dtype: torch.dtype
++) -> None:
++    checkpoint = _checkpoint()
++    for name in _TABLES:
++        del checkpoint["dense_dict"][f"_{name}_embedding.weight"]
++    source = tmp_path / "source.pt"
++    torch.save(checkpoint, source)
++    reference, target = tmp_path / "reference", tmp_path / "converted"
++    previous = torch.get_default_dtype()
++    try:
++        torch.set_default_dtype(torch.float32)
++        _run_converter(source, reference, monkeypatch, "--allow-synthetic-tables")
++        torch.set_default_dtype(default_dtype)
++        _run_converter(source, target, monkeypatch, "--allow-synthetic-tables")
++    finally:
++        torch.set_default_dtype(previous)
++
++    with (
++        safe_open(reference / "model.safetensors", framework="pt") as expected,
++        safe_open(target / "model.safetensors", framework="pt") as actual,
++    ):
++        assert actual.metadata()["embedding_version"] == expected.metadata()["embedding_version"]
++        for name in _TABLES:
++            key = f"_embedding_collection._{name}_embedding.weight"
++            table = actual.get_tensor(key)
++            assert table.dtype == torch.float32
++            torch.testing.assert_close(table, expected.get_tensor(key), rtol=0, atol=0)
 +
 +
 +@pytest.mark.l3
@@ -848,15 +1541,27 @@ index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d
 +
 +
 +@pytest.mark.l2
-+def test_automatic_version_hashes_the_loaded_file(
++def test_automatic_version_hashes_loaded_bytes_despite_in_place_rewrite(
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 +) -> None:
-+    with (
-+        patch.object(torch, "load", wraps=torch.load) as load,
-+        patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest,
-+    ):
-+        _convert(tmp_path, monkeypatch, _checkpoint())
-+    assert load.call_args.args[0] is digest.call_args.args[0]
++    source = tmp_path / "source.pt"
++    target = tmp_path / "converted"
++    checkpoint = _checkpoint()
++    torch.save(checkpoint, source)
++    version = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
++    load = torch.load
++
++    def rewrite_after_load(*args: Any, **kwargs: Any) -> Any:
++        loaded = load(*args, **kwargs)
++        checkpoint["dense_dict"]["_item_embedding.weight"].fill_(9)
++        torch.save(checkpoint, source)
++        return loaded
++
++    monkeypatch.setattr(torch, "load", rewrite_after_load)
++    _run_converter(source, target, monkeypatch)
++    with safe_open(target / "model.safetensors", framework="pt") as weights:
++        assert weights.get_tensor("_embedding_collection._item_embedding.weight")[0, 0] == 1
++        assert weights.metadata()["embedding_version"] == version
 +
 +
 +@pytest.mark.l2
@@ -1137,6 +1842,120 @@ index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d
 +
 +
 +@pytest.mark.l3
++def test_offline_report_uses_checkpoint_republished_before_router_startup(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from examples.offline_inference.ranking import offline_ranking as example
++    from vllm_gr.entrypoints import ranking, router
++    from vllm_gr.models.adapters.hstu import HSTUInputAdapter
++    from vllm_gr.models.config.hstu import HSTUConfig
++    from vllm_gr.ranking.contracts import GRModelRegistry, ModelRoute
++
++    directory = _convert(tmp_path, monkeypatch, _checkpoint(), "--embedding-version", "A")
++    report = tmp_path / "report.json"
++    monkeypatch.setattr(example, "configure_runtime", lambda: None)
++    monkeypatch.setattr("vllm_gr.platforms.npu_platform_plugin", lambda: None)
++    monkeypatch.setattr(router, "ensure_ranking_provider", lambda config: None)
++    route = ModelRoute("ranking", HSTUInputAdapter, "token_classify")
++    monkeypatch.setitem(GRModelRegistry._routes, ("hstu", "HSTUForCausalLM"), route)
++    client = Mock()
++    client.model_config.model = str(directory)
++    client.model_config.max_model_len = 8192
++    client.encode.return_value = [torch.ones(4, 1, dtype=torch.float32)]
++    monkeypatch.setattr(ranking, "RankingPoolingClient", Mock(return_value=client))
++
++    def republish(**kwargs: Any) -> router.GRModelRouter:
++        checkpoint = _checkpoint()
++        checkpoint["dense_dict"]["_item_embedding.weight"] = torch.ones(26, 512)
++        del checkpoint["dense_dict"]["_user_embedding.weight"]
++        _convert(
++            tmp_path,
++            monkeypatch,
++            checkpoint,
++            "--embedding-version",
++            "B",
++            "--item-vocab-size",
++            "26",
++            "--allow-synthetic-tables",
++        )
++        client.model_config.hf_config = HSTUConfig.from_pretrained(str(directory))
++        return router.GRModelRouter(**kwargs)
++
++    monkeypatch.setattr(ranking, "GRModelRouter", republish)
++    monkeypatch.setattr(
++        sys,
++        "argv",
++        [
++            "offline_ranking",
++            "--model-path",
++            str(directory),
++            "--allow-synthetic-tables",
++            "--num-users",
++            "1",
++            "--history-length",
++            "0",
++            "--candidate-length",
++            "4",
++            "--runs",
++            "1",
++            "--output-json",
++            str(report),
++        ],
++    )
++    example.main()
++    data = json.loads(report.read_text(encoding="utf-8"))
++    assert data["embedding_version"] == "B"
++    assert data["synthetic_tables"] == ["user"]
++    expected = example.build_synthetic_requests(
++        num_users=1, seed=data["seed"], history_length=0, candidate_length=4, item_vocab_size=26
++    )
++    assert tuple(client.encode.call_args.args[0][0].token_ids) == expected[0].candidate_ids
++
++
++@pytest.mark.l2
++@pytest.mark.parametrize("capacity", [2**31 - 1, 2**31])
++def test_contextual_token_must_fit_int32_before_publication(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    capsys: pytest.CaptureFixture[str],
++    capacity: int,
++) -> None:
++    with patch.object(converter, "_write_checkpoint") as publish, pytest.raises(SystemExit) as exc:
++        _convert(tmp_path, monkeypatch, _checkpoint(), "--max-seq-len", str(capacity))
++    assert exc.value.code == 2
++    assert (
++        "--max-seq-len plus the contextual token must fit signed int32" in capsys.readouterr().err
++    )
++    publish.assert_not_called()
++
++
++@pytest.mark.l2
++def test_invalid_user_table_prevents_synthetic_item_allocation(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    checkpoint = _checkpoint()
++    del checkpoint["dense_dict"]["_item_embedding.weight"]
++    with (
++        patch.object(torch, "load", return_value=checkpoint),
++        patch.object(torch, "empty", side_effect=AssertionError("unexpected allocation")) as empty,
++        patch.object(converter, "_write_checkpoint") as publish,
++        pytest.raises(ValueError, match="user_embedding.*shape.*--user-vocab-size 8"),
++    ):
++        _convert(
++            tmp_path,
++            monkeypatch,
++            checkpoint,
++            "--allow-synthetic-tables",
++            "--item-vocab-size",
++            "100000000",
++            "--user-vocab-size",
++            "8",
++        )
++    empty.assert_not_called()
++    publish.assert_not_called()
++
++
++@pytest.mark.l3
 +def test_converted_checkpoint_describes_raw_pooling_tokens(
 +    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 +) -> None:
@@ -1213,3 +2032,35 @@ index 0000000000000000000000000000000000000000..8e401b1fb1b14aa0b3f0e249aac4ce7d
 +    with pytest.raises(ValueError, match=error):
 +        _convert(tmp_path, monkeypatch, checkpoint, "--embedding-version", "train-15")
 +    assert not (tmp_path / "converted").exists()
+diff --git a/tests/v1/engine/test_inproc_engine_client.py b/tests/v1/engine/test_inproc_engine_client.py
+index d196f7f9d9904692dc1e3d5e33ae25661179b705..c85783a15fd1d5a3400e6990a50a8cc7913cfab9 100644
+--- a/tests/v1/engine/test_inproc_engine_client.py
++++ b/tests/v1/engine/test_inproc_engine_client.py
+@@ -478,22 +478,23 @@ def test_frontend_rollback_on_admission_error(admission: bool) -> None:
+
+     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+     from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
+
++    error = GRAdmissionError("beam only") if admission else ValueError("other error")
++
+     def reject(request: Any) -> None:
+-        if admission:
+-            raise GRAdmissionError("beam only")
+-        raise ValueError("other error")
++        raise error
+
+     apply_async_llm_patches()
+     engine = object.__new__(LLMEngine)
+     engine.output_processor = _output_processor()
+     engine.input_processor = _input_processor()
+     engine.vllm_config = engine.input_processor.vllm_config
+     engine.engine_core = SimpleNamespace(add_request=reject)
+     request = _ordinary_request()
+-    with pytest.raises(ValueError, match="beam only" if admission else "other error"):
++    with pytest.raises(ValueError, match="beam only" if admission else "other error") as exc:
+         engine.add_request(request.request_id, request, request.sampling_params)
++    assert exc.value is error
+     assert _frontend_state(engine.output_processor) == ((0, 0, 0) if admission else (1, 1, 0))
+
+
+ pytestmark = pytest.mark.cpu_test
