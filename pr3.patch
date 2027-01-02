@@ -1291,10 +1291,10 @@ index afb4f7662c071f73cb8a661c42c75c758c08a2d7..ba15dca3cfccbc12a9ea12ee46448728
 
 diff --git a/vllm_gr/ranking_contracts.py b/vllm_gr/ranking_contracts.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ff83bdf17eae5c3774465533c9fd69899ebd314
+index 0000000000000000000000000000000000000000..85dbafae614441f8fa9d584a35d5e96427076628
 --- /dev/null
 +++ b/vllm_gr/ranking_contracts.py
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,360 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 +
@@ -1483,7 +1483,12 @@ index 0000000000000000000000000000000000000000..6ff83bdf17eae5c3774465533c9fd698
 +    @classmethod
 +    def resolve(cls, config: Mapping[str, object]) -> ModelRoute:
 +        family = config.get("model_type")
-+        names = validate_architectures(config.get("architectures", []))
++        architectures = config.get("architectures")
++        if architectures is None:
++            if config.get("mode_type") == "ranking":
++                raise ValueError("ranking requires one architecture")
++            return _NATIVE_ROUTE
++        names = validate_architectures(architectures)
 +        if isinstance(family, str) and len(names) == 1:
 +            route = cls._routes.get((family, names[0]))
 +            if route is not None:

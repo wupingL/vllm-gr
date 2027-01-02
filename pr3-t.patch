@@ -42,7 +42,7 @@ index 79456a4809a21285abe826a9dddced341d16bb41..2178368d43be880d21bbfbd536ef66c0
      key: l2-gpu-kernels
      depends_on: upload-ready-pipeline
 diff --git a/tests/engine/test_ranking_providers.py b/tests/engine/test_ranking_providers.py
-index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301fcbc60dae 100644
+index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..a1f2e2ede18685506fb22f61e4d2e00b198e3db7 100644
 --- a/tests/engine/test_ranking_providers.py
 +++ b/tests/engine/test_ranking_providers.py
 @@ -1,12 +1,15 @@
@@ -113,23 +113,34 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
      configs, registry = native
      if conflict == "route":
          contracts.GRModelRegistry.register("sample_rank", "Last", contracts.ModelRoute())
-@@ -103,12 +113,62 @@ def test_registration_failure_publishes_no_partial_routes(native, conflict):
+@@ -103,12 +113,86 @@ def test_registration_failure_publishes_no_partial_routes(native, conflict):
 
 
  @pytest.mark.l1
 -def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, native):
++@pytest.mark.parametrize("registered", [False, True], ids=["before", "after"])
 +@pytest.mark.parametrize("mode", [None, "generation"])
-+@pytest.mark.parametrize("family,names", [("qwen3", None), ("sample_rank", ["SampleRanker"])])
++@pytest.mark.parametrize(
++    "family,fields",
++    [
++        pytest.param("qwen3", {"architectures": None}, id="native-null"),
++        pytest.param("sample_rank", {}, id="omitted"),
++        pytest.param("sample_rank", {"architectures": None}, id="null"),
++        pytest.param("sample_rank", {"architectures": ["SampleRanker"]}, id="exact"),
++    ],
++)
 +def test_native_mode_skips_provider_even_after_registration(
 +    tmp_path: Path,
 +    monkeypatch: pytest.MonkeyPatch,
 +    native: NativeRegistries,
 +    family: str,
-+    names: list[str] | None,
++    fields: dict[str, object],
 +    mode: str | None,
++    registered: bool,
 +) -> None:
-+    register()
-+    config: dict[str, object] = {"model_type": family, "architectures": names}
++    if registered:
++        register()
++    config: dict[str, object] = {"model_type": family, **fields}
 +    if mode is not None:
 +        config["mode_type"] = mode
 +    (tmp_path / "config.json").write_text(json.dumps(config))
@@ -145,6 +156,19 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
 +    resolved = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(**config)))
 +    providers.ensure_provider_from_vllm_config(resolved)
 +    assert not contracts.ranking_gr_model(resolved)
++
++
++@pytest.mark.l1
++@pytest.mark.parametrize("registered", [False, True], ids=["before", "after"])
++@pytest.mark.parametrize("fields", [{}, {"architectures": None}], ids=["omitted", "null"])
++def test_ranking_requires_architecture(
++    native: NativeRegistries, fields: dict[str, object], registered: bool
++) -> None:
++    if registered:
++        register()
++    config = {"model_type": "sample_rank", "mode_type": "ranking", **fields}
++    with pytest.raises(ValueError, match="architecture"):
++        contracts.GRModelRegistry.resolve(config)
 +
 +
 +@pytest.mark.l1
@@ -178,7 +202,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
          config = dict(model_type=family, architectures=names, mode_type="ranking")
          (tmp_path / "config.json").write_text(json.dumps(config))
          return resolve_model_route(tmp_path)[1]
-@@ -118,6 +178,8 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
+@@ -118,6 +202,8 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
      for family, names in [(" sample_rank", ["X"]), ("sample_rank", [" X"]), ("sample_rank", "X")]:
          with pytest.raises(ValueError):
              resolve(family, names)
@@ -187,7 +211,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
      entries.append(entry)
      with pytest.raises(RuntimeError, match="Multiple"):
          resolve("sample_rank", ["X"])
-@@ -143,7 +205,34 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
+@@ -143,7 +229,34 @@ def test_load_only_exact_match_and_propagate_failures(tmp_path, monkeypatch, nat
 
 
  @pytest.mark.l1
@@ -223,7 +247,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
      monkeypatch.setattr(providers.metadata, "entry_points", lambda *, group: [])
      config = SimpleNamespace(
          model_config=SimpleNamespace(hf_config=SampleConfig()),
-@@ -155,7 +244,7 @@ def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
+@@ -155,7 +268,7 @@ def test_missing_provider_is_fatal_for_selected_worker(monkeypatch):
      providers.ensure_provider_from_vllm_config(config)
 
 
@@ -232,7 +256,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
      # A fresh interpreter per entry point. Stub only the external runtime boundaries.
      sys.path.insert(0, str(path))
      patch = pytest.MonkeyPatch()
-@@ -164,7 +253,7 @@ def _cold_start(path, stage):
+@@ -164,7 +277,7 @@ def _cold_start(path, stage):
      parallel = SimpleNamespace(worker_cls=providers.RANKING_WORKER)
      config = SimpleNamespace(model_config=model, parallel_config=parallel)
 
@@ -241,7 +265,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
          assert configs == {"sample_rank": SampleConfig}
          assert "SampleRanker" in registry.models
 
-@@ -181,18 +270,20 @@ def _cold_start(path, stage):
+@@ -181,18 +294,20 @@ def _cold_start(path, stage):
      elif stage in ("native", "gr"):
          sys.modules["vllm.engine.arg_utils"] = Mock()
          sys.modules["vllm.platforms.interface"] = Mock(Platform=object)
@@ -267,7 +291,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
          patch.setattr(arg_utils, "get_current_gr_platform", lambda: platform)
          default = "vllm.v1.worker.gpu_worker.Worker"
          for requested, resolved, expected in [
-@@ -220,12 +311,17 @@ def _cold_start(path, stage):
+@@ -220,12 +335,17 @@ def _cold_start(path, stage):
 
          platforms.get_current_gr_platform = Mock()
          core._resolve_child_entrypoint = lambda platform: (check, None)
@@ -287,7 +311,7 @@ index 19b1c9002c1ad180aba037b53b7723e42a3f48ba..77f86742b5f2c0fdbcab477490a6301f
                  check()
                  self.vllm_config = vllm_config
 
-@@ -250,7 +346,7 @@ def _cold_start(path, stage):
+@@ -250,7 +370,7 @@ def _cold_start(path, stage):
  @pytest.mark.parametrize(
      "stage", ["router", "ranker", "native", "gr", "core", "worker", "gr_worker"]
  )
