@@ -11,7 +11,7 @@ reuses the fused attention parameters captured for every layer.
 
 A capture shape `(T, B)` reserves `T` token slots for exactly `B` requests, so
 each request gets `T / B` slots. The
-[Ascend V2 graph manager](../../../vllm_gr/platforms/npu/acl_graph.py)
+[Ascend V2 graph manager](../../../vllm_ascend_native/graph/manager.py)
 selects the smallest captured BSND shape that satisfies both conditions:
 
 - `B` equals the batch's request count. A `(512, 4)` capture cannot serve two
@@ -47,7 +47,8 @@ this Prefill.
 | A prompt has computed tokens, or no BSND shape fits | Skip BSND and try the TND graph. |
 | A TND bucket fits the scheduled tokens, the padded KV length stays within the capture's KV bound, and the block table fits the capture | Replay the TND graph. |
 | The batch exceeds the captured request limit | Skip BSND and every TND bucket; both layouts share the graph manager's `max_batch` limit. |
-| A User-history KV Prefill reaches replay | Bypass BSND even on a cold miss and replay only a TND capture whose token bucket exactly matches the scheduled token count. |
+| A User-history KV Prefill is admitted | Bypass BSND. Admission requires exact TND captures for the scheduled token counts. Cold fills and ordinary `reuse` replay the exact bucket. |
+| A repeated User-history KV `populate` qualifies for suffix replay | The physical graph can be larger than the suffix. For example, an 8-token suffix can replay on a 64-row graph. Padding writes go to private scratch slots. |
 | A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
 | An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
 | A BF16 prefix hit matches a configured cached shape and only the TND padding exceeds the KV bound | Replay the exact per-request BNSD graph. |
@@ -147,7 +148,7 @@ exercise User-history KV on a real device with OneRec.
 
 | File | Responsibility |
 | --- | --- |
-| [Native graph manager](../../../vllm_gr/platforms/npu/acl_graph.py) | Selects shapes, captures buffers and compacts replay output. |
-| [Ascend model runner](../../../vllm_gr/platforms/npu/model_runner.py) | Runs Prefill and enforces the replay policy for User-history KV. |
+| [Prefill graphs](../../../vllm_ascend_native/graph/prefill.py) | Selects shapes, captures buffers and compacts replay output. |
+| [Ascend model runner](../../../vllm_ascend_native/worker/model_runner.py) | Runs Prefill and enforces the replay policy for User-history KV. |
 | [Packaged configuration](../../../vllm_gr/config/default_config.yaml) | Defines Prefill buckets and BSND settings. |
 | [Ascend Decode execution](npu_decode_execution.md) | Describes how beams consume the prompt pages after Prefill. |

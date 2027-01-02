@@ -54,13 +54,14 @@ def uploader(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         (b"vllm_gr/v1/attention/backends/beam_short_suffix.py", {"cuda"}),
         (b"vllm_gr/v1/attention/backends/beam_short_suffix_fa2.py", {"cuda"}),
         (b"vllm_gr/v1/attention/backends/beam_prefix_kernels.py", {"cuda"}),
-        (b"vllm_gr/platforms/npu/model_runner.py", {"npu"}),
-        (b"vllm_gr/platforms/npu/ops/beam_kernel.py", {"npu"}),
+        (b"vllm_gr/platforms/npu/gr/worker.py", {"npu"}),
+        (b"vllm_ascend_native/worker/model_runner.py", {"npu"}),
+        (b"vllm_ascend_native/ops/triton/beam_kernel.py", {"npu"}),
         (b"tools/npu/build_xllm_binding.py", {"npu"}),
         (b"vllm_gr/v1/worker/musa/worker.py", set()),
         (b"vllm_gr/engine_extra/startup.py", set()),
         (b"tests/v1/engine/test_engine.py", set()),
-        (b"vllm_gr/platforms/npu/README.md", set()),
+        (b"vllm_ascend_native/README.md", set()),
     ],
 )
 def test_runtime_paths(uploader: dict[str, Any], path: bytes, expected: set[str]) -> None:
@@ -71,9 +72,15 @@ def test_runtime_paths(uploader: dict[str, Any], path: bytes, expected: set[str]
     ("diff", "expected"),
     [
         (b"M\0tests/test_other.py\0", set()),
+        (b"M\0docker/Dockerfile.ci\0", set()),
+        (b"M\0docker/Dockerfile.npu.ci\0", set()),
+        (b"M\0requirements/common.txt\0", set()),
+        (b"M\0tests/baseline/beam_v1_recall_gpu.json\0", set()),
+        (b"M\0vllm_gr/config/default_config.yaml\0", {CUDA, NPU}),
+        (b"M\0vllm_gr/constraints/table.py\0", {CUDA, NPU}),
         (b"D\0vllm_gr/ops/cuda/a.py\0A\0docs/a.md\0", {CUDA}),
         (b"M\0vllm_gr/platforms/npu/a.py\0M\0vllm_gr/platforms/npu/b.py\0", {NPU}),
-        (b"D\0vllm_gr/ops/cuda/a.py\0A\0vllm_gr/platforms/npu/ops/a.py\0", {CUDA, NPU}),
+        (b"D\0vllm_gr/ops/cuda/a.py\0A\0vllm_ascend_native/ops/a.py\0", {CUDA, NPU}),
         (b"M\0vllm_gr/v1/core/sched/scheduler_patch.py\0", {CUDA, NPU}),
         (b"M\0truncated", {CUDA, NPU}),
     ],
@@ -92,6 +99,8 @@ def test_bootstrap_upload(
     assert run.call_args.args[0] == ["buildkite-agent", "pipeline", "upload"]
     steps = yaml.safe_load(run.call_args.kwargs["input"])["steps"]
     baseline = yaml.safe_load(path.read_text())["steps"]
+    presets = yaml.safe_load(uploader["HARDWARE_PATH"].read_text())["mirror_hardwares"]
+    uploader["expand_steps"](baseline, presets)
     assert [s for s in steps if s.get("key") not in expected] == baseline
     jobs = {s["key"]: s for s in steps if "key" in s}
     assert len(steps) == len(baseline) + len(expected)

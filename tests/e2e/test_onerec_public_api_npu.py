@@ -243,7 +243,7 @@ class OneRecNPUGraphTestWorkerExtension:
         original = graph._replay_prefill
 
         def reject(*args: Any, **kwargs: Any) -> Any:
-            if kwargs.get("user_kv_prefill_tokens") is None:
+            if kwargs.get("user_kv_prefill") is None:
                 return original(*args, **kwargs)
             patcher.stop()
             return None
@@ -329,7 +329,7 @@ def _onerec_setup(
     }
 
     if graph:
-        from vllm_gr.platforms.npu.ops import xattention
+        from vllm_ascend_native.ops.xllm import xattention
 
         if not xattention.is_available():
             raise RuntimeError("XAttention operators are required for the Ascend Beam graph test")

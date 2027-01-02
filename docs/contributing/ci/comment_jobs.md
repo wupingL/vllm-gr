@@ -1,11 +1,36 @@
-# Run one Buildkite job from a PR comment
+# Run Buildkite jobs from a PR comment
 
-An authorized maintainer can post one line, for example
-`/ci-cuda l3-gpu-engine-entrypoint-startup` or `/ci-npu npu-decode-benchmark`.
-Use the exact case-sensitive command key in a Ready, Merge or Nightly file
-on main. Groups, ambiguous keys, extra test dependencies and conditions
-are unsupported. A run builds only that platform's image and executes one
-command with its usual hardware, timeout, retries and artifacts.
+Authorized maintainers can request one or more jobs in a single PR comment.
+Post one command per line, without Markdown fences or other text. Blank
+lines are ignored. For example, this requests one NPU job and two CUDA jobs.
+
+```text
+/ci-npu npu-decode-benchmark
+/ci-cuda l3-gpu-engine-entrypoint-startup
+/ci-cuda unit-tests
+```
+
+Use the exact, case-sensitive YAML `key` or `label` of a command step on
+`main`. For example, the following comment requests the same jobs by label.
+The CUDA Ready and Merge files both have a `Unit tests` step, so specify
+the tier with `ready/`, `merge/` or `nightly/` to resolve a duplicate name.
+
+```text
+/ci-npu NPU Decode benchmark (L4 - label_cond, interactive)
+/ci-cuda Engine Entrypoint Startup Test
+/ci-cuda ready/Unit tests
+```
+
+You can also copy the two generated Ready L3 labels directly from Buildkite.
+`/ci-cuda Ready L3: OneRec V1 Scheduler Test` selects `l3-gpu-onerec-v1-scheduler`,
+and `/ci-npu Ready L3: NPU Native E2E Test` selects `l3-npu-e2e`. Each refers
+to the original Merge job, so requesting both its label and key runs it once.
+
+Each platform resolves its own commands independently and builds one
+shared image. Repeating a job by key or label runs it once. Each job keeps
+its usual hardware, timeout, retries and artifacts. An unknown or ambiguous
+name, a group, or a job with extra dependencies or conditions prevents all
+uploads for that platform. A malformed command line fails both selectors.
 
 ## Operator setup
 
@@ -45,12 +70,38 @@ python3 -I "$$trusted/.buildkite/common/scripts/comment_job.py"
 
 The selector reads the [original webhook](https://buildkite.com/docs/pipelines/configure/build-meta-data)
 and matches its comment ID to `BUILDKITE_GITHUB_COMMENT_ID`. The trigger
-commit must match the checkout. Both child jobs check that SHA again
+commit must match the checkout. Every uploaded step checks that SHA again
 before running any script from the checkout. No step resolves a moving PR branch. A missing
 webhook, a changed checkout or an unrecognized command fails the
 comment build. Post a fresh command after updating the PR.
 
-Before opening access, try both commands on a test PR. Verify that each
+Choose the [Recall job key](benchmark_acceptance.md#recall-job-layout)
+for the desired level. For example, `/ci-npu l2-npu-decode-benchmark` runs
+video on Ready and `/ci-cuda l3-decode-benchmark` runs ad and product on Merge.
+The original keys `/ci-cuda decode-benchmark` and `/ci-npu npu-decode-benchmark`
+select Nightly with a 90-minute timeout. The previous labels `Decode benchmark`
+and `NPU Decode benchmark` also select these jobs.
+
+The older commands `/ci-cuda ready/decode-benchmark` and
+`/ci-npu ready/npu-decode-benchmark` select Ready on a tiered checkout.
+To run all five datasets on a tiered checkout, request the three jobs for
+that platform in one comment. For example, use these commands for CUDA.
+
+```text
+/ci-cuda l2-decode-benchmark
+/ci-cuda l3-decode-benchmark
+/ci-cuda decode-benchmark
+```
+
+On a checkout without the tier marker, the old Ready selectors and the
+unprefixed keys run the full L4 gate with the previous 360-minute timeout.
+Explicit L2 and L3 Recall selectors require a tiered checkout. On an older
+checkout the selector rejects them before upload and prints the full gate command.
+The NPU command also enables calibration when the pinned gate supports it
+and its separate Ascend baseline is missing.
+
+Before opening access, try the mixed comment above on a test PR. Verify
+that each platform builds one image and runs only its requested jobs. Check that each
 reports only its own status on the triggering commit and that a full
 build is still required. Test with an unlisted account and a conflicting
 head SHA. Neither should upload test jobs.

@@ -12,7 +12,7 @@ import regex as re
 import yaml
 
 from tests.helpers.native_platform import native_platform
-from vllm_gr.platforms.npu.gr_platform import AscendGRPlatform
+from vllm_gr.platforms.npu.gr.platform import AscendGRPlatform
 
 
 def _parameter_names(callable_obj: object) -> list[str]:
@@ -93,7 +93,11 @@ def test_common_and_selected_platform_patch_ownership_is_unique(
     assert core_ids.isdisjoint(backend_ids)
     for item in patches:
         for path in item["owner"].split(", "):
-            if " and " not in path and path.startswith("vllm_gr/") and path.endswith(".py"):
+            if (
+                " and " not in path
+                and path.startswith(("vllm_gr/", "vllm_ascend_native/"))
+                and path.endswith(".py")
+            ):
                 assert Path(path).is_file(), path
 
 
@@ -165,16 +169,14 @@ def test_user_pause_preserves_native_cache_and_admission_policy(mode: str) -> No
     from unittest.mock import Mock
 
     from vllm.v1.core.sched.interface import PauseState
-    from vllm.v1.engine import EngineCoreRequestType
     from vllm.v1.engine.core import CheckpointState, EngineShutdownState
     from vllm.v1.request import RequestStatus
 
     from tests.helpers.beam_requests import make_batch_request
     from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
-    from vllm_gr.v1.engine.wire import register_engine_core_request_types
+    from vllm_gr.v1.engine.wire import GRRequestType
 
-    register_engine_core_request_types()
     # Exercise native pause_generation, its idle callback and resume without a model.
     core = object.__new__(GREngineCoreProc)
     core._checkpoint_state = CheckpointState.RUNNING
@@ -214,7 +216,7 @@ def test_user_pause_preserves_native_cache_and_admission_policy(mode: str) -> No
         core.shutdown_state = EngineShutdownState.RUNNING
         core.output_queue = Queue()
         batch = make_batch_request()
-        core._handle_client_request(EngineCoreRequestType.SUBMIT_GR_SESSION, batch)
+        core._handle_client_request(GRRequestType.SUBMIT_GR_SESSION, batch)
         _, result = core.output_queue.get_nowait()
         (output,) = result.outputs
         assert output.request_id == batch.batch_id

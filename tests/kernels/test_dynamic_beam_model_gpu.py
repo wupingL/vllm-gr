@@ -130,6 +130,24 @@ def test_tiny_model_dynamic_decode(tmp_path):
     llm, _ = build_tiny_engine(tmp_path)
     with llm:
         legal = {(1, 2, 0), (1, 2, 1), (1, 4, 3), (3, 5, 1), (3, 5, 4)}
+        runner = (
+            llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+        )
+        graph = runner._beam_decode_graph
+        expected_shapes = (
+            {(shape.batch_size, shape.beam_width) for shape in graph._bindings}
+            if graph is not None
+            else set()
+        )
+        prior_captures = (
+            {
+                shape: id(next(iter(entries.values())).cudagraph)
+                for shape, entries in graph._registries.items()
+                if entries
+            }
+            if graph is not None
+            else {}
+        )
         for batch in (1, 2, 4, 1):
             prompts = [tokens_input([1, 4, 2] + [3] * i) for i in range(batch)]
             for widths in ([4, 2, 1], [1, 3, 4], [3, 3, 2], [4, 4, 4]):
@@ -142,9 +160,8 @@ def test_tiny_model_dynamic_decode(tmp_path):
                     temperature=0.0,
                 )
                 outputs = llm.beam_search(prompts, params, output_mode="full")
-                runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
                 graph = runner._beam_decode_graph
-                expected_shapes = {(batch, width) for width in widths[:-1]}
+                expected_shapes.update((batch, width) for width in widths[:-1])
                 assert {
                     (shape.batch_size, shape.beam_width) for shape in graph._bindings
                 } == expected_shapes
@@ -153,6 +170,9 @@ def test_tiny_model_dynamic_decode(tmp_path):
                     for shape, entries in graph._registries.items()
                     if entries
                 }
+                for shape, graph_id in prior_captures.items():
+                    assert captures[shape] == graph_id
+                prior_captures = captures
                 repeated = llm.beam_search(prompts, params, output_mode="full")
                 assert captures == {
                     shape: id(next(iter(entries.values())).cudagraph)

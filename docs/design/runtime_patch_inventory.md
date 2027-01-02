@@ -150,25 +150,20 @@ When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
 members alongside native requests. The finish and abort hooks release their
 queue usage before native admission statistics are published.
 
+When GR rejects an ordinary `ADD`, the native output processor converts
+`RequestError` into a `VLLMValidationError` for the matching async collector.
+For synchronous multiprocess generation (SyncMP), the native processor
+returns a finished `RequestOutput` with `finish_reason="error"` on the
+completion. The detailed reason is available in the engine log.
+Synchronous in-process calls raise `GRAdmissionError` directly.
+Only Beam sessions carry
+`gr_batch_result` in `kv_transfer_params`.
+
 Risk: `critical`; process roles: `main`, `api_server`
 
 Client extensions submit a whole Beam session and route its wait, abort and
 release operations. A rejected submission must preserve the identity that the
 frontend uses to complete the request.
-
-### GR-PATCH-008 — EngineCoreRequestType Extension
-
-Scope: `core`; backend ID: `null`
-
-Owner: `vllm_gr/v1/engine/wire.py`
-
-Installer: `vllm_gr.v1.engine.wire.register_engine_core_request_types`
-
-Risk: `critical`; process roles: `api_server`, `engine_core`
-
-GR adds a wire discriminator for grouped session submission to the native
-request type. An upstream enum value collision could send a valid message to
-the wrong handler.
 
 ### GR-PATCH-009 — EngineCore Lifecycle and Socket Processing
 
@@ -288,9 +283,9 @@ must stay valid across native weight reload.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/npu/spawn_patch.py`
+Owner: `vllm_ascend_native/runtime/spawn_patch.py`
 
-Installer: `vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch`
+Installer: `vllm_ascend_native.runtime.spawn_patch.apply_npu_spawn_patch`
 
 Risk: `medium`; process roles: `main`, `engine_core`
 
@@ -302,9 +297,9 @@ native Worker initialization.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/npu/runtime.py`
+Owner: `vllm_ascend_native/runtime/runtime.py`
 
-Installer: `vllm_gr.platforms.npu.runtime.install_npu_allocator_compat`
+Installer: `vllm_ascend_native.runtime.runtime.install_npu_allocator_compat`
 
 The independent Ascend integration routes native Torch accelerator cache
 cleanup to `torch.npu.empty_cache()` for the NPU allocator only. Other devices
@@ -334,9 +329,9 @@ Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/npu/compilation.py`
+Owner: `vllm_ascend_native/compilation/compiler.py`
 
-Installer: `vllm_gr.platforms.npu.compilation.jit_model_construction`
+Installer: `vllm_ascend_native.compilation.compiler.jit_model_construction`
 
 Only in `VLLM_COMPILE` mode with the Ascend compiler, the wrapper disables AOT during
 native model construction for the selected
@@ -353,6 +348,7 @@ Retired IDs stay in the YAML inventory for traceability. Their historical target
 | ID | Historical target | Why it was removed |
 | --- | --- | --- |
 | `GR-PATCH-003` | `FlatLogprobs.append_fast` | vLLM 0.36 writes packed prompt and sample logprobs through `append_rows`. |
+| `GR-PATCH-008` | `EngineCoreRequestType` extension | GR decodes its own submission byte without modifying the native enum. |
 | `GR-PATCH-006` | `OpenAIServingModels.__init__` | Legacy Catalog serving patch and its tests were removed; canonical V1 constraints load in the worker |
 | `GR-PATCH-014` | `LMCache RequestTracker, ReqMeta, and LMCacheConnectorV1Impl` | Experimental LMCache integration removed; no supported version pin or vLLM 0.30 validation |
 | `GR-PATCH-017` | Ascend worker memory profiling | Allocator counters are available directly from the runtime. |

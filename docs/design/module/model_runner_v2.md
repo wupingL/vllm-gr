@@ -34,12 +34,27 @@ the output. Retirement removes all native request IDs in the batch.
 
 ### Decode storage
 
-ModelRunner V2 uses views of fixed worker-owned Decode
-storage and prepares configured batch shapes at startup. Changing the logical
-batch size selects a compatible graph or eager execution. An unsupported
-capture can fall back per shape after cleanup and a device-health check. Losing
-a graph recorded as successfully captured is an error. Profiled prefix-length
-buckets have a separate [capture policy](../feature/cuda_decode_attention.md#decode-graphs-and-fallback).
+ModelRunner V2 uses views of fixed worker-owned Decode storage
+(`V2InputBuffers`) across all batch sizes and dynamic Beam widths, and prepares
+configured `(batch_size, width)` shapes at startup. When
+`gr.decode_graph_widths` (`beam.graph_widths`) is set, V2 startup captures
+every configured batch size across `beam_max_width` and the requested extra
+widths (at most 8 distinct widths in total). Startup capture starts with the
+largest admitted row count (`batch_size * width`) and works down across both
+fixed and dynamic plans so native scratch grows before smaller graphs bind it,
+avoiding stale pointers while preserving deployment order for failure
+diagnostics. Changing the logical batch size, switching dynamic width
+schedules, or alternating between fixed and dynamic Beam requests selects a
+compatible graph or eager execution without discarding previously captured V2
+graphs. Uncaptured dynamic widths capture lazily against the same shared
+storage up to the 8-width cap; distinct widths beyond the cap run eager without
+evicting captured graphs, and unused dynamic KV stage pools are pruned between
+idle sessions. An unsupported capture can fall back per `(batch_size, width)`
+shape after cleanup and a device-health check, and per-shape startup refusals
+are surfaced in `gr_graph_status()` under `fallback_shapes`. Losing a graph
+recorded as successfully captured at startup is an error and does not silently
+recapture. Profiled prefix-length buckets have a separate
+[capture policy](../feature/cuda_decode_attention.md#decode-graphs-and-fallback).
 
 ## Resource lifetime
 

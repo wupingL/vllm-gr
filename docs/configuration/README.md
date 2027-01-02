@@ -65,8 +65,12 @@ llm = GRLLM(
 
 For Beam inference, call `llm.beam_search()` with `BeamSearchParams` as shown
 in the [offline example](../../examples/offline_inference/beam_search/README.md).
-Its default `output_mode="full"` returns vLLM Beam sequence objects;
-`output_mode="compact"` selects compact results.
+The default `output_mode="full"` returns vLLM Beam sequence objects with the
+prompt included. On supported slotted sequences, reading `tokens`, `logprobs`
+or `text` materializes that beam lazily. Choose `output_mode="compact"` for
+generated token IDs and scores without decoding text or copying the prompt
+per beam. See [where Beam text is decoded](../serving/grpc.md#where-beam-text-is-decoded)
+for the offline, HTTP and gRPC paths.
 
 ### Precedence
 
@@ -149,6 +153,33 @@ along with `gr.sid_stage_vocab: true`, `gr.constraint_mode: none` and
 `gr.max_decode_steps` of at most 3. The loader validates the GR settings before
 `AsyncEngineArgs` is constructed. GR serve and `GRLLM` supply the Ascend
 integration's worker-decision default before that validation.
+
+## Model compilation
+
+To disable automatic model compilation without setting `enforce_eager`, use
+vLLM's native `compilation_config.mode` option. For Python:
+
+```python
+llm = GRLLM(model="/models/example", gr={}, compilation_config={"mode": "NONE"})
+```
+
+For `vllm serve --gr`, pass `--compilation-config '{"mode":"NONE"}'`.
+Both entry points also accept this top-level startup YAML:
+
+```yaml
+compilation-config:
+  mode: NONE
+gr: {}
+```
+
+An explicit Python `compilation_config` or CLI `--compilation-config` replaces
+the entire YAML `compilation-config` block. Include any graph settings you
+want to keep in the explicit argument.
+
+Model compilation and graph replay are separate settings. Disabling compilation
+does not guarantee that every graph mode is supported, that replay occurs, or
+that results are numerically identical. Check the effective startup settings
+and validate the desired replay and workload on the target device.
 
 ## OneRec on CUDA
 
@@ -399,6 +430,46 @@ Use `populate` to publish a version after success and `reuse` to resolve it by
 namespace, native cache salt, and user. A miss can recompute from the prompt.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
+
+To opt in to additional Prefill captures for repeated `populate` calls, set
+`gr.user_kv.repeat_prefill_shapes` to a list of distinct
+`[full_prompt_tokens, uncached_query_tokens]` pairs. The default `[]` leaves
+repeated writes on the full Prefill path. For example, `[[1152, 128]]`
+targets a 1,152-token prompt with 1,024 reusable history tokens and 128
+remaining query tokens. Count any SID begin token in the prompt length.
+Both counts must be positive integers with the query shorter than the
+prompt. The difference must cover complete KV pages. Enable user KV and
+configure exact TND captures for both lengths with sufficient KV capacity.
+The native Ascend BF16 path compares the suffix hidden states and every
+layer's KV against full Prefill on two synthetic inputs at startup. Only
+qualified shapes are used. Repeating a write requires the same namespace,
+cache salt, UID, history version, history digest and history length.
+Incomplete history pages are recomputed with the suffix.
+
+To reuse a single history across suffix lengths, configure multiple pairs
+with the same number of reusable tokens, e.g. `[[1088, 64], [1152, 128]]`.
+The worker groups shapes only when the complete prefix KV matches at every
+layer for both startup inputs. A repeated write keeps the original pages
+and their source length. Suffix content and length may change within the
+group. Short suffixes may use a qualified 64-row graph with padding writes
+directed to private scratch slots. The worker reports the source groups in
+`user_kv_repeat_groups` and actual row counts in `user_kv_repeat_buckets`.
+An incompatible source, a new version or an unqualified suffix uses the
+normal full Prefill path, which still requires a valid full-length capture.
+Changing the history without changing the version remains an error.
+Each additional capture can increase startup time and device memory use.
+Qualification compares each shape to one anchor per history length. Two
+later shapes that match each other but differ from that anchor stay separate.
+The first published history remains the source even after a full fallback.
+If only 64- and 128-token suffixes qualify together, filling with 96 tokens
+first prevents later repeats for that history until reset or eviction.
+Providers without a repeat capability always run full populate. An offline
+`reload_weights` RPC clears both the history directory and native prefix
+cache before writing weights. If either cannot be reset, the RPC fails.
+
+Check `user_kv_repeat_shapes` and the `repeat` counter within `replays`.
+The latter counts a subset of TND replays. Qualify the target checkpoint,
+hardware and input distribution against full Prefill before enabling it.
 
 ## Constraint table
 

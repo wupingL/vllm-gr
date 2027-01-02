@@ -60,6 +60,143 @@ def test_engine_config_entrypoint_preserves_unrelated_config(tmp_path: Path) -> 
     assert result.additional_config["unrelated"] is True
 
 
+@pytest.mark.parametrize("entrypoint", ["python", "serve"])  # type: ignore[misc]
+@pytest.mark.parametrize("source", ["argument", "yaml"])  # type: ignore[misc]
+def test_native_model_compilation_option_reaches_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, source: str
+) -> None:
+    """Native mode NONE reaches GR engine config via both public entry points."""
+    import vllm.config.vllm as native_config
+    import vllm.engine.arg_utils as native_arg_utils
+    from transformers import Qwen3Config
+    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.platforms.interface import DeviceCapability
+
+    from tests.helpers.native_platform import native_platform
+    from vllm_gr import plugin
+    from vllm_gr.engine import arg_utils
+    from vllm_gr.entrypoints import gr as frontend
+
+    monkeypatch.setattr("vllm.plugins.plugins_loaded", True)
+    monkeypatch.delenv("TORCH_COMPILE_DISABLE", raising=False)
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    current_platform = native_platform("CUDA", "cuda")
+    monkeypatch.setattr(native_config, "current_platform", current_platform)
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(8, 0)),
+    )
+    model = tmp_path / "model"
+    Qwen3Config(
+        vocab_size=1024,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        intermediate_size=512,
+        max_position_embeddings=4096,
+        architectures=["Qwen3ForCausalLM"],
+    ).save_pretrained(model)
+    path = tmp_path / "engine.yaml"
+    path.write_text("compilation-config:\n  mode: NONE\n  backend: inductor\ngr: {}\n")
+    compilation = {"mode": "NONE", "backend": "inductor"}
+
+    if entrypoint == "python":
+        captured: list[Any] = []
+
+        def native_llm(self: Any, model: str, **kwargs: Any) -> None:
+            captured.append(EngineArgs(model=model, **kwargs))
+            self.llm_engine = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={}))
+
+        monkeypatch.setattr(frontend.LLM, "__init__", native_llm)
+        monkeypatch.setattr(frontend, "_install_renderer_eos_token_id_cache", lambda: None)
+        monkeypatch.setattr(plugin, "initialize_runtime", lambda: None)
+        options: dict[str, Any] = (
+            {"config": path} if source == "yaml" else {"gr": {}, "compilation_config": compilation}
+        )
+        frontend.GRLLM(model=str(model), **options)
+        assert len(captured) == 1
+        args = captured[0]
+    else:
+        argv = ["serve", str(model)]
+        if source == "yaml":
+            argv += ["--config", str(path)]
+        else:
+            argv += ["--gr-config", "{}", "--compilation-config", json.dumps(compilation)]
+        args = _serve_engine_args(monkeypatch, _parser().parse_args(argv))
+
+    args.skip_tokenizer_init = True
+    args.load_format = "dummy"
+    args.max_model_len = 1024
+    args.max_num_batched_tokens = 1024
+    args.max_num_seqs = 8
+    args.enable_chunked_prefill = False
+    assert args.enforce_eager is False
+    with (
+        mock.patch.object(native_arg_utils, "current_platform", current_platform),
+        mock.patch.object(type(current_platform), "check_and_update_config", return_value=None),
+        mock.patch.object(type(current_platform), "support_static_graph_mode", return_value=True),
+        mock.patch.object(arg_utils, "get_current_gr_platform", return_value=test_platform("cuda")),
+    ):
+        config = arg_utils.create_engine_config(args)
+    assert config.compilation_config.mode is CompilationMode.NONE
+    assert "all" in config.compilation_config.custom_ops
+    assert config.compilation_config.ir_enable_torch_wrap is False
+    assert config.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+    assert config.model_config.enforce_eager is False
+
+
+@pytest.mark.parametrize("entrypoint", ["python", "serve"])  # type: ignore[misc]
+@pytest.mark.parametrize("keep_graph_setting", [False, True])  # type: ignore[misc]
+def test_native_compilation_explicit_mode_overrides_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, keep_graph_setting: bool
+) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.config.utils import is_runtime_default
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_gr import plugin
+    from vllm_gr.entrypoints import gr as frontend
+
+    monkeypatch.setattr("vllm.plugins.plugins_loaded", True)
+    path = tmp_path / "engine.yaml"
+    path.write_text("compilation-config:\n  mode: NONE\n  cudagraph_mode: NONE\ngr: {}\n")
+    compilation = {"mode": "VLLM_COMPILE", "backend": "inductor"}
+    if keep_graph_setting:
+        compilation["cudagraph_mode"] = "NONE"
+    if entrypoint == "python":
+        captured: list[Any] = []
+
+        def native_llm(self: Any, model: str, **kwargs: Any) -> None:
+            captured.append(EngineArgs(model=model, **kwargs))
+            self.llm_engine = SimpleNamespace(vllm_config=SimpleNamespace(additional_config={}))
+
+        monkeypatch.setattr(frontend.LLM, "__init__", native_llm)
+        monkeypatch.setattr(frontend, "_install_renderer_eos_token_id_cache", lambda: None)
+        monkeypatch.setattr(plugin, "initialize_runtime", lambda: None)
+        frontend.GRLLM(model=str(tmp_path), config=path, compilation_config=compilation)
+        assert len(captured) == 1
+        args = captured[0]
+    else:
+        argv = [
+            "serve",
+            str(tmp_path),
+            "--config",
+            str(path),
+            "--compilation-config",
+            json.dumps(compilation),
+        ]
+        args = _serve_engine_args(monkeypatch, _parser().parse_args(argv))
+    assert args.compilation_config.mode is CompilationMode.VLLM_COMPILE
+    if keep_graph_setting:
+        assert args.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
+    else:
+        assert is_runtime_default(args.compilation_config.cudagraph_mode)
+
+
 def test_native_cli_preserves_upstream_defaults_and_explicit_options() -> None:
     from vllm.engine.arg_utils import EngineArgs
     from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -615,6 +752,7 @@ def _serve_engine_args(monkeypatch: pytest.MonkeyPatch, args: Any) -> Any:
     # Native serve resolves model_tag before constructing EngineArgs.
     with monkeypatch.context() as patch:
         patch.setattr(serve, "run_server", run_server)
+        patch.setenv("VLLM_USE_RUST_FRONTEND", "0")
         GRServeSubcommand.cmd(args)
     assert len(captured) == 1
     return captured[0]

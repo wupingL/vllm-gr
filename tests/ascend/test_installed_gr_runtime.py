@@ -30,14 +30,17 @@ def runtime_identity(worker: Any = None) -> dict[str, Any]:
     from vllm.platforms import current_platform
 
     dist = metadata.distribution("vllm-gr")
-    module = importlib.import_module("vllm_gr.platforms.npu")
-    package_file = "vllm_gr/platforms/npu/__init__.py"
-    plugin = {
-        "version": dist.version,
-        "import_file": str(Path(cast(str, module.__file__)).resolve()),
-        "distribution_file": str(cast(Path, dist.locate_file(package_file)).resolve()),
-        "has_package_file": package_file in (str(f) for f in dist.files or []),
-    }
+    files = {str(f) for f in dist.files or []}
+
+    def package_origin(name: str) -> dict[str, Any]:
+        module = importlib.import_module(name)
+        package_file = name.replace(".", "/") + "/__init__.py"
+        return {
+            "version": dist.version,
+            "import_file": str(Path(cast(str, module.__file__)).resolve()),
+            "distribution_file": str(cast(Path, dist.locate_file(package_file)).resolve()),
+            "has_package_file": package_file in files,
+        }
 
     try:
         metadata.distribution("vllm-ascend")
@@ -54,7 +57,8 @@ def runtime_identity(worker: Any = None) -> dict[str, Any]:
         "pid": os.getpid(),
         "process": multiprocessing.current_process().name,
         "interpreter": sys.executable,
-        "plugin": plugin,
+        "plugin": package_origin("vllm_gr.platforms.npu"),
+        "native": package_origin("vllm_ascend_native"),
         "platform": qualified_name(current_platform),
         "legacy_distribution": legacy_distribution,
         "legacy_modules": sorted(
@@ -97,7 +101,7 @@ class UserKVTraceExtension:
         def traced(*args: Any, **kwargs: Any) -> Any:
             admitted = kwargs.get("user_kv_prefill")
             if admitted is not None:
-                worker._user_kv_trace.append(admitted)
+                worker._user_kv_trace.append((admitted.cached_tokens, admitted.prompt_tokens))
             return worker._user_kv_original(*args, **kwargs)
 
         runner.execute_step = traced
@@ -186,22 +190,25 @@ def test_installed_onerec_gr_runtime(
     record_property("engine_core_worker_runtime", json.dumps(worker, sort_keys=True))
     assert worker["pid"] != driver["pid"]
     assert worker["process"] == "EngineCore"
-    assert worker["worker"] == "vllm_gr.platforms.npu.worker.AscendWorker"
-    assert worker["runner"] == "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+    assert worker["worker"] == "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
+    assert worker["runner"] == "vllm_ascend_native.worker.model_runner.AscendModelRunner"
     assert worker["device"].startswith("npu")
     assert worker["gr_bound"]
     assert worker["v2_model_runner_env"] == "1"
     for identity in (driver, worker):
-        assert identity["platform"].startswith("vllm_gr.platforms.npu.")
+        assert identity["platform"] in (
+            "vllm_ascend_native.platform.AscendPlatform",
+            "vllm_gr.platforms.npu.gr.platform.AscendGRPlatform",
+        )
         assert not identity["legacy_distribution"]
         assert not identity["legacy_modules"]
         assert not identity["legacy_libraries"]
-        # Verify an installed wheel, not an editable checkout or PYTHONPATH
-        # shadow. Both Driver and actual EngineCore/worker must see this file.
-        plugin = identity["plugin"]
-        assert plugin["has_package_file"]
-        assert plugin["import_file"] == plugin["distribution_file"]
-    assert worker["plugin"] == driver["plugin"]
+    for key in ("plugin", "native"):
+        for identity in (driver, worker):
+            package = identity[key]
+            assert package["has_package_file"]
+            assert package["import_file"] == package["distribution_file"]
+        assert worker[key] == driver[key]
 
 
 @pytest.mark.npu_test  # type: ignore[misc]
@@ -279,3 +286,193 @@ def test_installed_onerec_user_kv_graph(monkeypatch: pytest.MonkeyPatch) -> None
         run(warm, UserKVRef("b", "v1", 128, digest, "reuse"), 0)
         assert llm.reset_prefix_cache()
         run(warm, UserKVRef("a", "v1", 128, digest, "reuse"), 0)
+
+
+def _repeat_reload_queries(groups: list[tuple[int, int, int]], history_len: int) -> tuple[int, int]:
+    """Prefer a cross-length hit, but only within a qualified startup group."""
+    anchors = {
+        query: anchor
+        for full, query, anchor in groups
+        if full - query == history_len and query in (64, 128)
+    }
+    assert anchors, f"No qualified repeat route for {history_len=}, queries=(64, 128), {groups=}"
+    if 64 in anchors and anchors[64] == anchors.get(128):
+        return 64, 128
+    target = max(anchors)
+    return target, target
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("groups", "expected"),
+    [
+        ([(1152, 128, 1088), (1088, 64, 1088)], (64, 128)),
+        ([(1088, 64, 1088), (1152, 128, 1152)], (128, 128)),
+        ([(1088, 64, 1088)], (64, 64)),
+        ([(1152, 128, 1152)], (128, 128)),
+    ],
+)
+def test_repeat_reload_uses_qualified_pair(
+    groups: list[tuple[int, int, int]], expected: tuple[int, int]
+) -> None:
+    assert _repeat_reload_queries(groups, 1024) == expected
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_repeat_reload_requires_a_qualified_hit() -> None:
+    for groups in ([], [(2176, 128, 2176), (1120, 96, 1120)]):
+        with pytest.raises(AssertionError, match="No qualified repeat route.*1024.*groups="):
+            _repeat_reload_queries(groups, 1024)
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.model_test  # type: ignore[misc]
+@pytest.mark.l3  # type: ignore[misc]
+def test_onerec_repeat_prefill_across_reload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Changing real history embeddings must invalidate all borrowed pages."""
+    model = os.environ.get("ONEREC_MODEL")
+    if not model:
+        pytest.skip("ONEREC_MODEL must name the local OneRec checkpoint")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_PLUGINS", "vllm_gr,vllm_gr_ascend")
+    pytest.importorskip("torch_npu")
+    import torch
+
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    from safetensors.torch import load_file, save_file
+
+    from vllm_gr.entrypoints.llm import GRLLM
+    from vllm_gr.sampling_params import BeamSearchParams
+    from vllm_gr.user_kv import UserKVRef, history_token_digest
+
+    # Change only the tokens used in the history, keeping model geometry
+    # identical. Write a separate checkpoint, never modify the source files.
+    assert model is not None
+    checkpoint = tmp_path / "changed"
+    checkpoint.mkdir()
+    changed = False
+    for shard in Path(model).glob("*.safetensors"):
+        weights = load_file(str(shard))
+        if "model.embed_tokens.weight" in weights:
+            embeddings = weights["model.embed_tokens.weight"].clone()
+            embeddings[1:1025] = embeddings[1:1025].flip(0)
+            weights["model.embed_tokens.weight"] = embeddings
+            save_file(weights, str(checkpoint / shard.name), metadata={"format": "pt"})
+            changed = True
+        else:
+            (checkpoint / shard.name).symlink_to(shard.resolve())
+    assert changed
+    for config in Path(model).glob("*.json"):
+        (checkpoint / config.name).symlink_to(config.resolve())
+
+    history = list(range(1, 1025))
+    digest = history_token_digest(history)
+    params = BeamSearchParams(beam_width=4, max_tokens=3, temperature=0.0, ignore_eos=True)
+    with GRLLM(
+        model=model,
+        dtype="bfloat16",
+        distributed_executor_backend="uni",
+        worker_extension_cls=f"{__name__}.UserKVTraceExtension",
+        enforce_eager=False,
+        max_model_len=2048,
+        max_num_batched_tokens=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=False,
+        enable_prefix_caching=True,
+        block_size=128,
+        kv_cache_memory_bytes=4 * 1024**3,
+        gr={
+            "beam_only": True,
+            "beam_batch_sizes": [1],
+            "beam_width": [4, 4, 4],
+            "candidate_width": [4, 4, 4],
+            "max_decode_steps": 3,
+            "worker_decision": True,
+            "beam_graph_enabled": True,
+            "decode_graph_batch_size": 1,
+            "prefill_graph_enabled": True,
+            "npu_bsnd_capture_specs": "",
+            "prefill_token_buckets": [64, 128, 1088, 1120, 1152],
+            "constraint_mode": "none",
+            "sid_stage_vocab": True,
+            "user_kv": {
+                "enabled": True,
+                "namespace": "reload",
+                "max_users": 1,
+                "max_blocks": 16,
+                "repeat_prefill_shapes": [[1088, 64], [1152, 128]],
+            },
+        },
+    ) as llm:
+        begin = llm.get_tokenizer().convert_tokens_to_ids("<|sid_begin|>")
+
+        def stats() -> Any:
+            return llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+
+        # The scheduler keeps the startup policy even if reload discovers new matches.
+        groups = stats()["user_kv_repeat_groups"]
+        source, target = _repeat_reload_queries(groups, len(history))
+        print(f"Repeat Prefill startup {groups=}, {source=}, {target=}")
+
+        def populate(uid: str, query: int, repeat: bool) -> list[tuple[tuple[int, ...], float]]:
+            before = stats()
+            tokens = [*history, *range(2000, 2000 + query - 1), begin]
+            ref = UserKVRef(uid, "v1", len(history), digest, "populate")
+            llm.collective_rpc("start_user_kv_trace")
+            try:
+                outputs = llm.beam_search(
+                    [{"prompt_token_ids": tokens, "cache_salt": uid}],
+                    params,
+                    user_kv_refs=[ref],
+                    output_mode="compact",
+                )
+            finally:
+                trace = llm.collective_rpc("stop_user_kv_trace")[0]
+            after = stats()
+            a, b = before["replays"], after["replays"]
+            deltas = {k: b.get(k, 0) - a.get(k, 0) for k in ("repeat", "TND", "decode")}
+            details = (
+                f"{uid=} {source=} {target=} {query=} {repeat=} {groups=} "
+                f"live_groups={after['user_kv_repeat_groups']} {trace=} {deltas=} "
+                f"misses={before['misses']}->{after['misses']}"
+            )
+            expected = (len(history) if repeat else 0, len(tokens))
+            assert [tuple(item) for item in trace] == [expected], details
+            assert deltas == {"repeat": int(repeat), "TND": 1, "decode": 2}, details
+            assert before["misses"] == after["misses"], details
+            assert len(outputs) == 1 and len(outputs[0].sequences) == 4
+            return [(tuple(s.token_ids), s.cumulative_logprob) for s in outputs[0].sequences]
+
+        reference = populate("cold-A", target, False)
+        assert llm.reset_prefix_cache()
+        populate("same", source, False)
+        assert populate("same", target, True) == reference
+        # No explicit reset between A and B. The RPC owns invalidation.
+        llm.collective_rpc("reload_weights", kwargs={"weights_path": str(checkpoint)})
+        first = populate("same", target, False)
+        assert first != reference
+        assert populate("same", target, True) == first
+        assert llm.reset_prefix_cache()
+        assert populate("same", target, False) == first
+
+        # The first cold source remains pinned. Neither an unconfigured query
+        # (96) nor a fallback to a different group may silently replace it.
+        other = 128 if source == 64 else 64
+        shared = source != target
+        for queries, hits in (
+            ((96, source, source, other, other), (False,) * 5),
+            (
+                (source, 96, source, other, other, source),
+                (False, False, True, shared, shared, True),
+            ),
+        ):
+            assert llm.reset_prefix_cache()
+            for query, hit in zip(queries, hits, strict=True):
+                result = populate("mixed", query, hit)
+                if query == target:
+                    assert result == first

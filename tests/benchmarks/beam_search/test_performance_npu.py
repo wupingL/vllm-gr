@@ -29,9 +29,21 @@ from tests.helpers.result import read_json, write_json
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
-RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
-PLATFORM = "vllm_gr.platforms.npu.platform.AscendPlatform"
+RUNNER = "vllm_ascend_native.worker.model_runner.AscendModelRunner"
+PLATFORM = "vllm_ascend_native.platform.AscendPlatform"
+FLAT_RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+FLAT_PLATFORM = "vllm_gr.platforms.npu.platform.AscendPlatform"
+BACKEND_RUNNER = "vllm_gr.platforms.npu.backend.worker.model_runner.AscendModelRunner"
+BACKEND_PLATFORM = "vllm_gr.platforms.npu.backend.platform.AscendPlatform"
 WORKER = {"runner": RUNNER, "device": "npu:0", "native_v2": True}
+
+
+def _runner_fields(name: str) -> dict[str, Any]:
+    return {
+        "runner": name,
+        "runner_classes": [name],
+        "worker_identities": [{**WORKER, "runner": name}],
+    }
 
 
 def cuda_profile() -> dict[str, Any]:
@@ -52,7 +64,7 @@ def test_checked_in_npu_latency_baseline() -> None:
     workload = cuda_profile()["reference"]
     for device in profiles:
         profile = load_baseline(path, accelerator=device)
-        gate._validate_profile(profile)
+        gate._validate_profile(profile, allow_legacy=True)
         reference = profile["reference"]
         assert reference["fingerprints"] == workload["fingerprints"]
         assert same_workload_settings(workload, reference)
@@ -62,12 +74,11 @@ def test_checked_in_npu_latency_baseline() -> None:
 def recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     workload = cuda_profile()["reference"]
     inputs = {key: workload[key] for key in ("settings", "fingerprints", "commit")}
+    inputs["settings"] = {**inputs["settings"], "batch_sizes": [1, 2, 4]}
     runtime = {
         "device": "Ascend910B3",
         "platform": PLATFORM,
-        "runner": RUNNER,
-        "runner_classes": [RUNNER],
-        "worker_identities": [WORKER.copy()],
+        **_runner_fields(RUNNER),
         "cann": "9.3.0",
         "python": "3.12",
         "torch": "2.14.0",
@@ -124,6 +135,33 @@ def _calibrated_for_device(tmp_path: Path, device: str) -> dict[str, Any]:
         run["hardware"] = f"{device} (CANN {run['runtime']['cann']})"
     candidate: dict[str, Any] = make_calibrated_baseline(profile["calibration"]["measurements"])
     return candidate
+
+
+@pytest.mark.parametrize("wrapped", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("saved_platform", "saved_runner"),
+    [(FLAT_PLATFORM, FLAT_RUNNER), (BACKEND_PLATFORM, BACKEND_RUNNER)],
+)
+def test_legacy_native_v2_identity_only_for_saved_profiles(
+    tmp_path: Path,
+    recording: dict[str, Any],
+    wrapped: bool,
+    saved_platform: str,
+    saved_runner: str,
+) -> None:
+    runs = read_json(_first_candidate(tmp_path))["calibration"]["measurements"]
+    for run in runs:
+        run["runtime"].update(platform=saved_platform, **_runner_fields(saved_runner))
+    profile = make_calibrated_baseline(runs)
+    path = tmp_path / gate.BASELINE
+    document = {"schema_version": 2, "hardware_baselines": {"Ascend910B3": profile}}
+    write_json(path, document if wrapped else profile)
+    assert gate._reviewed_profile(path, "Ascend910B3") == profile
+    assert gate._reviewed_profile(path, "Ascend910B4") is None
+    with pytest.raises(ValueError, match="native Ascend platform"):
+        gate._validate_runtime(runs[0]["runtime"])
+    with pytest.raises(ValueError, match="native Ascend platform"):
+        gate._write_candidate(tmp_path / "candidate.json", runs)
 
 
 @pytest.mark.parametrize("wrapped", [False, True])  # type: ignore[misc]
@@ -354,7 +392,7 @@ def test_reject_invalid_measurement(tmp_path: Path, recording: dict[str, Any], f
     if fault == "runner":
         raw["runtime"]["runner"] = "v1"
     elif fault == "platform":
-        raw["runtime"]["platform"] = "vllm_gr.platforms.npu.platform.OtherPlatform"
+        raw["runtime"]["platform"] = "vllm_ascend_native.platform.OtherPlatform"
     elif fault == "device":
         raw["runtime"]["device"] = "Ascend910B4"
     elif fault == "batch":
@@ -419,19 +457,21 @@ def test_only_reviewed_device_calibrations(
         ({"worker_identities": []}, "identity per worker"),
         ({"worker_identities": [{**WORKER, "native_v2": False}]}, "Ascend V2 identity"),
         ({"worker_identities": [{**WORKER, "device": "cpu"}]}, "Ascend V2 identity"),
-        ({"platform": "vllm_gr.platforms.npu.platform.OtherPlatform"}, "native Ascend"),
+        ({"platform": "vllm_ascend_native.platform.OtherPlatform"}, "native Ascend"),
+        ({"platform": FLAT_PLATFORM}, "native Ascend ModelRunner V2"),
+        ({"platform": BACKEND_PLATFORM}, "native Ascend ModelRunner V2"),
+        (_runner_fields(FLAT_RUNNER), "native Ascend ModelRunner V2"),
+        (_runner_fields(BACKEND_RUNNER), "native Ascend ModelRunner V2"),
         (
-            {
-                "runner": "other.model_runner.AscendModelRunner",
-                "runner_classes": ["other.model_runner.AscendModelRunner"],
-                "worker_identities": [
-                    {
-                        "runner": "other.model_runner.AscendModelRunner",
-                        "device": "npu:0",
-                        "native_v2": True,
-                    }
-                ],
-            },
+            {"platform": FLAT_PLATFORM, **_runner_fields(BACKEND_RUNNER)},
+            "native Ascend ModelRunner V2",
+        ),
+        (
+            {"platform": BACKEND_PLATFORM, **_runner_fields(FLAT_RUNNER)},
+            "native Ascend ModelRunner V2",
+        ),
+        (
+            _runner_fields("other.model_runner.AscendModelRunner"),
             "native Ascend ModelRunner V2",
         ),
     ],
@@ -573,13 +613,13 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     class AscendPlatform:
         pass
 
-    AscendPlatform.__module__ = "vllm_gr.platforms.npu.platform"
+    AscendPlatform.__module__ = PLATFORM.rpartition(".")[0]
     AscendPlatform.__qualname__ = "AscendPlatform"
 
     class AscendGRPlatform(AscendPlatform):
         pass
 
-    AscendGRPlatform.__module__ = "vllm_gr.platforms.npu.gr_platform"
+    AscendGRPlatform.__module__ = "vllm_gr.platforms.npu.gr.platform"
     AscendGRPlatform.__qualname__ = "AscendGRPlatform"
 
     native_platform = AscendPlatform()
@@ -632,7 +672,7 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     assert kwargs["gr"]["decode_graph_widths"] == [128]
     assert kwargs["gr"]["prefill_graph_enabled"] is False
     from vllm_gr.config import load_gr_config
-    from vllm_gr.platforms.npu.gr_platform import resolve_options
+    from vllm_gr.platforms.npu.gr.config import resolve_options
 
     native_config = load_gr_config(overrides=kwargs["gr"])
     vllm_config = SimpleNamespace(additional_config={})
@@ -654,6 +694,15 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     assert raw["before"] == [10] and raw["after"] == [30]
 
 
+def _npu_setup(reference: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **reference["settings"],
+        **reference["runtime_identities"],
+        "batch_sizes": [1, 2, 4],
+        "timing_protocol": "beam-compact-decode-sync-v1",
+    }
+
+
 def test_prepare_uses_cuda_l4_hardware_profile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -667,8 +716,7 @@ def test_prepare_uses_cuda_l4_hardware_profile(
             "hardware_baselines": {"NVIDIA L4": profile},
         },
     )
-    setup = {**reference["settings"], **reference["runtime_identities"]}
-    setup["timing_protocol"] = "beam-compact-decode-sync-v1"
+    setup = _npu_setup(reference)
     setup["benchmark_driver_sha256"] = "f" * 64
     write_json(tmp_path / "setup.json", setup)
     monkeypatch.setattr(gate, "prepare_triples", lambda _: tmp_path / "triples.json")
@@ -693,13 +741,20 @@ def test_prepare_uses_cuda_l4_hardware_profile(
 def test_calibration_rejects_workload_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
 ) -> None:
-    setup = cuda_profile()["reference"]["settings"]
-    setup["timing_protocol"] = "other" if changed == "timing" else "beam-compact-decode-sync-v1"
+    reference = cuda_profile()["reference"]
+    setup = _npu_setup(reference)
+    digest = reference["fingerprints"]["constraints"]
+    expected = "setup differs"
     if changed == "settings":
         setup["warmup_runs"] = 0
+    elif changed == "timing":
+        setup["timing_protocol"] = "other"
+    else:
+        digest = "invalid"
+        expected = "constraints differ"
     write_json(tmp_path / "setup.json", setup)
     monkeypatch.setattr(gate, "prepare_triples", lambda _: tmp_path / "triples.json")
     monkeypatch.setattr(gate, "_run", Mock())
-    monkeypatch.setattr(gate, "artifact_workload_digest", lambda *_: "invalid")
-    with pytest.raises(ValueError, match="fixed workload"):
+    monkeypatch.setattr(gate, "artifact_workload_digest", lambda *_: digest)
+    with pytest.raises(ValueError, match=expected):
         gate._prepare(tmp_path, tmp_path / "out")

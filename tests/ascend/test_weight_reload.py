@@ -24,6 +24,7 @@ def _runner(events: list[str], beam: bool = True) -> SimpleNamespace:
     )
     return SimpleNamespace(
         _weights_valid=True,
+        _startup_repeat_routes=None,
         vllm_config=object(),
         model=object(),
         requests={},
@@ -40,7 +41,7 @@ def test_native_weight_reload_refreshes_after_success(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events, beam)
@@ -66,12 +67,103 @@ def test_native_weight_reload_refreshes_after_success(
     assert runner._weights_valid
 
 
+@pytest.mark.parametrize("qualified", [True, False])  # type: ignore[misc]
+def test_reload_requalifies_duplicate_prefill_before_serving(
+    monkeypatch: pytest.MonkeyPatch, qualified: bool
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
+
+    events: list[str] = []
+    runner = _runner(events)
+    shapes = {(1152, 128): 1152}
+    runner.graph_manager = SimpleNamespace(repeat_groups=shapes, close=shapes.clear)
+
+    def recapture() -> None:
+        events.append("capture")
+        assert not shapes
+        if qualified:
+            shapes[1152, 128] = 1152
+
+    runner.capture_startup_graphs = recapture
+    monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
+    if qualified:
+        AscendModelRunner.reload_weights(runner, weights_path="other")
+    else:
+        with pytest.raises(RuntimeError, match="repeat Prefill qualification"):
+            AscendModelRunner.reload_weights(runner, weights_path="other")
+    assert runner._weights_valid is qualified
+    assert events == ["drain", "reload", "refresh", "sync", "capture"]
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "before,captures,compatible",
+    [
+        ((1088,), ((1088, 1088),), True),
+        ((1088, 1088), ((1152, 1152),), True),
+        ((1088, 1152), ((1088, 1088),), True),
+        ((1088, 1088), ((1088, 1152),), False),
+        ((1088,), ((1088, 1088), (1088,)), True),
+        ((1088, 1152), ((1088, 1088), (1088, 1152)), True),
+        ((1088, 1088), ((1152, 1152), (1088, 1152)), False),
+    ],
+    ids=[
+        "add-shape",
+        "change-anchor",
+        "merge-groups",
+        "split-group",
+        "remove-added-shape",
+        "restore-original-groups",
+        "lose-startup-route-after-reanchor",
+    ],
+)
+def test_reload_preserves_repeat_prefill_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    before: tuple[int, ...],
+    captures: tuple[tuple[int, ...], ...],
+    compatible: bool,
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
+
+    events: list[str] = []
+    runner = _runner(events)
+    shapes = ((1088, 64), (1152, 128))
+    groups = dict(zip(shapes[: len(before)], before, strict=True))
+    remaining = iter(captures)
+
+    def close() -> None:
+        groups.clear()
+
+    def recapture() -> None:
+        events.append("capture")
+        assert not groups
+        after = next(remaining)
+        groups.update(zip(shapes[: len(after)], after, strict=True))
+
+    runner.graph_manager = SimpleNamespace(repeat_groups=groups, close=close)
+    runner.capture_startup_graphs = recapture
+    monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
+    for _ in captures[:-1]:
+        AscendModelRunner.reload_weights(runner, weights_path="intermediate")
+        assert runner._weights_valid
+    if compatible:
+        AscendModelRunner.reload_weights(runner, weights_path="other")
+    else:
+        with pytest.raises(RuntimeError, match="repeat Prefill qualification"):
+            AscendModelRunner.reload_weights(runner, weights_path="other")
+    assert runner._weights_valid is compatible
+    assert events == ["drain", "reload", "refresh", "sync", "capture"] * len(captures)
+
+
 def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -95,7 +187,7 @@ def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
 def test_projection_refresh_failure_leaves_runner_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -115,7 +207,7 @@ def test_projection_refresh_failure_leaves_runner_invalid(monkeypatch: pytest.Mo
 def test_active_beam_rejected_before_weight_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -137,7 +229,7 @@ def test_graph_reload_retires_old_graph_before_mutation_and_recaptures(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)
@@ -155,7 +247,7 @@ def test_graph_reload_reuses_only_stable_parameter_storage(
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
-    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
 
     events: list[str] = []
     runner = _runner(events)

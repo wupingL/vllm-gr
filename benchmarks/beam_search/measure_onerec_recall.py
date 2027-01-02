@@ -22,6 +22,7 @@ from pathlib import Path
 import regex as re
 
 from benchmarks.beam_search.compare_latency_ab import artifact_workload_digest
+from benchmarks.beam_search.compare_recall_baseline import read_recall_sample_ids
 from benchmarks.beam_search.recall_diagnostics import (
     model_file_manifest,
     prefix_environment,
@@ -32,7 +33,7 @@ from benchmarks.beam_search.runtime_checks_npu import (
     verify_graph_execution,
     verify_npu_workers,
 )
-from benchmarks.beam_search.sid_validation import validate_sid_tokens
+from benchmarks.beam_search.sid_validation import validate_sid_text, validate_sid_tokens
 
 os.environ.setdefault("USE_TF", "0")
 logger = logging.getLogger(__name__)
@@ -165,41 +166,44 @@ def batch_ranges(count, batch_size, supported_sizes=(1, 2, 4)):
 
 def infer_batch(llm, tokenizer, token_rows, params, diagnostics=None):
     """Submit one native batch and decode only generated SID tokens."""
+    from vllm_gr.entrypoints.common.detokenization import fast_batch_decode
+
     outputs = llm.beam_search(
-        [{"prompt_token_ids": row} for row in token_rows], params, output_mode="full"
+        [{"prompt_token_ids": row} for row in token_rows], params, output_mode="compact"
     )
     if len(outputs) != len(token_rows):
         raise RuntimeError(f"expected {len(token_rows)} outputs, got {len(outputs)}")
     predictions = []
     for tokens, output in zip(token_rows, outputs, strict=True):
+        if output.prompt_token_ids is None or tuple(output.prompt_token_ids) != tuple(tokens):
+            raise RuntimeError("output prompt/order mismatch within the batch")
         beams = output.sequences
         if len(beams) != params.beam_width:
             raise RuntimeError(f"expected {params.beam_width} beams, got {len(beams)}")
         suffixes = []
         beam_details = [] if diagnostics is not None else None
         for beam in beams:
-            full_tokens = list(beam.tokens)
-            if full_tokens[: len(tokens)] != tokens:
-                raise RuntimeError("output prompt/order mismatch within the batch")
-            suffix = full_tokens[len(tokens) :]
+            suffix = list(beam.token_ids)
             validate_sid_tokens(tokenizer, suffix, "Recall beam")
             suffixes.append(suffix)
             if beam_details is not None:
-                score = getattr(beam, "cum_logprob", None)
-                score = float(score) if score is not None else None
+                score = float(beam.cumulative_logprob)
                 beam_details.append(
                     {
                         "token_ids": [int(token) for token in suffix],
-                        "score": score if score is None or math.isfinite(score) else None,
+                        "score": score if math.isfinite(score) else None,
                     }
                 )
+        texts = fast_batch_decode(
+            tokenizer, suffixes, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        )
+        if len(texts) != len(beams):
+            raise RuntimeError(f"expected {len(beams)} decoded beams, got {len(texts)}")
+        for text in texts:
+            validate_sid_text(text, "Recall beam")
+        predictions.append(texts)
         if diagnostics is not None:
             diagnostics.append(beam_details)
-        predictions.append(
-            tokenizer.batch_decode(
-                suffixes, skip_special_tokens=False, clean_up_tokenization_spaces=False
-            )
-        )
     return predictions
 
 
@@ -342,6 +346,30 @@ def infer_recall_task(
     return samples, diagnostic_samples, elapsed, graph_runtime
 
 
+def select_source_ids(
+    task: str,
+    full_count: int,
+    num_prompts: int | None,
+    fixed_ids: dict[str, list[int]] | None,
+) -> list[int]:
+    """Keep the calibrated row order, or use the standalone sampling policy."""
+    if fixed_ids is not None:
+        ids = fixed_ids[task]
+        if num_prompts is not None and len(ids) != num_prompts:
+            raise ValueError(f"requested {num_prompts} samples but {task} has {len(ids)} fixed IDs")
+        if any(row < 0 or row >= full_count for row in ids):
+            raise ValueError(f"{task} sample ID outside the source dataset of {full_count} rows")
+        return ids
+    if num_prompts is None or num_prompts == full_count:
+        return list(range(full_count))
+    if num_prompts > full_count:
+        raise ValueError(f"requested {num_prompts} samples but {task} has {full_count}")
+    import pandas as pd
+
+    rows = pd.DataFrame(index=range(full_count))
+    return rows.sample(n=num_prompts, random_state=42).index.tolist()
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cuda", "npu"), default="cuda")
@@ -358,11 +386,17 @@ def parse_args():
     task_group = parser.add_mutually_exclusive_group(required=True)
     task_group.add_argument("--task-type", choices=TASKS)
     task_group.add_argument("--task-types", choices=TASKS, nargs="+")
-    parser.add_argument("--num-prompts", type=int, help="Omit to run the full test Parquet")
+    parser.add_argument("--sample-ids-file", type=Path, help="Ordered source row IDs per task")
+    parser.add_argument("--num-prompts", type=int, help="Expected samples per task, default all")
     parser.add_argument("--batch-size", type=int, choices=(4,), default=4)
     parser.add_argument("--n", type=int, default=128, help="Beam width")
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--max-model-len", type=int, default=8192)
+    parser.add_argument(
+        "--prefill-token-budget",
+        type=int,
+        help="Reuse the calibrated group budget for a task subset",
+    )
     parser.add_argument(
         "--prefill-token-buckets", type=int, nargs="+", help="Override Prefill capture buckets"
     )
@@ -408,7 +442,6 @@ def main():
     args = parse_args()
     diagnostics_enabled = os.getenv("V1_RECALL_DIAGNOSTICS") == "1"
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    import pandas as pd
     import pyarrow.parquet as pq
     import torch
     from tqdm import tqdm
@@ -420,6 +453,7 @@ def main():
     )
 
     tasks = args.task_types or [args.task_type]
+    fixed_ids = read_recall_sample_ids(args.sample_ids_file) if args.sample_ids_file else None
     grouped = args.task_types is not None
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
     model_manifest = model_file_manifest(args.model) if diagnostics_enabled else None
@@ -435,19 +469,10 @@ def main():
         split = task_config.get("splits", ["test"])[0]
         parquet = args.dataset_path / task / f"{task}_{split}.parquet"
         full_count = pq.read_metadata(parquet).num_rows
-        expected_count = args.num_prompts if args.num_prompts is not None else full_count
-        if expected_count > full_count:
-            raise ValueError(f"requested {expected_count} samples but {task} has {full_count}")
+        source_ids = select_source_ids(task, full_count, args.num_prompts, fixed_ids)
+        expected_count = len(source_ids)
         batches = list(batch_ranges(expected_count, args.batch_size))
         count_full_recall_batches(batches, args.batch_size)
-        # Select original row IDs; sampled parquet files discard their source indices.
-        source_ids = (
-            pd.DataFrame(index=range(full_count))
-            .sample(n=expected_count, random_state=42)
-            .index.tolist()
-            if expected_count < full_count
-            else list(range(full_count))
-        )
         dataset = loader.load_data(task, split=split, sample_ids=source_ids)
         if len(dataset) != expected_count:
             raise RuntimeError(
@@ -506,6 +531,10 @@ def main():
             prefill_budget,
         )
     max_prefill_budget = max(item["prefill_budget"] for item in prepared)
+    if args.prefill_token_budget is not None:
+        if args.prefill_token_budget < max_prefill_budget:
+            raise ValueError(f"Prefill budget does not cover {max_prefill_budget} tokens")
+        max_prefill_budget = args.prefill_token_budget
     npu = args.device == "npu"
     buckets: list[int]
     bucket_grid: tuple[int, ...] | list[int]

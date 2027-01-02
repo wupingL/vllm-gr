@@ -12,9 +12,7 @@ from inspect import unwrap
 
 from vllm.logger import init_logger
 
-from vllm_gr.v1.engine.wire import (
-    register_engine_core_request_types as register_engine_core_request_types,
-)
+from vllm_gr.v1.engine.wire import check_gr_wire_values as check_gr_wire_values
 
 logger = init_logger(__name__)
 _run_engine_core_active = False
@@ -253,10 +251,12 @@ def validate_engine_core_request_patch() -> str | None:
     from vllm_gr.v1.engine.core_proc import GREngineCoreProc
     from vllm_gr.v1.engine.core_socket import process_input_sockets
 
-    for name in ("submit_gr_session", "is_gr_session_retired"):
-        method = vars(GREngineCore).get(name)
-        if not callable(method) or getattr(GREngineCoreProc, name, None) is not method:
-            return f"Missing GR Core method: {name}"
+    for cls in (GREngineCore, GREngineCoreProc):
+        if not callable(vars(cls).get("submit_gr_session")):
+            return f"Missing GR Core method: {cls.__name__}.submit_gr_session"
+    retired = vars(GREngineCore).get("is_gr_session_retired")
+    if not callable(retired) or GREngineCoreProc.is_gr_session_retired is not retired:
+        return "Missing GR Core method: is_gr_session_retired"
     methods = {
         "service_status": hot_update.service_status,
         "pause": hot_update.pause,
@@ -278,6 +278,6 @@ def validate_engine_core_request_patch() -> str | None:
 
 
 def validate_engine_core_request_group() -> str | None:
-    from vllm_gr.v1.engine.wire import validate_request_types_patch
+    from vllm_gr.v1.engine.wire import validate_gr_wire_values
 
-    return validate_request_types_patch() or validate_engine_core_request_patch()
+    return validate_gr_wire_values() or validate_engine_core_request_patch()

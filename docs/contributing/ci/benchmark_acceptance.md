@@ -9,11 +9,14 @@ workflow.
 | --- | --- | --- |
 | [CUDA Beam latency](#fixed-performance-baseline) | Buildkite CUDA Ready | Fixed JSON baseline for offline mean, p50 and p90 latency |
 | [Ascend Beam latency](#ascend-beam-latency) | Buildkite NPU Ready | Ascend V2 Decode replay and hardware-specific calibration, followed by the same nine latency checks |
-| [OneRec five-task Recall](#gpu-five-task-recall) | Buildkite CUDA Ready | Per-task SID Recall@32, input identity and graph replay |
-| [Ascend five-task Recall](#ascend-five-task-recall) | Buildkite NPU Ready | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
+| [OneRec five-task Recall](#gpu-five-task-recall) | CUDA Ready, Merge and Nightly | Per-task SID Recall@32, input identity and graph replay |
+| [Ascend five-task Recall](#ascend-five-task-recall) | NPU Ready, Merge and Nightly | Fixed inputs, SID Recall@32 and Ascend V2 Decode replay |
 | [OneRec Video-100](#npu-video-100) | Buildkite [CUDA](../../../.buildkite/test-cuda-nightly.yml) / [NPU](../../../.buildkite/test-npu-nightly.yml) nightly | Offline and HTTP accuracy and performance under the resolved policy |
 
-For CUDA Ready validation, the Buildkite Decode benchmark must pass.
+Ready keeps a one-prompt offline/online parity check on each device.
+The [PR labels](pr_merge_loop.md#recall-on-pull-requests) select disjoint
+Recall datasets. File paths only affect the extra L3 integration tests
+on Ready.
 CUDA and NPU Video-100 run in their Buildkite nightly pipelines.
 
 ## Benchmark gates
@@ -39,7 +42,12 @@ and whether the default baseline was used.
 Buildkite CUDA Ready runs `tests/e2e/test_beam_v1_performance_gpu.py`
 on the current checkout. Each run uses the pinned OneRec-1.7B revision,
 1,024 input tokens, beam width 128, three generated SID steps, batch sizes
-1/2/4, ten warmups and twenty measured calls per batch size. Prefix caching
+1/2/4, ten warmups and twenty measured calls per batch size. On NVIDIA L4
+each pass runs **B=4, then B=2, then B=1** without a cooldown. This puts the
+heaviest batch first to reduce its exposure to clock drift under sustained
+load. Results retain the execution order in `settings.batch_sizes`. The L4
+gate accepts the original 1/2/4 calibration, and all runs within a new
+calibration must use the same order. Prefix caching
 and chunked prefill are disabled. CUDA runs with Beam graphs and native
 ModelRunner V2. The measurement includes caller-side output materialization.
 Graph capture configuration alone cannot establish observed replay.
@@ -74,12 +82,23 @@ and is recorded as a calibration failure, which does not change a passing
 latency verdict. The result file must retain the completed comparison: a run
 fails when neither result update could save it.
 
-After reviewing the four runs, download the candidate and copy it to
-`tests/baseline/beam_v1_performance.json` in a separate change. Before
-editing the downloaded file, record the Buildkite artifact ID, URL and
-SHA256 for the candidate, fill them and the review comment URL under
-`source.calibration_runs`, and update the reference table below in the same
-change. The job never changes the accepted file. Each entry in
+To collect H100 data, set `VLLM_GR_CALIBRATE_H100=1` on a separate Buildkite
+build of the target commit. The optional `beam-h100-calibration` job runs
+four passes on one H100 and uploads `beam_h100_calibration/beam_v1_performance.json`.
+It skips comparison and can soft-fail. Check the job and artifact directly.
+The required Ready job stays on L4 until a reviewed H100 profile is available.
+
+After reviewing the four runs, update the matching device profile in
+`tests/baseline/beam_v1_performance.json` in a separate change. For the first
+H100 profile, put the existing L4 profile and the candidate under
+`hardware_baselines`, keyed by their exact `reference.runtime.device` values.
+Keep the top-level `schema_version` and the L4 profile used by NPU workload
+preparation. Verify all nine latency rows for each profile before switching Ready.
+
+Before editing the candidate, record its Buildkite artifact ID, URL and
+SHA256 under `source.calibration_runs`. Set `source.comment_url` to the
+review comment URL and update the reference table below in the same change.
+The job never changes the accepted file. Each entry in
 `source.calibration_runs` points to the same job and candidate artifact, in
 measurement order. The artifact ID, URL, checksum and review comment URL are
 null because they are unavailable when the file is written. A local run with
@@ -130,13 +149,17 @@ their contents are preserved in `reference.commit` and `reference.hardware`.
 Other raw benchmark files are local intermediates. Buildkite uploads the
 combined `result_*.json` and the candidate. The test compares the first run with
 `tests/baseline/beam_v1_performance.json`, or the file specified by
-`V1_PERF_BASELINE_FILE`. Each batch size's mean, p50 and p90 latency must be
-within +3% of the reference.
+`V1_PERF_BASELINE_FILE`. The default limit is +3% for each of mean, p50 and p90.
+On NVIDIA L4, the limits are +3% for B=1, +4% for B=2 and +5% for B=4.
+Other devices retain +3% at every batch size.
+The top-level `comparison.max_regression_percent` records the default.
+Each comparison row records its effective `max_regression_percent`.
 Equality passes; a latency decrease does not fail the gate. CV is diagnostic only.
 The GPU model (`runtime.device`), benchmark settings, offline timing protocol,
 prompt token IDs and normalized constraint workload must match the reference.
 The offline protocol `beam-compact-decode-sync-v1` times compact Beam search,
 token and score materialization, text decoding and accelerator synchronization.
+Every candidate must produce its text before synchronization.
 Change the protocol and recalibrate when the timed work or boundaries change.
 Driver SHA256 values remain mandatory provenance. A/B runs and measurements
 within a calibration must use identical drivers. Untagged recordings require
@@ -164,11 +187,14 @@ ModelRunner V2 runs against this calibration until a new calibration replaces it
 
 The calibration review considered changes in both directions. Across these
 nine metrics, observed run-to-reference changes span -3.1347% to +2.5728%.
-The +3% regression limit leaves about 0.43 percentage points of headroom above
-the largest observed increase. Test execution retains the existing rule:
-only an excessive latency increase fails, and latency decreases remain valid
-improvements. These four measurements do not establish a confidence interval
-or prove that all differences are random noise.
+The original +3% limit left about 0.43 percentage points above the largest
+observed increase. Later [L4 diagnostics](https://github.com/vllm-project/vllm-gr/pull/1337)
+showed B=4 latency increasing as SM clocks fell under sustained load.
+With B=4 first, the three first-run B=2 metrics in
+[Build 892](https://buildkite.com/vllm/vllm-gr/builds/892#01a2c0a3-d7d4-4434-b901-d2744a478bb6)
+rose by 3.42% to 3.63% relative to the same baseline. The higher limits
+reduce sensitivity to variation but can also hide real regressions above
+3% and up to 4% for B=2 or 5% for B=4.
 
 Baseline schema 2 retains all four original measurements, including each
 run's twenty samples per batch size, under `calibration.measurements`.
@@ -185,7 +211,7 @@ gate. Reference CV is the average within-run CV.
 After reviewing at least three complete measurements for the same hardware
 and workload, use `make_calibrated_baseline()` in
 `tests/e2e/beam_performance_gate.py` to generate an accepted calibration.
-Legacy schema 1 baselines remain supported with a +3% latency limit.
+Legacy schema 1 baselines use the same per-device and per-batch limits.
 All four recorded measurements pass the calibrated comparison. This is
 artifact re-evaluation, not a fresh GPU run or a claim that the original
 failed jobs passed. A normal test run saves its result before failing if
@@ -218,8 +244,8 @@ ordered token IDs and normalized constraint digest against the shared workload.
 Each batch size (1, 2 and 4) starts a fresh engine process because Ascend
 captures an exact Decode batch size. The driver sets `beam_batch_sizes` to
 that single batch size. The test requires the native
-`vllm_gr.platforms.npu.platform.AscendPlatform` and
-`vllm_gr.platforms.npu.model_runner.AscendModelRunner` on every worker, runs
+`vllm_ascend_native.platform.AscendPlatform` and
+`vllm_ascend_native.worker.model_runner.AscendModelRunner` on every worker, runs
 native Prefill and captures xLLM Decode at the requested batch size and beam
 width 128. Prefix caching and chunked prefill are disabled. After ten
 warmups, each case times twenty calls to the same offline Beam measurement
@@ -237,6 +263,11 @@ class to be the native Ascend ModelRunner V2, and the identities to match
 both the expected and observed replay counts against the workload. Each run's
 hardware label must match its device model and CANN version. A newer CANN
 version can reuse the baseline for the same device model.
+
+When reading a saved schema-2 reference, the gate also accepts the exact
+platform and runner pair recorded by either previous native V2 layout.
+Mixed identities fail. Live measurements and new candidates require the
+current pair above.
 
 #### Check for a regression
 
@@ -333,16 +364,16 @@ beam width 128, and 1,000 fixed samples per task. Video, ad, label_cond, and
 interactive use SID-to-PID mapping. Product uses SID-to-IID.
 
 The historical calibration used vLLM 0.30 ModelRunner V1. The current gate
-uses the same five tasks and fixed inputs and checks actual native
+covers those five tasks across three levels and checks actual native
 ModelRunner V2 FULL replay for every batch of four.
 
-The L4 Ready lane passes `V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808"`
+The NVIDIA L4 job passes `V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808"`
 to bound the ModelRunner V2 capture plan. The runtime also adds its short bucket and
 clamps the requested sizes to each group's scheduler budget. The comparison
 checks the requested override and the calibrated input identities.
 
 CI checks SID Recall@32 for each task against the
-[calibrated baseline](../../../tests/baseline/beam_v1_recall.json).
+[calibrated baseline](../../../tests/baseline/beam_v1_recall_gpu.json).
 A first result below a task's floor triggers two fresh runs. The Recall check
 fails when the same task is below its floor in all three runs. Equality passes.
 PID Recall is diagnostic. Input identity, graph capture, and batch-size-4
@@ -383,6 +414,16 @@ must be regenerated before comparison.
 
 #### Reproduce the CUDA gate
 
+CUDA and Ascend use the same [ordered sample IDs](../../../tests/baseline/beam_v1_recall_sample_ids.json).
+Each task lists 1,000 source rows in the original calibration order. Both gates
+pass this file to the measurement process with `--sample-ids-file`. Each device
+keeps its own accuracy floors, calibration data and engine settings.
+
+For offline replay, keep the shared file beside any baseline that references
+it through `sample_ids_file`. Each hardware profile must cover all five tasks
+after inheriting shared fields. References using the shared file cannot also
+set inline IDs. Earlier references with inline `sample_ids` remain self-contained.
+
 The checked-in baseline records the model revision, dataset and artifact
 identities, runtime versions and each GPU model's calibration measurements.
 Reproduce the check with the recorded runtime, pinned snapshot and prepared
@@ -390,15 +431,16 @@ data on CUDA.
 
 ```bash
 V1_RECALL_OUTPUT_DIR=v1_recall_results \
-  pytest --run-slow -sv tests/e2e/test_beam_search_recall_gpu.py
+  pytest --run-slow --strict-test-levels -sv -m 'l2 and gpu_test' tests/e2e/test_beam_search_recall_gpu.py
 ```
 
+Use `l3` for Merge or `l4` for Nightly. Omit `-m` to run all three levels locally.
 The pytest case prepares the pinned model and constraints, starts each task
 group in a fresh Python process, retains its logs and timings, and writes the
 comparison reports before asserting the gate result. A below-floor screening
 run triggers two fresh confirmation runs. `V1_RECALL_REPEATS` can explicitly
 request at least three runs. `V1_RECALL_BASELINE_FILE` overrides the accepted
-baseline path; the default is `tests/baseline/beam_v1_recall.json`.
+baseline path. The CUDA default is `tests/baseline/beam_v1_recall_gpu.json`.
 
 Historical calibration count does not control test repetitions. The build 129
 Decode job completed one screening run: `repeat_count=1`,
@@ -412,16 +454,65 @@ residuals, not separately measured component costs. Updating the calibration
 does not shorten this already successful single run; confirmation would add
 two more complete runs only after a below-floor result.
 
+#### Recall job layout
+
+| Tier | Test level | Fixed samples per round | CUDA job | Ascend job |
+| --- | --- | --- | --- | --- |
+| Ready | L2 | `video`, 1,000 | [`l2-decode-benchmark`](../../../.buildkite/test-cuda-ready.yml) | [`l2-npu-decode-benchmark`](../../../.buildkite/test-npu-ready.yml) |
+| Merge | L3 | `ad` and `product`, 1,000 each | [`l3-decode-benchmark`](../../../.buildkite/test-cuda-merge.yml) | [`l3-npu-decode-benchmark`](../../../.buildkite/test-npu-merge.yml) |
+| Nightly | L4 | `label_cond` and `interactive`, 1,000 each | [`decode-benchmark`](../../../.buildkite/test-cuda-nightly.yml) | [`npu-decode-benchmark`](../../../.buildkite/test-npu-nightly.yml) |
+
+Each job uses one device. The target is under 25 minutes per step, including
+setup and both confirmation rounds. Keep the timeout at 90 minutes until
+cold and warm runs with `V1_RECALL_REPEATS=3` meet the target and a recovered
+first-round miss produces a final verdict. In [build #974](https://buildkite.com/vllm/vllm-gr/builds/974/list),
+CUDA Ready took 10m 35s and all three CUDA steps took 44m 39s in total for
+one round. At the observed Nightly inference times, three rounds would take
+25m 49s before engine startup. Track aggregate device time alongside Ready
+latency and record queue delay separately.
+
+The job prepares only the required mappings. Merge runs
+`ad` and then `product` in separate engines on that device. Nightly runs
+both tasks in one engine. The SID-to-PID engine keeps the calibrated budget of
+22,808 tokens on CUDA and 22,912 after Ascend alignment, even when a shorter
+task runs alone. Product keeps its own 8,192-token budget. The test level L4
+and the NVIDIA L4 device name are independent.
+
+Each job measures once. If a task falls below its SID Recall@32 floor, the
+same job repeats its tier twice with identical inputs. For example, a low
+`ad` score repeats `ad` and `product` only. A task fails accuracy if its
+score is below the floor in all three rounds. Execution errors, missing
+results and invalid replay evidence fail the job immediately. The gate
+validates each round before starting the next. All rounds and the final
+verdict stay in one Buildkite step.
+
+The job writes metrics, logs, `commit.txt`, `source_ci.json` and summaries
+in `<V1_RECALL_OUTPUT_DIR>/<tier>/`. Download that directory with its
+`runs/` subdirectory. To replay a CUDA Merge result locally, use the same
+Prefill grid and the actual number of rounds.
+
+```bash
+V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808" \
+  python -m benchmarks.beam_search.compare_recall_baseline \
+  --device cuda --tier merge --result-dir v1_recall_results/merge --repeats 1
+```
+
+For Ascend, use `--device npu` and the matching directory under
+`v1_recall_results_npu/`. Specify `--tier ready` or `--tier nightly` for the
+other levels. Omit `--tier` only for an existing five-task
+recording. The comparator checks the task set, commit and native V2 graph
+statistics. Exit code 2 for a below-floor first round means two more rounds
+are required.
+
 #### Two-GPU CUDA Recall experiment
 
-The Ready job stays serial. To try concurrent groups on two assigned GPUs
-of the same calibrated model, replace `5,2` with their allocated indices.
-Use a fresh output directory for each trial. The first GPU runs the four
-SID-to-PID tasks and the second runs product. Each group starts with its own
+For a local Merge experiment, use two assigned GPUs of the same calibrated
+model and a fresh output directory. Replace `5,2` with their allocated indices.
+The first GPU runs ad and the second runs product. Each group starts with its own
 empty prefix calibration cache and reuses it across repeats, including
 confirmation runs. Both groups must finish before comparison or another
-repeat. The five-task workload, replay checks and confirmation policy stay
-in effect. Ascend ignores the flag.
+repeat. The replay checks and confirmation policy stay in effect.
+Buildkite jobs and Ascend ignore this local opt-in.
 
 ```bash
 (
@@ -435,13 +526,13 @@ in effect. Ascend ignores the flag.
   export V1_RECALL_GPU_MEMORY_UTILIZATION=0.7
   export V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808"
   V1_RECALL_PARALLEL_GROUPS=1 V1_RECALL_OUTPUT_DIR=v1_recall_parallel \
-    python -m pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_search_recall_gpu.py
+    python -m pytest --run-slow --strict-test-levels -sv -m 'l3 and gpu_test' tests/e2e/test_beam_search_recall_gpu.py
 )
 ```
 
 Compare against a serial run on one assigned GPU with the same revision,
 inputs, runtime settings and cache conditions. Each CUDA repeat writes
-`runs/run-*/group_timing.json`. The sum of the two group durations in minutes
+`merge/runs/run-*/group_timing.json`. The sum of the two group durations in minutes
 estimates active device-minutes. The allocated estimate charges the full
 repeat wall time for one GPU in serial mode or two in parallel mode,
 including idle time within the repeat. Measure queue and input setup
@@ -449,20 +540,20 @@ separately. Record differences in compilation cache warmth when comparing runs.
 
 ### Ascend five-task Recall
 
-The [NPU Ready job](../../../.buildkite/test-npu-ready.yml) runs an L4
+Each [NPU Recall job](#recall-job-layout) runs the matching
 [pytest case](../../../tests/e2e/test_beam_search_recall_npu.py) on one Ascend
 device. The [worker checks](../../../benchmarks/beam_search/runtime_checks_npu.py)
 require the native `AscendModelRunner` on every NPU worker.
 
 The two platforms share the pinned OneRec-1.7B snapshot, task groups,
-constraint conversion, scoring, and confirmation policy. For video, ad,
-product and label_cond, sample 1,000 original row IDs per test Parquet
-without replacement using pandas `random_state=42`. The interactive split
-has exactly 1,000 rows, so it keeps source order. The shared workload
-fixes the ordered IDs, source hashes,
+constraint conversion, scoring, and confirmation policy. Both gates read
+the same ordered source rows. The original calibration sampled 1,000 rows
+without replacement from each of video, ad, product and label_cond using
+pandas `random_state=42`. The interactive split has exactly 1,000 rows
+and retains source order. The shared workload also fixes source hashes,
 ordered prompt tokens, SID boundaries, constraint contents and truncation.
-Use B=4, beam width 128, temperature 0.6 and three SID steps. Each run
-processes 5,000 requests in 1,250 batches.
+Use B=4, beam width 128, temperature 0.6 and three SID steps. One round across all three levels
+covers 5,000 requests in 1,250 batches per platform.
 
 On Ascend, round scheduler capacity up to a multiple of 128 without changing
 the prompts. Use native Prefill with GR Prefill capture disabled. The xLLM
@@ -470,58 +561,47 @@ Decode path must capture (4, 128). For each task, measure counter deltas
 around the 250 full batches. Each worker must report exactly 500 FULL Decode
 replays and zero Decode fallbacks. CUDA keeps its separate FULL Prefill check.
 
-#### Establish the first device reference
+#### Ascend accuracy reference
 
-The Ready job explicitly requests calibration until a reviewed Ascend profile
-is available. Each local command creates a fresh output directory and
-prints its path. Both commands clear inherited model, revision, baseline
-and repeat overrides to use the pinned snapshot and default gate settings.
+Ready, Merge, Nightly, local pytest and offline replay with `--device npu`
+use [`beam_v1_recall_npu.json`](../../../tests/baseline/beam_v1_recall_npu.json).
+The comparator selects the profile for the measured accelerator. The file
+covers `Ascend910B3`. A missing file or unrecognized model fails the gate.
+CUDA continues to use [its own profiles](../../../tests/baseline/beam_v1_recall_gpu.json).
+
+The Ascend SID Recall@32 floor for each task is the minimum of three full
+measurements from [Buildkite #889](https://buildkite.com/vllm/vllm-gr/builds/889/list).
+[Buildkite #974](https://buildkite.com/vllm/vllm-gr/builds/974/list) supplies the
+reference scores and an independent replay across all three levels. The file
+records job and artifact IDs for both builds. PID Recall@32 is diagnostic.
+The confirmation rule is the [same on both platforms](#recall-job-layout).
+
+The Ascend report also compares the median SID Recall@32 with the NVIDIA L4
+floor on matching inputs. The JSON field `nvidia_l4_diagnostic` records the
+floor and the signed difference in percentage points, including the L4
+`label_cond` override. If the L4 reference is unavailable or the inputs
+differ, the report marks the comparison unavailable. Only the measured
+device's own baseline determines confirmation and failure.
+
+Set `V1_RECALL_BASELINE_FILE` to compare against a compatible calibration
+for the measured device. Tiered runs still take the scheduler budget from
+the committed platform workload. Ascend checks the fixed inputs even with
+a custom file.
+
+To reproduce Nightly on Ascend, run the L4 test.
 
 ```bash
-calibration_dir=$(mktemp -d) &&
-  printf 'Writing calibration results to %s\n' "$calibration_dir" &&
+output=$(mktemp -d) &&
   env -u V1_RECALL_BASELINE_FILE -u V1_RECALL_REPEATS \
     -u VLLM_GR_TEST_MODEL -u V1_RECALL_MODEL_REVISION \
     VLLM_GR_TARGET_DEVICE=npu VLLM_PLUGINS=vllm_gr,vllm_gr_ascend \
-    V1_RECALL_NPU_CALIBRATE=1 V1_RECALL_OUTPUT_DIR="$calibration_dir" \
+    V1_RECALL_OUTPUT_DIR="$output" \
     python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test' \
     tests/e2e/test_beam_search_recall_npu.py
 ```
 
-Calibration runs all tasks three times in fresh processes, rejects invalid
-inputs, missing replay evidence and zero SID hits per task, and writes
-`$calibration_dir/b4_baseline_candidate.json`. This mode has no historical SID floor.
-Review each task's measurements together with the commit, actual device,
-runner classes, input digests, group logs and Buildkite artifacts. Keep
-the raw evidence with the calibration provenance. Never substitute the
-Video-100 thresholds or a CUDA model profile.
-
-Commit the reviewed candidate as `tests/baseline/beam_v1_recall_npu.json`
-and remove `V1_RECALL_NPU_CALIBRATE` from NPU Ready in the same change.
-
-#### Enforce the reviewed Ascend baseline
-
-Run the gate on the matching device with calibration disabled.
-
-```bash
-enforcement_dir=$(mktemp -d) &&
-  printf 'Writing enforcement results to %s\n' "$enforcement_dir" &&
-  env -u V1_RECALL_BASELINE_FILE -u V1_RECALL_REPEATS -u V1_RECALL_NPU_CALIBRATE \
-    -u VLLM_GR_TEST_MODEL -u V1_RECALL_MODEL_REVISION \
-    VLLM_GR_TARGET_DEVICE=npu VLLM_PLUGINS=vllm_gr,vllm_gr_ascend \
-    V1_RECALL_OUTPUT_DIR="$enforcement_dir" \
-    python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test' \
-    tests/e2e/test_beam_search_recall_npu.py
-```
-
-The gate requires a baseline for the measured device. A first result
-below its task floor triggers two complete confirmation runs. Equality
-passes. Three misses on the same task fail. The job never updates the
-accepted file.
-
-Inspect `b4_repeat_summary.json` and `b4_repeat_summary.md` in
-`$enforcement_dir` for the decision. Check that `baseline_file` and
-`baseline_hardware` in the JSON match the reviewed file and device.
+Check `b4_repeat_summary.json` and `b4_repeat_summary.md` under `$output/nightly/`
+for the selected reference, accelerator, per-task scores and verdict.
 
 ### OneRec Video-100
 
@@ -658,8 +738,11 @@ measurements in a row look identical.
   artifacts. Do not infer a performance improvement from a threshold change.
 
 From the repository root with pytest installed, use the merge base and
-committed HEAD to reproduce the summary. To use fresh CUDA Ready results,
-supply the exact latency result file or the Recall output directory.
+committed HEAD to reproduce the summary. To use fresh CUDA results,
+supply the exact latency result file or the Recall directory for one recording.
+To compare both policies on one tier, pair `--recall-dir` with `--recall-tier`
+and choose `ready`, `merge` or `nightly`. Omit the tier for a five-task recording.
+For a single policy, use the [tier replay command](#recall-job-layout).
 Set the completed repeat count and the actual bucket grid for Recall.
 For `--recall-dir`, every task in every run must report `native_v2` graph
 statistics and the commit in the recording directory's `commit.txt`.
@@ -675,6 +758,9 @@ Historical calibration replay does not require V2 recordings.
 ```bash
 base=$(git merge-base origin/main HEAD)
 python -m tools.ci.review_baselines --base "$base"
+python -m tools.ci.review_baselines --base "$base" \
+  --recall-dir v1_recall_results/nightly --recall-tier nightly --repeats 1 \
+  --prefill-bucket-grid 12288,16384,22808
 python -m tools.ci.review_baselines --base "$base" \
   --latency-result "$LATENCY_RESULT_JSON" \
   --recall-dir v1_recall_results --repeats 3 \

@@ -28,7 +28,7 @@ from tests.helpers.beam_requests import make_batch_request, make_multi_batch_req
 from tests.helpers.gr_config import publish_test_limits, worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import UserKVConfig
-from vllm_gr.platforms.npu.user_kv import AscendUserKVGraphPolicy
+from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -89,7 +89,6 @@ from vllm_gr.v1.engine.core_client import (
 from vllm_gr.v1.engine.core_client import (
     sync_mp_submit_gr_session,
 )
-from vllm_gr.v1.engine.wire import register_engine_core_request_types
 
 
 class _RequestStub:
@@ -835,6 +834,8 @@ def test_recompute_is_rejected_after_beam_initialization() -> None:
 
 
 def test_backend_configuration_error_uses_request_error_channel() -> None:
+    from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+
     request = make_batch_request()
     errors: list[object] = []
     engine = SimpleNamespace(
@@ -850,7 +851,10 @@ def test_backend_configuration_error_uses_request_error_channel() -> None:
         _handle_request_preproc_error=lambda native_request: errors.append(native_request),
     )
 
-    GREngineCore.submit_gr_session(engine, request)
+    core = object.__new__(GREngineCoreProc)
+    core.reject_new_requests = False
+    core.__dict__.update(vars(engine))
+    core.submit_gr_session(request)
 
     assert errors == [request.items[0].request]
 
@@ -864,10 +868,10 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
     source.sampling_params.stop_token_ids = [2]
     added: list[Any] = []
 
-    def preprocess(owned: EngineCoreRequest) -> tuple[Request]:
+    def preprocess(owned: EngineCoreRequest) -> tuple[Request, int]:
         assert owned is not source
         assert owned.sampling_params is not source.sampling_params
-        return (Request.from_engine_core_request(owned, block_hasher=None),)
+        return (Request.from_engine_core_request(owned, block_hasher=None), 7)
 
     engine = SimpleNamespace(
         scheduler=SimpleNamespace(gr_trie_count=1, gr_batch_admission=lambda *_: nullcontext()),
@@ -880,15 +884,18 @@ def test_gr_submission_disables_native_stop_ownership() -> None:
         batch_queue=deque(maxlen=2),
         batch_queue_size=2,
         preprocess_add_request=preprocess,
-        add_request=lambda processed: added.append(processed),
+        add_request=lambda processed, wave: added.append((processed, wave)),
     )
     publish_test_limits(engine.vllm_config, "cuda")
 
-    GREngineCore.submit_gr_session(engine, request)
+    core = object.__new__(GREngineCore)
+    core.__dict__.update(vars(engine))
+    core.submit_gr_session(request)
 
     assert len(added) == 1
-    assert added[0].sampling_params.ignore_eos
-    assert added[0].sampling_params.stop_token_ids == []
+    assert added[0][1] == 7
+    assert added[0][0].sampling_params.ignore_eos
+    assert added[0][0].sampling_params.stop_token_ids == []
     assert source.sampling_params.stop_token_ids == [2]
 
 
@@ -1101,7 +1108,6 @@ def test_mp_submit_without_beam_never_sends_or_starts_tasks() -> None:
 
 
 def test_sync_mp_submit_defaults_the_missing_client_index() -> None:
-    register_engine_core_request_types()
     request = make_batch_request()
     sent = []
     client = SimpleNamespace(
@@ -1159,7 +1165,6 @@ def test_empty_batch_rejected_before_registration() -> None:
 
 
 def test_async_dp_submit_starts_stats_task_before_first_request() -> None:
-    register_engine_core_request_types()
     request = _ranked_batch(0, 0)
     events: list[tuple[Any, ...]] = []
 
@@ -1601,7 +1606,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     if failure_message is None:
         assert failed.num_scheduled_tokens == {owner.session_id: 4}
         stage = getattr(failed, GR_STAGE_OUTPUT_ATTR)[owner.session_id]
-        assert stage.user_kv_managed and stage.user_kv_cached_tokens == 0
+        assert stage.user_kv_plan is not None and stage.user_kv_plan.cached_tokens == 0
         receipt = GRWorkerResult(
             session_id=owner.session_id,
             dispatch_id=stage.dispatch_id,

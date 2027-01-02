@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 import logging
+import os
 import traceback
 import weakref
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 from vllm.config import VllmConfig
-from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, EngineCoreRequestType
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.executor import Executor
@@ -16,8 +18,18 @@ from vllm.v1.executor import Executor
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
 from vllm_gr.v1.engine.beam_admission import validate_gr_submission_route
 from vllm_gr.v1.engine.core import GREngineCore
+from vllm_gr.v1.engine.wire import GRRequestType
 
 logger = logging.getLogger(__name__)
+
+# Only the synchronous constructor runs the worker startup on this stack.
+# Include the PID so that a fork cannot inherit a positive result.
+_inproc_core_pid: ContextVar[int | None] = ContextVar("gr_inproc_core_pid", default=None)
+
+
+def building_gr_inproc_core() -> bool:
+    """Whether this process is building a Core for GRInprocClient."""
+    return _inproc_core_pid.get() == os.getpid()
 
 
 async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
@@ -34,7 +46,7 @@ async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None
     engine = None
     if hasattr(self, "get_core_engine_for_request"):
         engine = self.get_core_engine_for_request(batch_request.items[0].request)
-    to_await = self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request, engine)
+    to_await = self._send_input(GRRequestType.SUBMIT_GR_SESSION, batch_request, engine)
     # Legacy vendor clients wake DP peers here. In rc0 EngineCore publishes
     # start_wave from add_request instead.
     if hasattr(self, "first_req_send_socket") and not self.engines_running:
@@ -54,7 +66,7 @@ def sync_mp_submit_gr_session(self: Any, batch_request: BeamBatchRequest) -> Non
             request.current_wave = self.current_wave
     if getattr(self, "is_dp", False):
         self.engines_running = True
-    self._send_input(EngineCoreRequestType.SUBMIT_GR_SESSION, batch_request)
+    self._send_input(GRRequestType.SUBMIT_GR_SESSION, batch_request)
 
 
 def inproc_engine_failure(client: Any) -> BaseException | None:
@@ -90,12 +102,16 @@ class GRInprocClient(InprocClient):
         executor_fail_callback: Callable[[], None] | None = None,
     ) -> None:
         # InprocClient.__init__ hardcodes EngineCore and would load a second model.
-        self.engine_core = GREngineCore(
-            vllm_config,
-            executor_class,
-            collect_stats,
-            executor_fail_callback=executor_fail_callback,
-        )
+        token = _inproc_core_pid.set(os.getpid())
+        try:
+            self.engine_core = GREngineCore(
+                vllm_config,
+                executor_class,
+                collect_stats,
+                executor_fail_callback=executor_fail_callback,
+            )
+        finally:
+            _inproc_core_pid.reset(token)
         try:
             # The callback must not retain the client. Native shutdown detaches it.
             self._finalizer = weakref.finalize(self, self.engine_core.shutdown)

@@ -54,6 +54,7 @@ gr:
     namespace: null
     max_users: null
     max_blocks: null
+    repeat_prefill_shapes: []             # Optional [full prompt tokens, uncached query tokens] pairs.
   # Exact prompt counts per Beam request on every backend, including eager mode.
   # Lists replace defaults. To also accept five prompts, set [1, 2, 4, 5].
   # Use strictly increasing integers in 1..8. Include partial final batches
@@ -109,7 +110,7 @@ gr:
   # NPU: Ascend graphs and execution backend
   sid_stage_vocab: false                   # Stage-specific SID vocabulary without tables; worker decision and at most 3 steps.
   decode_graph_batch_size: 1               # NPU Decode graph shape only. Cannot admit additional Beam batch sizes.
-  decode_graph_widths: null                # Extra Decode widths to warm up; null: engine width only; at most 8 widths in total.
+  decode_graph_widths: null                # Extra Decode widths to warm up on NPU and CUDA V2; null: engine width only; at most 8 widths in total.
   npu_bsnd_capture_specs: ""               # Empty disables BSND. Example "256,2;512,4": total tokens and batch per shape.
                                            # B must be 1, 2, or 4; T must be a token bucket divisible by B.
   npu_cached_prefill_specs: []             # Optional BF16 prefix hits that overflow TND padding. Example: ["4x896+105"].

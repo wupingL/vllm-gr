@@ -17,7 +17,7 @@ from tests.helpers.paths import REPO_ROOT
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 BUILDKITE = REPO_ROOT / ".buildkite"
 CUDA = b"vllm_gr/ops/cuda/gr_prefill_inputs.py"
-NPU = b"vllm_gr/platforms/npu/ops/xattention.py"
+NPU = b"vllm_ascend_native/ops/xllm/xattention.py"
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -42,10 +42,10 @@ def uploader(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 def test_only_propose_skips_for_unused_platform_jobs(uploader: dict[str, Any]) -> None:
     report = uploader["_ready_shadow_report"]
     cuda = report([CUDA, b"tests/kernels/test_gr_prefill_inputs_gpu.py"], {"cuda"})
-    assert "npu-image-build" in cuda and "npu-decode-benchmark" in cuda
+    assert "npu-image-build" in cuda and "l2-npu-decode-benchmark" in cuda
     assert "CUDA allowlist" in cuda
     npu = report([NPU], {"npu"})
-    assert "`decode-benchmark`" in npu and "NPU allowlist" in npu
+    assert "`l2-decode-benchmark`" in npu and "NPU allowlist" in npu
     assert "unit-tests" not in npu and "cuda-image-build" not in npu
     assert "Would skip" not in report([CUDA], {"cuda", "npu"})
 

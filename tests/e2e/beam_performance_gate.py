@@ -33,6 +33,8 @@ from tests.helpers.paths import REPO_ROOT
 SCHEMA_VERSION = 1
 CALIBRATED_SCHEMA_VERSION = 2
 MAX_BASELINE_REGRESSION_PERCENT = 3.0
+L4_REGRESSION_PERCENT_BY_BATCH = {2: 4.0, 4: 5.0}
+L4_BATCH_ORDER = (4, 2, 1)
 FIXED_WORKLOAD: dict[str, Any] = {
     "model": "OpenOneRec/OneRec-1.7B",
     "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
@@ -90,9 +92,25 @@ def timing_protocol(record: dict[str, Any]) -> str:
     return f"untagged:{digest}"
 
 
+def is_l4(device: str) -> bool:
+    return device.strip().casefold() == "nvidia l4"
+
+
+def _workload_settings(record: dict[str, Any]) -> dict[str, Any]:
+    # Keep the actual order in recordings and require identical orders within
+    # a calibration. Only the L4 gate can also match the original 1, 2, 4 order.
+    settings: dict[str, Any] = record["settings"]
+    if settings["batch_sizes"] == list(L4_BATCH_ORDER) and is_l4(
+        record.get("runtime", {}).get("device", "")
+    ):
+        return {**settings, "batch_sizes": list(reversed(settings["batch_sizes"]))}
+    return settings
+
+
 def same_workload_settings(reference: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    base, current = _workload_settings(reference), _workload_settings(candidate)
     return timing_protocol(reference) == timing_protocol(candidate) and all(
-        reference["settings"][key] == candidate["settings"][key]
+        base[key] == current[key]
         for key in CROSS_RUNTIME_SETUP_KEYS
         if key != "benchmark_driver_sha256"
     )
@@ -115,17 +133,18 @@ def _validate_measurement(value: Any) -> dict[str, Any]:
     if not isinstance(settings, dict) or set(settings) != set(CROSS_RUNTIME_SETUP_KEYS):
         raise ValueError("Incomplete benchmark settings")
     timing_protocol(value)
-    if any(
-        type(settings.get(key)) is not type(expected) or settings[key] != expected
-        for key, expected in FIXED_WORKLOAD.items()
-    ) or any(type(count) is not int for count in settings["batch_sizes"]):
-        raise ValueError("Baseline requires the fixed OneRec B=1,2,4 workload")
     runtime = value.get("runtime")
     if not isinstance(runtime, dict) or any(
         not isinstance(runtime.get(key), str) or not runtime[key]
         for key in ("python", "torch", "vllm", "vllm_gr", "device", "runner")
     ):
         raise ValueError("Missing measured runtime provenance")
+    settings = _workload_settings(value)
+    if any(
+        type(settings.get(key)) is not type(expected) or settings[key] != expected
+        for key, expected in FIXED_WORKLOAD.items()
+    ) or any(type(count) is not int for count in settings["batch_sizes"]):
+        raise ValueError("Baseline requires the fixed OneRec B=1,2,4 workload")
     fingerprints = value.get("fingerprints")
     if not isinstance(fingerprints, dict) or set(fingerprints) != {"prompt", "constraints"}:
         raise ValueError("Missing prompt or constraint workload identity")
@@ -162,6 +181,11 @@ def read_measurement(root: Path) -> dict[str, Any]:
     if any(key not in setup for key in CROSS_RUNTIME_SETUP_KEYS):
         raise ValueError("Incomplete benchmark setup")
     cases = measured_cases(root, "offline", 20, 1024)
+    # measured_cases preserves the order in which the driver appended each case.
+    if list(cases) != setup["batch_sizes"]:
+        raise ValueError(
+            f"Offline batch order {list(cases)} differs from setup {setup['batch_sizes']}"
+        )
     measurement = {
         "commit": (root / "commit.txt").read_text(encoding="utf-8").strip(),
         "hardware": (root / "gpu.csv").read_text(encoding="utf-8").strip(),
@@ -276,13 +300,16 @@ def compare_performance_baseline(baseline_file: Path, result_file: Path) -> dict
             "Measurement accelerator model differs from the baseline: "
             f"expected {expected_device!r}, actual {actual_device!r}"
         )
+    limits = dict.fromkeys(COUNTS, MAX_BASELINE_REGRESSION_PERCENT)
+    if is_l4(expected_device):
+        limits.update(L4_REGRESSION_PERCENT_BY_BATCH)
     comparison = compare_baseline(
         baseline_file,
         result_file,
         [
             MetricRule(
                 f"reference.cases.{count}.{metric}",
-                (None, MAX_BASELINE_REGRESSION_PERCENT),
+                (None, limits[count]),
                 higher_is_better=False,
             )
             for count in COUNTS
@@ -299,6 +326,7 @@ def compare_performance_baseline(baseline_file: Path, result_file: Path) -> dict
             {
                 "batch_size": int(count),
                 "metric": metric,
+                "max_regression_percent": row["threshold_range"][1],
                 "baseline_ms": row["baseline_value"],
                 "measured_ms": row["result_value"],
                 "change_percent": row["change_percent"],
@@ -306,10 +334,11 @@ def compare_performance_baseline(baseline_file: Path, result_file: Path) -> dict
             }
         )
         if row["status"] == "FAIL":
-            failures.append(
-                f"offline B={count} {metric}: {row['change_percent']:+.2f}% "
-                f"> +{MAX_BASELINE_REGRESSION_PERCENT:.2f}%"
-            )
+            change = row["change_percent"]
+            limit = row["threshold_range"][1]
+            # A failing value can round to the inclusive limit at two decimals.
+            shown = f"{change:+.13g}" if round(change, 2) == limit else f"{change:+.2f}"
+            failures.append(f"offline B={count} {metric}: {shown}% > +{limit:.2f}%")
     return {
         "timing_protocol": timing_protocol(candidate),
         "baseline_driver_sha256": reference["settings"]["benchmark_driver_sha256"],
